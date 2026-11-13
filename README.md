@@ -73,7 +73,7 @@ npm run dev:web
    - “加载已解压的扩展程序”，选择
      `C:\Users\admin\Desktop\videotogether\watchtogether\apps\extension`
    - 复制扩展卡片上的 **ID**（32 位字母）
-   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.4.1**。
+   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.4.2**。
 4. 在电脑的 Chrome 里打开 <https://x.com/home> 并登录，保留这个标签页。相关视频流（`ImmersiveMedia`）由这个标签页用你自己的登录态请求；服务器和手机都不会直接访问 x.com。
 5. 加入房间时先把设备角色选成**电脑端**。只有电脑端会显示“电脑端扩展”一栏；观看端不显示扩展控件，但仍保留“解析并载入”。把扩展 ID 填进这一栏，点“连接扩展”。页面会先向服务器要一个 agent token，再通过 `chrome.runtime.sendMessage` 把
    `{serverUrl, agentUrl, roomId, roomToken, roomKey}` 交给扩展。房间密钥只用于扩展本地加密，不进入 WebSocket 握手。角色只存在本地 `localStorage`，不会发给服务器。
@@ -300,6 +300,16 @@ npm run bridge:check
 
 用 mock 的 `chrome.tabs` / `chrome.scripting` 直接加载 `apps/extension/src/feed.js`，覆盖：活跃标签页优先、死标签页不阻塞后台健康标签页、旧版桥（能回 ping 但没有 `searchVideos`）自动补注入、完全无监听者的标签页自动补注入、补注入失败时的回退错误、以及 GraphQL 错误（429）不会触发无意义的重复注入。
 
+### 10. x.com 操作 ID 查找（单元）
+
+不需要服务器，也不需要打开 x.com：
+
+```bash
+npm run xapi:check
+```
+
+在 vm 里加载真实的 `apps/extension/content/xapi.js`，用假的 `fetch` / `chrome.storage.local` 覆盖：严格格式与字段乱序两种 bundle 写法、远距离 `queryId` 不误配、实时查找后写入 `wtOp:<name>`、拉取失败时使用存储的 id、超过 14 天的 id 被忽略、一次强制重试后停止、以及空结果不进入内存缓存。
+
 ## 实测结果（2026-11-13）
 
 M0 基线：
@@ -351,9 +361,14 @@ M2 新增：
 本轮新增功能（2026-11-14）：
 
 - x.com 桥自修复：搜索/相关视频/登录态解析前先发 `wt-ping`（2 秒超时）；多个 x.com 标签页并行探测，优先使用活跃标签页，死标签页不再占用完整的 20 秒请求超时。
-- 旧标签页补注入：扩展更新后，已打开的 x.com 标签页不再需要手动刷新。没有响应、`bridgeVersion` 过旧或缺少所需能力时，service worker 用 `chrome.scripting.executeScript` 重新注入 `content/xapi.js` / `content/feed.js`，然后重试一次；失败才提示刷新。`manifest.json` 因此新增 `"scripting"` 权限，版本升到 **0.4.1**。
+- 旧标签页补注入：扩展更新后，已打开的 x.com 标签页不再需要手动刷新。没有响应、`bridgeVersion` 过旧或缺少所需能力时，service worker 用 `chrome.scripting.executeScript` 重新注入 `content/xapi.js` / `content/feed.js`，然后重试一次；失败才提示刷新。`manifest.json` 因此新增 `"scripting"` 权限，版本升到 **0.4.2**。
 - 只在桥层失败时修复：429/401/GraphQL 报错不会触发重复注入，避免把一次限流变成两次请求。
-- 新测试 `npm run bridge:check`：7 组断言覆盖活跃标签页优先、健康后台标签页兜底、旧版桥补注入、无监听者补注入、注入失败回退和限流不重注入。
+- 新测试 `npm run bridge:check`：22 条断言覆盖活跃标签页优先、健康后台标签页兜底、旧版桥补注入、无监听者补注入、注入失败回退、限流不重注入，以及用 vm 加载真实 `content/feed.js` 验证重复注入、ping、搜索参数清洗和缺失能力的报错。
+- `SearchTimeline` 的 queryId 查找更耐改版：先用原严格格式匹配，失败后按 `operationName` 定位、再在 ±400/600 字节窗口内取最近的 `queryId`，避免 X 调整字段顺序后直接搜不到。
+- 最近一次成功解析到的 queryId 和 feature switches 写入 `chrome.storage.local`（键 `wtOp:<name>`，14 天过期）。X 改版或 bundle 拉取失败时先用它兜底；仍然没有才做一次强制重试。未解析出 id 的结果不再写入内存缓存，下次请求会重新查找。
+- bundle 扫描加了 6 秒总预算（最多再看 12 个 chunk），搜索请求不会变成下载整个客户端。
+- 搜索不再排在相关视频后面：`agent.js` 把 `searchChain` 和 `discoveryChain` 拆开，二者可并行；共享的去重历史在写入前重新读取并合并，后完成的一方能保留另一方刚学到的 id。
+- 新测试 `npm run xapi:check`：18 条断言覆盖严格/乱序字段解析、远距离 queryId 不误配、存储兜底、过期清理、单次强制重试和不缓存空结果。
 
 ## 配置
 

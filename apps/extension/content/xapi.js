@@ -317,58 +317,162 @@
     return chunkTextCache.get(url);
   }
 
+  const OP_STORAGE_PREFIX = 'wtOp:';
+  const OP_FALLBACK_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+  const OP_SCAN_BUDGET_MS = 6_000;
+
+  // The last queryId that worked is kept across page loads. X rotates these
+  // often; if bundle discovery fails (X changed its chunk format, the shell
+  // fetched a logged-out page, or the network is flaky), a recent id is much
+  // more likely to still work than failing the request outright.
+  async function readStoredOp(name) {
+    try {
+      const key = OP_STORAGE_PREFIX + name;
+      const stored = await chrome.storage.local.get(key);
+      const entry = stored?.[key];
+      if (!entry || !/^[\w-]+$/.test(String(entry.id || ''))) return null;
+      if (Date.now() - Number(entry.at || 0) > OP_FALLBACK_MAX_AGE_MS) return null;
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  async function rememberOp(name, op) {
+    try {
+      await chrome.storage.local.set({
+        [OP_STORAGE_PREFIX + name]: {
+          id: op.id,
+          features: Array.isArray(op.features) ? op.features.slice(0, 100) : null,
+          at: Date.now(),
+        },
+      });
+    } catch {
+      // Storage is best-effort; the live lookup still works without it.
+    }
+  }
+
+  function featureNames(source) {
+    return [...source.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+  }
+
   function findOpInSource(src, name) {
-    const re = new RegExp(
+    // Fast path: the compact format this code was written against.
+    const strict = new RegExp(
       `queryId:"([\\w-]+)",operationName:"${name}",operationType:"(\\w+)"(?:,metadata:\\{featureSwitches:\\[([^\\]]*)\\])?`,
     );
-    const m = src.match(re);
-    if (!m) return null;
-    return {
-      id: m[1],
-      method: m[2] === 'mutation' ? 'POST' : 'GET',
-      features: m[3] !== undefined ? [...m[3].matchAll(/"([^"]+)"/g)].map((x) => x[1]) : null,
-    };
+    const m = src.match(strict);
+    if (m) {
+      return {
+        id: m[1],
+        method: m[2] === 'mutation' ? 'POST' : 'GET',
+        features: m[3] !== undefined ? featureNames(m[3]) : null,
+      };
+    }
+
+    // X has also emitted operationName before queryId, or inserted fields
+    // between them. Match the name anywhere, then take the nearest queryId in
+    // a bounded window so a neighboring operation is not picked up.
+    const token = `operationName:"${name}"`;
+    const tokenRe = new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g');
+    for (const hit of src.matchAll(tokenRe)) {
+      const start = Math.max(0, hit.index - 400);
+      const end = Math.min(src.length, hit.index + 600);
+      const window = src.slice(start, end);
+      const ids = [...window.matchAll(/queryId:"([\w-]+)"/g)];
+      if (!ids.length) continue;
+      let best = ids[0];
+      let bestDistance = Infinity;
+      for (const id of ids) {
+        const distance = Math.abs(start + id.index - hit.index);
+        if (distance < bestDistance) {
+          best = id;
+          bestDistance = distance;
+        }
+      }
+      if (bestDistance > 500) continue;
+      const type = window.match(/operationType:"(\w+)"/)?.[1] || 'query';
+      const features = window.match(/featureSwitches:\[([^\]]*)\]/)?.[1];
+      return {
+        id: best[1],
+        method: type === 'mutation' ? 'POST' : 'GET',
+        features: features !== undefined ? featureNames(features) : null,
+      };
+    }
+    return null;
+  }
+
+  function applyFoundOp(op, found) {
+    const next = { ...op, id: found.id, method: found.method };
+    if (found.features && found.features.length) next.features = found.features;
+    return next;
   }
 
   async function resolveOp(name, force = false) {
     if (opCache.has(name) && !force) return opCache.get(name);
     const known = OPS[name];
     let op = { ...known, features: known.features ? [...known.features] : null };
+    let liveId = '';
     try {
-      const shell = await fetchShell();
+      const shell = await fetchShell(force);
       const urls = chunkUrls(shell.html);
       const main = urls[known.chunk] || urls.main;
       const candidates = [];
       if (main) candidates.push(main);
       // Timeline/search operations sometimes live in a lazily loaded chunk.
       for (const [chunkName, url] of Object.entries(urls)) {
-        if (url !== main && /Search|Timeline|Explore/i.test(chunkName)) candidates.push(url);
+        if (url !== main && /Search|Timeline|Explore|Tweet|Media/i.test(chunkName)) candidates.push(url);
       }
+      const deadline = Date.now() + OP_SCAN_BUDGET_MS;
       for (const url of [...new Set(candidates)]) {
-        const found = findOpInSource(await withTimeout(fetchChunk(url), 10000), name);
+        if (Date.now() > deadline) break;
+        const found = findOpInSource(await withTimeout(fetchChunk(url), 8000), name);
         if (found) {
-          op = { ...op, id: found.id, method: found.method };
-          if (found.features && found.features.length) op.features = found.features;
+          op = applyFoundOp(op, found);
+          liveId = found.id;
           break;
         }
       }
       if (!op.id) {
-        // Last resort: scan a few more bundles by URL. Small cap so a search
+        // Last resort: scan more bundles by URL. Bounded by time so a search
         // request cannot turn into downloading the whole client.
         const rest = [...new Set(Object.values(urls))]
           .filter((url) => !candidates.includes(url))
-          .slice(0, 8);
+          .slice(0, 12);
         for (const url of rest) {
-          const found = findOpInSource(await withTimeout(fetchChunk(url), 10000), name);
+          if (Date.now() > deadline) break;
+          const found = findOpInSource(await withTimeout(fetchChunk(url), 8000), name);
           if (found) {
-            op = { ...op, id: found.id, method: found.method };
-            if (found.features && found.features.length) op.features = found.features;
+            op = applyFoundOp(op, found);
+            liveId = found.id;
             break;
           }
         }
       }
+      if (liveId) await rememberOp(name, op);
     } catch { /* keep the known-good values */ }
-    opCache.set(name, op);
+
+    if (!op.id) {
+      const stored = await readStoredOp(name);
+      if (stored) {
+        op = {
+          ...op,
+          id: stored.id,
+          features: Array.isArray(stored.features) && stored.features.length
+            ? stored.features
+            : op.features,
+        };
+      }
+    }
+
+    if (!op.id && !force) {
+      // One live retry: a single failed shell or chunk fetch should not lose
+      // the request, and the retry refetches the shell.
+      return resolveOp(name, true);
+    }
+
+    if (op.id) opCache.set(name, op);
+    else opCache.delete(name);
     return op;
   }
 
@@ -648,6 +752,9 @@
   globalThis.XRF_API = {
     relatedVideos, searchVideos, tweet, setLike, setBookmark, XApiError,
     // Exposed for testing.
-    _internal: { createSigner, chunkUrls, findOpInSource, featureValueFromShell, parseTimeline, toItem, gql, animate },
+    _internal: {
+      createSigner, chunkUrls, findOpInSource, featureValueFromShell, parseTimeline, toItem, gql, animate,
+      resolveOp, readStoredOp, rememberOp,
+    },
   };
 })();

@@ -17,7 +17,25 @@ let clientSeq = 0;
 let senderId = '';
 let reconnectTimer = null;
 let pingTimer = null;
+// Recommendation and search requests used to share one chain, so a slow feed
+// lookup delayed every search behind it. They now run independently and the
+// shared history is merged when written.
 let discoveryChain = Promise.resolve();
+let searchChain = Promise.resolve();
+const HISTORY_LIMIT = 1500;
+
+function mergeHistory(...histories) {
+  const ids = new Set();
+  const media = new Set();
+  for (const history of histories) {
+    for (const id of history?.ids || []) ids.add(id);
+    for (const key of history?.media || []) media.add(key);
+  }
+  return {
+    ids: [...ids].filter(Boolean).slice(-HISTORY_LIMIT),
+    media: [...media].slice(-HISTORY_LIMIT),
+  };
+}
 
 async function discoverForRoom(event, stream, fetchPage, seedId = '') {
   const key = `wtDiscovery:${cfg.roomId}`;
@@ -28,9 +46,14 @@ async function discoverForRoom(event, stream, fetchPage, seedId = '') {
   const explicitCursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
   const result = await discover({ fetchPage, convert: toFeedItem, history: state,
     excludeIds, seedId, cursor: explicitCursor || state.cursors?.[stream] || '' });
-  const cursors = { ...state.cursors, [stream]: result.cursor };
+  // Feed and search may now finish out of order. Re-read before writing and
+  // merge, so the request that finishes second does not drop the ids the other
+  // just learned (which would resurface the same videos).
+  const latest = (await chrome.storage.session.get(key))[key] || {};
+  const history = mergeHistory(state, latest, result.history);
+  const cursors = { ...state.cursors, ...latest.cursors, [stream]: result.cursor };
   const boundedCursors = Object.fromEntries(Object.entries(cursors).slice(-50));
-  await chrome.storage.session.set({ [key]: { ...result.history, cursors: boundedCursors } });
+  await chrome.storage.session.set({ [key]: { ...history, cursors: boundedCursors } });
   return result;
 }
 
@@ -450,8 +473,8 @@ async function onEnvelope(envelope) {
     return;
   }
   if (event?.type === 'search:request') {
-    discoveryChain = discoveryChain.then(() => handleSearch(event)).catch(() => {});
-    await discoveryChain;
+    searchChain = searchChain.then(() => handleSearch(event)).catch(() => {});
+    await searchChain;
   }
 }
 

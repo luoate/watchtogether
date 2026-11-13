@@ -21,6 +21,7 @@
     "m0:syndication": "node scripts/check-syndication.js",
     "m2:check": "node scripts/m2-check.js",
     "bridge:check": "node scripts/bridge-check.js",
+    "xapi:check": "node scripts/xapi-check.js",
     "queue:check": "node scripts/queue-check.js",
     "crypto:check": "node scripts/crypto-check.js",
     "sync:shared": "node scripts/sync-shared.js"
