@@ -34,9 +34,15 @@ export class PollSession {
           const snapshot = await this.request('join', this.input);
           if (!this.active) return;
           this.token = snapshot.token;
-          this.cursor = snapshot.envelopes.at(-1)?.seq || 0;
           this.connected = true;
-          await this.handlers.join?.(snapshot);
+          if (this.hasJoined) {
+            this.handlers.reconnect?.();
+            await this.handlers.update?.({ ...snapshot, envelopes: snapshot.envelopes.filter(e => e.seq > this.cursor) });
+          } else {
+            await this.handlers.join?.(snapshot);
+            this.hasJoined = true;
+          }
+          this.cursor = snapshot.envelopes.at(-1)?.seq || this.cursor;
         }
         const update = await this.request(`poll?after=${this.cursor}`, null, 'GET');
         if (!this.active) return;
@@ -95,7 +101,7 @@ export function pollingRoom(base) {
   let presence = '';
   let agent;
   const notify = async (name, value) => {
-    for (const handler of listeners.get(name) || []) await handler(value);
+    for (const handler of [...(listeners.get(name) || [])]) await handler(value);
   };
   const metadata = async snapshot => {
     const next = JSON.stringify(snapshot.participants);
@@ -105,6 +111,7 @@ export function pollingRoom(base) {
   const socket = {
     connected: false,
     on(name, handler) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(handler); return socket; },
+    off(name, handler) { listeners.set(name, (listeners.get(name) || []).filter(fn => fn !== handler)); return socket; },
     emit(name, payload, ack) {
       if (stopped) return;
       if (name === 'room:join') {
@@ -114,7 +121,7 @@ export function pollingRoom(base) {
           update: async snapshot => { await metadata(snapshot); for (const e of snapshot.envelopes) await notify('room:msg', e); },
           reconnect: () => { socket.connected = true; },
           error: error => { socket.connected = false; notify('connect_error', error); },
-          closed: error => { if (error.status === 404) notify('room:closed', { reason: 'owner_closed' }); else ack?.({ ok: false, error: error.message }); },
+          closed: error => { if (error.status === 404) notify('room:closed', { roomId: payload.roomId, reason: 'owner_closed' }); else ack?.({ ok: false, error: error.message }); },
         });
       } else if (name === 'room:msg') {
         return session?.send(payload).catch(error => notify('connect_error', error));

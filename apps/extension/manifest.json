@@ -16,7 +16,8 @@
     "https://abs.twimg.com/*",
     "https://pbs.twimg.com/*",
     "http://localhost/*",
-    "http://127.0.0.1/*"
+    "http://127.0.0.1/*",
+    "https://watchtogether.flaredpond2.chatgpt.site/*"
   ],
   "content_scripts": [
     {
@@ -39,7 +40,8 @@
   "externally_connectable": {
     "matches": [
       "http://localhost/*",
-      "http://127.0.0.1/*"
+      "http://127.0.0.1/*",
+      "https://watchtogether.flaredpond2.chatgpt.site/*"
     ]
   },
   "action": {

@@ -62,7 +62,7 @@ try {
   room.on('connect', () => room.emit('room:join', { roomId: second.roomId, clientId: 'page-1', name: 'Page' }));
   room.on('room:snapshot', () => {});
   room.on('room:msg', e => { received = e; });
-  room.on('room:closed', () => { closed = true; });
+  room.on('room:closed', payload => { assert.equal(payload.roomId, second.roomId); closed = true; });
   await until(() => db.sqlite.prepare("SELECT COUNT(*) AS n FROM sessions WHERE room_id = ? AND kind = 'web'").get(second.roomId).n === 1);
   const agentToken = await new Promise(resolve => room.emit('agent:token:request', resolve));
   assert.equal(agentToken.ok, true);
@@ -72,9 +72,12 @@ try {
   await channel.send(JSON.stringify({ type: 'agent:msg', envelope: { ...envelope, roomId: second.roomId, senderId: 'agent-test' } }));
   await until(() => received);
   assert.equal(received.senderId, 'agent-test');
+  db.sqlite.prepare("DELETE FROM sessions WHERE room_id = ? AND kind = 'web'").run(second.roomId);
+  await channel.send(JSON.stringify({ type: 'agent:msg', envelope: { ...envelope, roomId: second.roomId, senderId: 'agent-test', clientSeq: 2 } }));
+  await until(() => received.clientSeq === 2);
   await request(`/api/rooms/${second.roomId}`, null, null, 'DELETE', { 'X-Owner-Token': second.ownerToken });
   await until(() => closed);
-  console.log('[ok] Real HTTP transport: page join, agent pairing, encrypted envelope delivery and room closure');
+  console.log('[ok] Real HTTP transport: page join, agent pairing, encrypted envelope delivery, session recovery and room closure');
 } finally {
   for (const socket of sockets) socket.disconnect ? socket.disconnect() : socket.close();
   server.closeAllConnections();

@@ -31,6 +31,11 @@ D1 runtime. The Worker build embeds frontend assets so it needs no undeclared
 asset binding. D1 is declared as `DB` in `.openai/hosting.json`; Sites applies
 the schema-only SQL migrations under `drizzle/` during publication.
 
+For the existing M2 suite against a running Sites preview, set `SITES_MODE=1`,
+`BASE_URL=http://127.0.0.1:8787`, and `AGENT_URL=http://127.0.0.1:8787/api`, then
+run `npm run m2:check`. This tests the actual extension resolver with mocked X
+responses, encrypted messages, shared queue controls and room closure.
+
 `npm run build:web` produces the original frontend for the Node service.
 
 ## Transport and retention

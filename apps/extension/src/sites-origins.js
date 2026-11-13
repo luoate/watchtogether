@@ -1,2 +1,2 @@
-// Filled by scripts/configure-extension-origin.js using the URL returned by Sites.
-export const SITE_ORIGINS = [];
+// Exact hosted origin returned by Sites; do not replace with a wildcard.
+export const SITE_ORIGINS = ["https://watchtogether.flaredpond2.chatgpt.site"];

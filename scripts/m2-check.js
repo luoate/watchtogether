@@ -1,4 +1,5 @@
 import { io } from 'socket.io-client';
+import { pollingRoom } from '../packages/shared/src/polling.js';
 import { WebSocket as NodeWebSocket } from 'ws';
 import { createCipher, generateRoomKey, publicRoomKey, randomId } from '@wt/shared';
 
@@ -274,7 +275,9 @@ async function main() {
   const clientId = randomId('c-');
   const cipher = await createCipher(roomKey, created.roomId);
 
-  const socket = io(BASE, { transports: ['websocket'], reconnection: false });
+  const socket = process.env.SITES_MODE === '1'
+    ? pollingRoom(BASE)
+    : io(BASE, { transports: ['websocket'], reconnection: false });
   await once(socket, 'connect');
   const snapshot = once(socket, 'room:snapshot');
   const joined = await emitAck(socket, 'room:join', {

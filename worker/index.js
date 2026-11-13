@@ -101,10 +101,11 @@ export async function api(request, env) {
   }
   if (path === '/api/rooms/public' && request.method === 'GET') {
     const now = Date.now();
-    return json({ rooms: await rows(db, `SELECT r.id AS roomId, r.name, r.created_at AS createdAt, r.last_active AS lastActive,
+    const rooms = await rows(db, `SELECT r.id AS roomId, r.name, r.created_at AS createdAt, r.last_active AS lastActive,
       (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.last_seen > ?) AS participants,
       EXISTS(SELECT 1 FROM sessions s WHERE s.room_id = r.id AND s.kind = 'agent' AND s.last_seen > ?) AS agentConnected,
-      ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS) });
+      ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
+    return json({ rooms: rooms.map(room => ({ ...room, agentConnected: Boolean(room.agentConnected) })) });
   }
   const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|agent-token|leave))?$/.exec(path);
   if (!match) fail('not_found', 404);
