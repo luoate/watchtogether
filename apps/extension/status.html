@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        width: 320px;
+        margin: 0;
+        padding: 14px;
+        background: #0b0d10;
+        color: #e8ecf3;
+        font: 13px/1.5 ui-sans-serif, system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      h1 { margin: 0 0 10px; font-size: 15px; }
+      dl { display: grid; grid-template-columns: 64px 1fr; gap: 6px 8px; margin: 0 0 12px; }
+      dt { color: #8b95a5; }
+      dd { margin: 0; overflow-wrap: anywhere; }
+      .ok { color: #34d399; }
+      .off { color: #fb7185; }
+      button {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid #252c37;
+        border-radius: 7px;
+        background: #171c24;
+        color: #e8ecf3;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover { border-color: #364150; }
+      p { margin: 10px 0 0; color: #8b95a5; font-size: 11px; line-height: 1.5; }
+      code { color: #cbd5e1; }
+    </style>
+  </head>
+  <body>
+    <h1>WatchTogether Agent</h1>
+    <dl>
+      <dt>状态</dt><dd id="status">读取中…</dd>
+      <dt>房间</dt><dd id="room">—</dd>
+      <dt>服务器</dt><dd id="server">—</dd>
+      <dt>代理</dt><dd id="agent">—</dd>
+      <dt>相关视频</dt><dd id="feed">—</dd>
+      <dt>最近错误</dt><dd id="feedError">—</dd>
+      <dt>更新</dt><dd id="time">—</dd>
+    </dl>
+    <button id="reconnect">重新连接</button>
+    <p>
+      房间密钥只保存在 <code>chrome.storage.session</code>，不会显示在这里。
+      重新配对请回到网页房间。
+    </p>
+    <script type="module" src="status.js"></script>
+  </body>
+</html>

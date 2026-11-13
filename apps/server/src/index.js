@@ -1,0 +1,505 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import express from 'express';
+import { Server as SocketServer } from 'socket.io';
+import { WebSocketServer } from 'ws';
+import {
+  ENVELOPE_LOG_LIMIT,
+  MAX_ENVELOPE_BYTES,
+  ROOM_CAPACITY,
+  ROOM_ID_ALPHABET,
+  cleanName,
+  isValidClientId,
+} from '@wt/shared';
+
+const PORT = Number(process.env.PORT || 8080);
+const AGENT_PORT = Number(process.env.AGENT_PORT || 8081);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const B64URL = /^[A-Za-z0-9_-]+$/;
+const MAX_CIPHERTEXT_CHARS = Math.ceil(MAX_ENVELOPE_BYTES * 1.4) + 128;
+
+const rooms = new Map();
+const app = express();
+app.disable('x-powered-by');
+
+// M0 development CORS: reflect the caller. Tighten this to a known origin
+// list before exposing the server publicly.
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+app.use(express.json({ limit: '128kb' }));
+
+function newRoomId() {
+  for (;;) {
+    const bytes = randomBytes(6);
+    let id = '';
+    for (let i = 0; i < 6; i += 1) {
+      id += ROOM_ID_ALPHABET[bytes[i] % ROOM_ID_ALPHABET.length];
+    }
+    if (!rooms.has(id)) return id;
+  }
+}
+
+function createRoom({ visibility = 'private', name = '' } = {}) {
+  const isPublic = visibility === 'public';
+  const room = {
+    id: newRoomId(),
+    token: randomBytes(32).toString('base64url'),
+    ownerToken: randomBytes(32).toString('base64url'),
+    visibility: isPublic ? 'public' : 'private',
+    name: isPublic ? cleanRoomName(name) || '未命名放映' : '',
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+    seq: 0,
+    envelopes: [],
+    participants: new Map(),
+    agents: new Set(),
+    agentTokens: new Set(),
+  };
+  rooms.set(room.id, room);
+  return room;
+}
+
+// Public metadata is the only thing the server stores about a room's meaning.
+// Envelopes stay opaque, and private room names are never stored or listed.
+function cleanRoomName(value) {
+  return String(value || '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
+function publicRoomSummary(room) {
+  return {
+    roomId: room.id,
+    name: room.name,
+    participants: room.participants.size,
+    capacity: ROOM_CAPACITY,
+    agentConnected: room.agents.size > 0,
+    createdAt: room.createdAt,
+    lastActive: room.lastActive,
+  };
+}
+
+function participantsOf(room) {
+  return [...room.participants.values()].map(({ socketId, ...participant }) => participant);
+}
+
+function ownerMatches(room, token) {
+  const supplied = Buffer.from(String(token || ''));
+  const expected = Buffer.from(room.ownerToken);
+  if (supplied.length !== expected.length) return false;
+  return timingSafeEqual(supplied, expected);
+}
+
+function ownerTokenFrom(req) {
+  const header = req.get('x-owner-token');
+  return typeof header === 'string' ? header : '';
+}
+
+function closeRoom(room) {
+  // Tell everyone before the seat list and room record disappear. The small
+  // delay lets Socket.IO flush the event before its sockets are dropped.
+  io.to(room.id).emit('room:closed', { roomId: room.id, reason: 'owner_closed' });
+  const agentMessage = JSON.stringify({
+    type: 'agent:room_closed',
+    roomId: room.id,
+    reason: 'owner_closed',
+  });
+  for (const agent of room.agents) {
+    try {
+      agent.send(agentMessage);
+    } catch {
+      // The close below still ends the connection.
+    }
+  }
+  room.participants.clear();
+  room.agentTokens.clear();
+  rooms.delete(room.id);
+  setTimeout(() => {
+    io.in(room.id).disconnectSockets(true);
+    for (const agent of room.agents) {
+      try {
+        agent.close(4004, 'room_closed');
+      } catch {
+        // Already closed.
+      }
+    }
+  }, 100).unref?.();
+}
+
+function validateEnvelope(input, roomId) {
+  if (!input || typeof input !== 'object') return null;
+  if (input.v !== 1 || input.roomId !== roomId) return null;
+  if (!isValidClientId(input.senderId)) return null;
+  if (!Number.isInteger(input.clientSeq) || input.clientSeq < 0) return null;
+  if (typeof input.nonce !== 'string' || input.nonce.length < 8 || input.nonce.length > 64) return null;
+  if (typeof input.ciphertext !== 'string' || input.ciphertext.length < 16) return null;
+  if (input.ciphertext.length > MAX_CIPHERTEXT_CHARS) return null;
+  if (!B64URL.test(input.nonce) || !B64URL.test(input.ciphertext)) return null;
+
+  // Rebuild the object so extra fields never reach another client.
+  return {
+    v: 1,
+    roomId,
+    senderId: input.senderId,
+    clientSeq: input.clientSeq,
+    nonce: input.nonce,
+    ciphertext: input.ciphertext,
+  };
+}
+
+function appendEnvelope(room, envelope) {
+  const stored = {
+    ...envelope,
+    seq: room.seq + 1,
+    serverTime: Date.now(),
+  };
+  room.seq = stored.seq;
+  room.envelopes.push(stored);
+  if (room.envelopes.length > ENVELOPE_LOG_LIMIT) {
+    room.envelopes.splice(0, room.envelopes.length - ENVELOPE_LOG_LIMIT);
+  }
+  room.lastActive = Date.now();
+  return stored;
+}
+
+function agentPayload(envelope) {
+  return JSON.stringify({ type: 'agent:msg', envelope });
+}
+
+function fanout(room, envelope, fromAgent) {
+  io.to(room.id).emit('room:msg', envelope);
+  const payload = agentPayload(envelope);
+  for (const agent of room.agents) {
+    if (agent !== fromAgent && agent.readyState === 1) agent.send(payload);
+  }
+}
+
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, rooms: rooms.size, uptime: process.uptime() });
+});
+
+app.get('/api/config', (req, res) => {
+  res.json({
+    capacity: ROOM_CAPACITY,
+    maxEnvelopeBytes: MAX_ENVELOPE_BYTES,
+    envelopeLogLimit: ENVELOPE_LOG_LIMIT,
+    agentPort: AGENT_PORT,
+  });
+});
+
+app.post('/api/rooms', (req, res) => {
+  const visibility = req.body?.visibility === 'public' ? 'public' : 'private';
+  const room = createRoom({ visibility, name: req.body?.name });
+  res.status(201).json({
+    roomId: room.id,
+    roomToken: room.token,
+    ownerToken: room.ownerToken,
+    capacity: ROOM_CAPACITY,
+    visibility: room.visibility,
+    name: room.name,
+  });
+});
+
+// Listed public rooms only. This is room metadata, never messages or video
+// URLs; the envelopes remain ciphertext. Defined before /api/rooms/:id so
+// "public" is not read as a room ID.
+app.get('/api/rooms/public', (req, res) => {
+  const now = Date.now();
+  const list = [];
+  for (const room of rooms.values()) {
+    if (room.visibility !== 'public') continue;
+    if (room.participants.size === 0 && room.agents.size === 0
+      && now - room.lastActive > 10 * 60_000) continue;
+    list.push(publicRoomSummary(room));
+  }
+  list.sort((a, b) => b.participants - a.participants || b.lastActive - a.lastActive);
+  res.json({ rooms: list.slice(0, 50) });
+});
+
+app.get('/api/rooms/:id', (req, res) => {
+  const room = rooms.get(String(req.params.id || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'room_not_found' });
+  return res.json({
+    roomId: room.id,
+    participants: participantsOf(room),
+    capacity: ROOM_CAPACITY,
+    agentConnected: room.agents.size > 0,
+    createdAt: room.createdAt,
+    visibility: room.visibility,
+    name: room.name,
+  });
+});
+
+app.patch('/api/rooms/:id', (req, res) => {
+  const room = rooms.get(String(req.params.id || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'room_not_found' });
+  if (!ownerMatches(room, ownerTokenFrom(req))) {
+    return res.status(403).json({ error: 'forbidden' });
+  }
+  if (room.visibility !== 'public') {
+    return res.status(400).json({ error: 'name_only_for_public' });
+  }
+  const name = cleanRoomName(req.body?.name);
+  if (!name) return res.status(400).json({ error: 'empty_name' });
+  room.name = name;
+  room.lastActive = Date.now();
+  return res.json({
+    roomId: room.id,
+    name: room.name,
+    visibility: room.visibility,
+  });
+});
+
+app.delete('/api/rooms/:id', (req, res) => {
+  const room = rooms.get(String(req.params.id || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'room_not_found' });
+  if (!ownerMatches(room, ownerTokenFrom(req))) {
+    return res.status(403).json({ error: 'forbidden' });
+  }
+  closeRoom(room);
+  return res.json({ ok: true, roomId: room.id });
+});
+
+// Optional production build. In development Vite serves the web app.
+const webDist = path.resolve(__dirname, '../../web/dist');
+if (fs.existsSync(webDist)) {
+  app.use(express.static(webDist));
+  app.use((req, res, next) => {
+    if (req.method !== 'GET') return next();
+    if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) return next();
+    return res.sendFile(path.join(webDist, 'index.html'));
+  });
+}
+
+const server = http.createServer(app);
+const io = new SocketServer(server, {
+  cors: { origin: true },
+  maxHttpBufferSize: 1_000_000,
+});
+
+io.on('connection', (socket) => {
+  socket.on('room:join', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    const roomId = String(payload?.roomId || '').toUpperCase();
+    const room = rooms.get(roomId);
+    if (!room) return reply({ ok: false, error: 'room_not_found' });
+    if (!isValidClientId(payload?.clientId)) return reply({ ok: false, error: 'bad_client' });
+
+    const clientId = payload.clientId;
+    const existing = room.participants.get(clientId);
+    if (!existing && room.participants.size >= ROOM_CAPACITY) {
+      return reply({ ok: false, error: 'room_full' });
+    }
+
+    // A refreshed tab with the same client id takes over the seat.
+    if (existing && existing.socketId !== socket.id) {
+      const old = io.sockets.sockets.get(existing.socketId);
+      if (old) old.disconnect(true);
+    }
+
+    const participant = {
+      clientId,
+      sessionId: String(payload.sessionId || '').slice(0, 64),
+      name: cleanName(payload.name) || '匿名',
+      joinedAt: Date.now(),
+      socketId: socket.id,
+    };
+    room.participants.set(clientId, participant);
+    socket.data.roomId = room.id;
+    socket.data.clientId = clientId;
+    socket.join(room.id);
+    room.lastActive = Date.now();
+
+    socket.emit('room:snapshot', {
+      roomId: room.id,
+      envelopes: room.envelopes,
+      participants: participantsOf(room),
+      capacity: ROOM_CAPACITY,
+      agentConnected: room.agents.size > 0,
+      serverTime: Date.now(),
+    });
+    io.to(room.id).emit('presence:update', participantsOf(room));
+    return reply({ ok: true });
+  });
+
+  socket.on('room:msg', (payload) => {
+    const room = socket.data.roomId ? rooms.get(socket.data.roomId) : null;
+    if (!room || !room.participants.has(socket.data.clientId)) return;
+    const envelope = validateEnvelope(payload, room.id);
+    if (!envelope) return;
+    const stored = appendEnvelope(room, envelope);
+    fanout(room, stored, null);
+  });
+
+  socket.on('agent:token:request', (first, second) => {
+    const ack = typeof first === 'function'
+      ? first
+      : (typeof second === 'function' ? second : null);
+    if (!ack) return;
+    const room = socket.data.roomId ? rooms.get(socket.data.roomId) : null;
+    if (!room || !room.participants.has(socket.data.clientId)) {
+      return ack({ ok: false, error: 'not_in_room' });
+    }
+    if (room.agentTokens.size >= 20) {
+      room.agentTokens.delete(room.agentTokens.values().next().value);
+    }
+    const token = randomBytes(24).toString('base64url');
+    room.agentTokens.add(token);
+    return ack({ ok: true, token });
+  });
+
+  socket.on('time:ping', (payload, ack) => {
+    if (typeof ack !== 'function') return;
+    ack({ t0: Number(payload?.t0) || Date.now(), tServer: Date.now() });
+  });
+
+  socket.on('disconnect', () => {
+    const room = socket.data.roomId ? rooms.get(socket.data.roomId) : null;
+    if (!room) return;
+    const participant = room.participants.get(socket.data.clientId);
+    if (participant && participant.socketId === socket.id) {
+      room.participants.delete(socket.data.clientId);
+      io.to(room.id).emit('presence:update', participantsOf(room));
+    }
+    room.lastActive = Date.now();
+  });
+});
+
+// The MV3 service worker uses a native WebSocket instead of bundling
+// socket.io-client. Keep that channel on its own port so it cannot collide
+// with Socket.IO's HTTP upgrade handling.
+const agentServer = http.createServer((req, res) => {
+  res.writeHead(426, { 'Content-Type': 'text/plain' });
+  res.end('WebSocket upgrade required\n');
+});
+const wss = new WebSocketServer({ server: agentServer, path: '/agent' });
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.roomId = null;
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  ws.on('message', (raw) => {
+    if (raw.length > MAX_CIPHERTEXT_CHARS + 4096) return;
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'agent:hello') {
+      if (ws.roomId) return;
+      const room = rooms.get(String(msg.roomId || '').toUpperCase());
+      if (!room) {
+        ws.close(4004, 'room_not_found');
+        return;
+      }
+      const token = String(msg.roomToken || '');
+      if (token !== room.token && !room.agentTokens.has(token)) {
+        ws.close(4003, 'bad_token');
+        return;
+      }
+      if (room.agents.size >= 3) {
+        ws.close(4005, 'agent_limit');
+        return;
+      }
+      ws.roomId = room.id;
+      room.agents.add(ws);
+      room.lastActive = Date.now();
+      ws.send(JSON.stringify({ type: 'agent:snapshot', envelopes: room.envelopes }));
+      io.to(room.id).emit('agent:status', { connected: true });
+      console.log(`[agent] connected room=${room.id} agents=${room.agents.size}`);
+      return;
+    }
+
+    if (!ws.roomId) return;
+    const room = rooms.get(ws.roomId);
+    if (!room) return;
+
+    if (msg.type === 'agent:ping') {
+      ws.send(JSON.stringify({ type: 'agent:pong' }));
+      return;
+    }
+
+    if (msg.type !== 'agent:msg') return;
+    const envelope = validateEnvelope(msg.envelope, room.id);
+    if (!envelope) return;
+    const stored = appendEnvelope(room, envelope);
+    fanout(room, stored, ws);
+  });
+
+  ws.on('close', () => {
+    if (!ws.roomId) return;
+    const room = rooms.get(ws.roomId);
+    if (!room) return;
+    room.agents.delete(ws);
+    room.lastActive = Date.now();
+    if (room.agents.size === 0) {
+      io.to(room.id).emit('agent:status', { connected: false });
+    }
+    console.log(`[agent] disconnected room=${room.id} agents=${room.agents.size}`);
+  });
+
+  ws.on('error', () => {});
+});
+
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch {
+      // The close handler cleans up.
+    }
+  }
+}, 30_000);
+heartbeat.unref?.();
+
+const roomSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [id, room] of rooms) {
+    if (room.participants.size === 0 && room.agents.size === 0 && now - room.lastActive > 10 * 60_000) {
+      rooms.delete(id);
+    }
+  }
+}, 30_000);
+roomSweep.unref?.();
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[wt] HTTP/Socket.IO on http://0.0.0.0:${PORT}`);
+});
+agentServer.listen(AGENT_PORT, '0.0.0.0', () => {
+  console.log(`[wt] agent WebSocket on ws://0.0.0.0:${AGENT_PORT}/agent`);
+});
+
+function shutdown() {
+  io.close();
+  wss.close();
+  agentServer.close();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 3000).unref();
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

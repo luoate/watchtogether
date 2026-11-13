@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import worker from '../worker/index.js';
+import { localD1 } from './local-d1.js';
+import { serveWorker } from './dev-sites.js';
+import { pollingRoom, PollingAgent } from '../packages/shared/src/polling.js';
+
+const db = localD1();
+const server = serveWorker(worker, db, 0);
+await new Promise(resolve => server.once('listening', resolve));
+const base = `http://127.0.0.1:${server.address().port}`;
+const sockets = [];
+async function request(path, data, token, method = data ? 'POST' : 'GET', headers = {}) {
+  const response = await fetch(`${base}${path}`, { method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+    ...(data ? { body: JSON.stringify(data) } : {}),
+  });
+  return { status: response.status, data: await response.json() };
+}
+const until = async predicate => {
+  const end = Date.now() + 8000;
+  while (!predicate()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 30)); }
+};
+try {
+  const made = await request('/api/rooms', { visibility: 'public', name: 'Test room' });
+  assert.equal(made.status, 201);
+  const id = made.data.roomId;
+  const prefix = `/api/rooms/${id}`;
+  const join = clientId => request(`${prefix}/join`, { clientId, sessionId: 'test', name: clientId });
+  const [one, two, three, full] = await Promise.all(['client-1', 'client-2', 'client-3', 'client-4'].map(join));
+  assert.equal(one.status, 200); assert.equal(two.status, 200); assert.equal(three.status, 200); assert.equal(full.status, 409);
+  assert.equal((await request('/api/rooms/public')).data.rooms[0].participants, 3);
+  const takeover = await join('client-1');
+  assert.equal((await request(`${prefix}/poll`, null, one.data.token)).status, 401);
+  const token = takeover.data.token;
+  assert.equal((await request(`${prefix}/poll`)).status, 401);
+  const envelope = { v: 1, roomId: id, senderId: 'client-1', clientSeq: 1, nonce: 'abcdefgh', ciphertext: 'abcdefghijklmnop' };
+  assert.equal((await request(`${prefix}/messages`, { ...envelope, senderId: 'client-2' }, token)).status, 400);
+  assert.equal((await request(`${prefix}/messages`, { ...envelope, roomId: 'AAAAAA' }, token)).status, 400);
+  assert.equal((await request(`${prefix}/messages`, envelope, token)).status, 200);
+  assert.equal((await request(`${prefix}/messages`, envelope, token)).status, 200);
+  const messages = (await request(`${prefix}/poll`, null, two.data.token)).data.envelopes;
+  assert.equal(messages.length, 1);
+  assert.equal((await request(`${prefix}/poll?after=${messages[0].seq}`, null, token)).data.envelopes.length, 0);
+  assert.equal((await request(`${prefix}/join`, { kind: 'agent', clientId: 'agent-1', roomToken: 'bad' })).status, 403);
+  const grant = (await request(`${prefix}/agent-token`, {}, token)).data.token;
+  const agent = await request(`${prefix}/join`, { kind: 'agent', clientId: 'agent-1', roomToken: grant });
+  assert.equal(agent.status, 200);
+  assert.equal((await request(`${prefix}/poll`, null, token)).data.agentConnected, true);
+  db.sqlite.prepare('UPDATE sessions SET last_seen = ? WHERE kind = ?').run(Date.now() - 100_000, 'agent');
+  assert.equal((await request(`${prefix}/poll`, null, token)).data.agentConnected, false);
+  assert.equal((await request(prefix, { name: 'Renamed' }, null, 'PATCH', { 'X-Owner-Token': 'wrong' })).status, 403);
+  assert.equal((await request(prefix, { name: 'Renamed' }, null, 'PATCH', { 'X-Owner-Token': made.data.ownerToken })).data.name, 'Renamed');
+  assert.equal((await request(prefix, null, null, 'DELETE', { 'X-Owner-Token': made.data.ownerToken })).status, 200);
+  assert.equal((await request(`${prefix}/poll`, null, token)).status, 404);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS count FROM envelopes').get().count, 0);
+  console.log('[ok] D1 SQL: capacity, takeover, authentication, replay deduplication, cursors, agent leases, owner actions and cascade deletion');
+
+  const second = (await request('/api/rooms', {})).data;
+  let received = null;
+  let closed = false;
+  const room = pollingRoom(base); sockets.push(room);
+  room.on('connect', () => room.emit('room:join', { roomId: second.roomId, clientId: 'page-1', name: 'Page' }));
+  room.on('room:snapshot', () => {});
+  room.on('room:msg', e => { received = e; });
+  room.on('room:closed', () => { closed = true; });
+  await until(() => db.sqlite.prepare("SELECT COUNT(*) AS n FROM sessions WHERE room_id = ? AND kind = 'web'").get(second.roomId).n === 1);
+  const agentToken = await new Promise(resolve => room.emit('agent:token:request', resolve));
+  assert.equal(agentToken.ok, true);
+  const channel = new PollingAgent(base, 'agent-test'); sockets.push(channel);
+  channel.onopen = () => channel.send(JSON.stringify({ type: 'agent:hello', roomId: second.roomId, roomToken: agentToken.token }));
+  await until(() => channel.session?.token);
+  await channel.send(JSON.stringify({ type: 'agent:msg', envelope: { ...envelope, roomId: second.roomId, senderId: 'agent-test' } }));
+  await until(() => received);
+  assert.equal(received.senderId, 'agent-test');
+  await request(`/api/rooms/${second.roomId}`, null, null, 'DELETE', { 'X-Owner-Token': second.ownerToken });
+  await until(() => closed);
+  console.log('[ok] Real HTTP transport: page join, agent pairing, encrypted envelope delivery and room closure');
+} finally {
+  for (const socket of sockets) socket.disconnect ? socket.disconnect() : socket.close();
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  db.sqlite.close();
+}

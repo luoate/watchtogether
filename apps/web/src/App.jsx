@@ -1,0 +1,2961 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { roomConnection } from './transport.js';
+import {
+  MAX_FEED_BATCH,
+  MAX_QUEUE_ITEMS,
+  MSG,
+  ROOM_CAPACITY,
+  generateRoomKey,
+  publicRoomKey,
+  randomId,
+} from '@wt/shared';
+import { createCipher } from './crypto.js';
+import { Icon } from './icons.jsx';
+import { insertQueue } from './queue.js';
+import { useTheme } from './theme.js';
+import './styles.css';
+
+const SERVER_URL =
+  import.meta.env.VITE_SERVER_URL ||
+  (location.port === '5173'
+    ? `${location.protocol}//${location.hostname}:8080`
+    : location.origin);
+
+function deriveAgentUrl(serverUrl) {
+  if (import.meta.env.VITE_TRANSPORT === 'polling') return new URL('/api', serverUrl).toString();
+  try {
+    const url = new URL(serverUrl);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.port = '8081';
+    url.pathname = '/agent';
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return 'ws://localhost:8081/agent';
+  }
+}
+
+const AGENT_URL = import.meta.env.VITE_AGENT_URL || deriveAgentUrl(SERVER_URL);
+
+function getOrCreate(storageKey, factory) {
+  let value = sessionStorage.getItem(storageKey);
+  if (!value) {
+    value = factory();
+    sessionStorage.setItem(storageKey, value);
+  }
+  return value;
+}
+
+function roomIdFromPath() {
+  const match = location.pathname.match(/^\/r\/([A-Z0-9]{6})\/?$/);
+  return match ? match[1] : null;
+}
+
+function keyFromHash() {
+  const raw = location.hash.startsWith('#') ? location.hash.slice(1) : '';
+  return new URLSearchParams(raw).get('k') || '';
+}
+
+function formatTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${minutes}:${String(rest).padStart(2, '0')}`;
+}
+
+function formatClock(ms) {
+  try {
+    return new Date(ms || Date.now()).toLocaleTimeString('zh-CN', {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function isHttpsHost(url, hostname) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname === hostname;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeAspect(raw) {
+  if (!Array.isArray(raw) || raw.length !== 2) return 0;
+  const width = Number(raw[0]);
+  const height = Number(raw[1]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0;
+  return Math.min(3, Math.max(0.33, width / height));
+}
+
+// Feed items arrive inside encrypted room messages, but the sender is still an
+// untrusted room member. Only allow direct X CDN video URLs and pbs posters.
+function sanitizeItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '');
+  if (!/^\d{5,25}$/.test(id)) return null;
+
+  const seen = new Set();
+  const variants = (Array.isArray(raw.variants) ? raw.variants : [])
+    .filter((variant) => typeof variant?.url === 'string' && isHttpsHost(variant.url, 'video.twimg.com'))
+    .filter((variant) => {
+      if (seen.has(variant.url)) return false;
+      seen.add(variant.url);
+      return true;
+    })
+    .slice(0, 8)
+    .map((variant) => ({
+      url: variant.url,
+      bitrate: Number(variant.bitrate) || 0,
+      contentType: 'video/mp4',
+    }))
+    .sort((a, b) => b.bitrate - a.bitrate);
+  if (!variants.length) return null;
+
+  const poster = String(raw.poster || '');
+  return {
+    id,
+    handle: String(raw.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30),
+    text: String(raw.text || '')
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .trim()
+      .slice(0, 1000),
+    poster: isHttpsHost(poster, 'pbs.twimg.com') ? poster : '',
+    aspect: sanitizeAspect(raw.aspect),
+    variants,
+  };
+}
+
+function sanitizeItems(list) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const item = sanitizeItem(raw);
+    if (!item || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+    if (out.length >= MAX_FEED_BATCH) break;
+  }
+  return out;
+}
+
+function mergeQueue(current, incoming) {
+  const seen = new Set(current.map((item) => item.id));
+  const next = [...current];
+  for (const item of incoming) {
+    if (!item || seen.has(item.id)) continue;
+    seen.add(item.id);
+    if (next.length >= MAX_QUEUE_ITEMS) break;
+    next.push(item);
+  }
+  return next;
+}
+
+// Insert new items directly after a known item, or append when that item is
+// already gone. Every client runs this same function over the same event, so
+// the resulting order is deterministic. Existing items are never dropped;
+// when the queue is full, the new tail is simply not accepted.
+// Implemented in ./queue.js so the ordering can be tested without a browser.
+
+const MAX_FEED_RESEEDS = 3;
+const MAX_SEARCH_QUERY = 120;
+
+// Sync is deliberately loose: a sub-second difference is invisible when two
+// people watch on separate screens, and constant hard seeks are worse than a
+// little drift. Playback rate is nudged only for larger gaps, and a hard seek
+// happens only when the two devices have really drifted apart.
+// Watchability comes first: keep a generous window before correcting, then
+// nudge gently. Only a real desync (stall, channel change) is worth a seek.
+const SYNC_TOLERANCE_S = 1.2;
+const SYNC_HARD_SEEK_S = 4;
+const SYNC_PAUSED_TOLERANCE_S = 0.8;
+
+const RANDOM_TOPICS = [
+  'cats', 'dogs', 'space', 'football', 'basketball', 'music', 'anime',
+  'gaming', 'cooking', 'travel', 'nature', 'dance', 'art', 'cars',
+  'science', 'comedy', 'skateboarding', 'satisfying',
+];
+
+function extractTweetIds(text) {
+  const ids = [];
+  for (const token of String(text || '').split(/[\s,，;；]+/)) {
+    const match = token.match(/\/status\/(\d{5,25})/) || token.match(/^(\d{5,25})$/);
+    if (match?.[1]) ids.push(match[1]);
+  }
+  return [...new Set(ids)].slice(0, MAX_FEED_BATCH);
+}
+
+function Brand({ compact = false }) {
+  return (
+    <div className={`brand${compact ? ' compact' : ''}`}>
+      <span className="brand-mark" aria-hidden="true">
+        <Icon name="film" size={compact ? 15 : 18} />
+      </span>
+      <span className="brand-name">WatchTogether</span>
+    </div>
+  );
+}
+
+function ThemeToggle({ theme, onToggle }) {
+  const next = theme === 'dark' ? '浅色' : '深色';
+  return (
+    <button
+      type="button"
+      className="icon-button theme-toggle"
+      onClick={onToggle}
+      title={`切换到${next}模式`}
+      aria-label={`切换到${next}模式`}
+    >
+      <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+    </button>
+  );
+}
+
+function Home() {
+  const [roomId, setRoomId] = useState('');
+  const [roomKey, setRoomKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [isPublic, setIsPublic] = useState(false);
+  const [publicName, setPublicName] = useState('');
+  const [publicRooms, setPublicRooms] = useState([]);
+  const [publicError, setPublicError] = useState('');
+  const [listVersion, setListVersion] = useState(0);
+  const [theme, toggleTheme] = useTheme();
+
+  useEffect(() => {
+    let alive = true;
+    async function loadPublicRooms() {
+      try {
+        const response = await fetch(`${SERVER_URL}/api/rooms/public`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        if (!alive) return;
+        setPublicRooms(Array.isArray(data.rooms) ? data.rooms : []);
+        setPublicError('');
+      } catch (err) {
+        if (alive) setPublicError(`公开房间列表载入失败：${err.message}`);
+      }
+    }
+    loadPublicRooms();
+    const timer = setInterval(loadPublicRooms, 15_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [listVersion]);
+
+  async function createRoom() {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`${SERVER_URL}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          isPublic
+            ? { visibility: 'public', name: publicName.trim() }
+            : { visibility: 'private' },
+        ),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      // The owner token is the only proof of ownership. Keep it in this
+      // browser so the room can be renamed or destroyed after a reload.
+      if (data.ownerToken) {
+        localStorage.setItem(`wt:owner:${data.roomId}`, data.ownerToken);
+      }
+      const key = isPublic ? publicRoomKey(data.roomId) : generateRoomKey();
+      sessionStorage.setItem(`wt:key:${data.roomId}`, key);
+      location.href = isPublic
+        ? `/r/${data.roomId}`
+        : `/r/${data.roomId}#k=${key}`;
+    } catch (err) {
+      setError(`创建失败：${err.message}`);
+      setBusy(false);
+    }
+  }
+
+  function joinRoom(event) {
+    event.preventDefault();
+    const id = roomId.trim().toUpperCase();
+    if (!/^[A-Z0-9]{6}$/.test(id)) {
+      setError('房间号是 6 位字母数字');
+      return;
+    }
+    const key = roomKey.trim();
+    if (key) sessionStorage.setItem(`wt:key:${id}`, key);
+    else sessionStorage.removeItem(`wt:key:${id}`);
+    // A public room derives its key from the room ID on the room page; a
+    // private room without a key will ask for one there.
+    location.href = `/r/${id}`;
+  }
+
+  function joinPublic(room) {
+    sessionStorage.removeItem(`wt:key:${room.roomId}`);
+    location.href = `/r/${room.roomId}`;
+  }
+
+  return (
+    <div className="entry">
+      <header className="entry-top">
+        <Brand />
+        <ThemeToggle theme={theme} onToggle={toggleTheme} />
+      </header>
+
+      <main className="entry-main">
+        <section className="entry-copy">
+          <p className="eyebrow">远程同步放映</p>
+          <h1>一台电脑解析，<br />所有设备同看</h1>
+          <p className="entry-lede">
+            Chrome 扩展从 X 取视频、搜索和推荐流。房间消息
+            <span className="term">端到端加密</span>，视频直连 X CDN，不经过服务器。
+          </p>
+          <ol className="steps">
+            <li>创建房间，把邀请链接发给对方；公开房间不用密钥</li>
+            <li>电脑端连接扩展，粘贴链接，或用关键词、随机推荐找视频</li>
+            <li>手机打开链接加入，播放与进度保持同步</li>
+          </ol>
+        </section>
+
+        <section className="entry-card" aria-labelledby="entry-card-title">
+          <div className="entry-card-head">
+            <h2 id="entry-card-title">进入放映</h2>
+            <span className="meta">{isPublic ? '公开房间' : '端到端加密'}</span>
+          </div>
+
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={isPublic}
+              onChange={(event) => setIsPublic(event.target.checked)}
+            />
+            <span className="check-copy">
+              <strong>公开房间</strong>
+              <small>列在主页，凭房间号加入，不用密钥 · 内容不保密</small>
+            </span>
+          </label>
+
+          {isPublic ? (
+            <label className="field">
+              <span>房间名称</span>
+              <input
+                className="input"
+                value={publicName}
+                onChange={(event) => setPublicName(event.target.value)}
+                placeholder="例如 周五夜场"
+                maxLength={40}
+              />
+            </label>
+          ) : null}
+
+          <button className="btn primary block" onClick={createRoom} disabled={busy}>
+            {busy ? '正在创建' : isPublic ? '创建公开房间' : '创建私人房间'}
+            {busy ? null : <Icon name="arrow-right" size={17} />}
+          </button>
+
+          <div className="rule"><span>或加入已有房间</span></div>
+
+          <form onSubmit={joinRoom} className="form-stack">
+            <label className="field">
+              <span>房间号</span>
+              <input
+                className="input"
+                value={roomId}
+                onChange={(event) => setRoomId(event.target.value.toUpperCase())}
+                placeholder="ABC234"
+                maxLength={6}
+                autoCapitalize="characters"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <label className="field">
+              <span>房间密钥（私人房间）</span>
+              <input
+                className="input"
+                value={roomKey}
+                onChange={(event) => setRoomKey(event.target.value)}
+                placeholder="公开房间可留空，邀请链接里是 #k= 后面那段"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <button className="btn secondary block" type="submit">加入房间</button>
+          </form>
+
+          {error ? <p className="error" role="alert">{error}</p> : null}
+
+          <p className="entry-note">
+            <Icon name="lock" size={14} />
+            私人房间的密钥只留在链接的 # 片段里，不会发送给服务器
+          </p>
+        </section>
+      </main>
+
+      <section className="entry-public" aria-labelledby="public-rooms-title">
+        <div className="public-head">
+          <div>
+            <h2 id="public-rooms-title">公开房间</h2>
+            <p className="public-note">
+              房间号就是钥匙，任何人都能加入。需要私密时请创建私人房间。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => setListVersion((value) => value + 1)}
+          >
+            <Icon name="refresh" size={15} />
+            刷新
+          </button>
+        </div>
+
+        {publicError ? <p className="error" role="alert">{publicError}</p> : null}
+
+        {publicRooms.length ? (
+          <div className="public-grid">
+            {publicRooms.map((room) => (
+              <article className="public-card" key={room.roomId}>
+                <div className="public-card-copy">
+                  <strong>{room.name || '未命名放映'}</strong>
+                  <span className="public-meta">
+                    <span className="mono">{room.roomId}</span>
+                    <span>{room.participants}/{room.capacity} 人</span>
+                    <span className={room.agentConnected ? 'public-live' : ''}>
+                      {room.agentConnected ? '解析端在线' : '解析端离线'}
+                    </span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => joinPublic(room)}
+                >
+                  加入
+                </button>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p className="public-empty">还没有公开房间。勾选“公开房间”创建一个。</p>
+        )}
+      </section>
+
+      <footer className="entry-foot">
+        <span>视频直连 video.twimg.com，不被本应用代理</span>
+        <details className="quiet-details entry-conn">
+          <summary>连接信息</summary>
+          <p className="fineprint">
+            服务器 <code>{SERVER_URL}</code><br />
+            电脑端代理 <code>{AGENT_URL}</code>
+          </p>
+        </details>
+      </footer>
+    </div>
+  );
+}
+
+function Room({ roomId }) {
+  const [roomKey, setRoomKey] = useState(() => {
+    const fromHash = keyFromHash();
+    if (fromHash) sessionStorage.setItem(`wt:key:${roomId}`, fromHash);
+    return fromHash || sessionStorage.getItem(`wt:key:${roomId}`) || '';
+  });
+  const [manualKey, setManualKey] = useState('');
+  const [keyReady, setKeyReady] = useState(false);
+  const [keyError, setKeyError] = useState('');
+  const [roomInfo, setRoomInfo] = useState(null);
+  const [roomInfoState, setRoomInfoState] = useState('loading');
+  const [roomInfoRetry, setRoomInfoRetry] = useState(0);
+
+  const [name, setName] = useState(() => sessionStorage.getItem('wt:name') || '');
+  const [role, setRole] = useState(() => {
+    const stored = localStorage.getItem('wt:role');
+    if (stored === 'host' || stored === 'viewer') return stored;
+    return window.matchMedia('(pointer: coarse)').matches ? 'viewer' : 'host';
+  });
+  const [joined, setJoined] = useState(false);
+  const [participants, setParticipants] = useState([]);
+  const [agentConnected, setAgentConnected] = useState(false);
+  const [status, setStatusText] = useState('');
+  // The page footer sits outside the fullscreen element, so its status line is
+  // invisible exactly where the in-player discovery buttons are used. Mirror
+  // every status change into a short toast inside the player as well. The
+  // nonce makes an identical message (for example clicking "补充推荐" twice)
+  // raise the toast again instead of being swallowed by React's equality check.
+  const [statusNonce, setStatusNonce] = useState(0);
+  const [toastMessage, setToastMessage] = useState('');
+  const setStatus = useCallback((message) => {
+    setStatusText(message);
+    setStatusNonce((value) => value + 1);
+  }, []);
+  const [decryptFailures, setDecryptFailures] = useState(0);
+  const [theme, toggleTheme] = useTheme();
+
+  const [chat, setChat] = useState([]);
+  const [chatInput, setChatInput] = useState('');
+  const [envelopes, setEnvelopes] = useState([]);
+
+  const [currentItem, setCurrentItem] = useState(null);
+  const [playback, setPlayback] = useState(null);
+  const [variantIndex, setVariantIndex] = useState(0);
+  // Mobile browsers block unmuted autoplay until the page has been touched.
+  // We fall back to muted playback (picture immediately) and show a button
+  // that turns sound on with the first real tap.
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [soundPrompt, setSoundPrompt] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [mediaError, setMediaError] = useState('');
+  const [mediaRetry, setMediaRetry] = useState(0);
+  const [videoAspect, setVideoAspect] = useState(16 / 9);
+  const [positionMs, setPositionMs] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [queue, setQueue] = useState([]);
+  const [queueCursor, setQueueCursor] = useState(-1);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [theater, setTheater] = useState(false);
+  const isPublicRoom = roomInfo?.visibility === 'public';
+
+  const [ownerToken, setOwnerToken] = useState(
+    () => localStorage.getItem(`wt:owner:${roomId}`) || '',
+  );
+  const [roomClosed, setRoomClosed] = useState(false);
+  const [manageName, setManageName] = useState('');
+  const [manageBusy, setManageBusy] = useState(false);
+  const [manageError, setManageError] = useState('');
+  const [confirmDestroy, setConfirmDestroy] = useState(false);
+
+  const [extensionId, setExtensionId] = useState(
+    () => localStorage.getItem('wt:extensionId') || '',
+  );
+  const [tweetId, setTweetId] = useState('');
+  const [bulkLinks, setBulkLinks] = useState('');
+
+  const socketRef = useRef(null);
+  const cipherRef = useRef(null);
+  const videoRef = useRef(null);
+  const playerRef = useRef(null);
+  const currentItemRef = useRef(null);
+  const playbackRef = useRef(null);
+  const offsetRef = useRef(0);
+  const seenRef = useRef(new Set());
+  const sendChainRef = useRef(Promise.resolve());
+  const seekingRef = useRef(false);
+  const seekValueRef = useRef(0);
+  const seekInputRef = useRef(null);
+  const pointerActiveRef = useRef(false);
+  const seekBroadcastTimerRef = useRef(null);
+  const seekFallbackTimerRef = useRef(null);
+  const lastSeekBroadcastRef = useRef(0);
+  const lastLocalSeekAtRef = useRef(0);
+  const lastLocalSeekAnchorRef = useRef(0);
+  const queueRef = useRef([]);
+  const queueCursorRef = useRef(-1);
+  const feedSeedRef = useRef(null);
+  const feedCursorRef = useRef('');
+  const feedPendingRef = useRef(false);
+  const feedRequestIdRef = useRef('');
+  const feedTriedRef = useRef(new Set());
+  const feedReseedRef = useRef(0);
+  const feedInsertAfterRef = useRef('');
+  const feedAutoPlayRef = useRef(false);
+  const searchRequestIdRef = useRef('');
+  const searchPendingRef = useRef(false);
+  const searchTimeoutRef = useRef(null);
+  const autoAdvanceRef = useRef(false);
+  const agentConnectedRef = useRef(false);
+  const roomClosedRef = useRef(false);
+  const suppressClickRef = useRef(0);
+  const roleRef = useRef(role);
+  const soundEnabledRef = useRef(false);
+  const userMutedRef = useRef(false);
+  const chatListRef = useRef(null);
+  const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
+  const sessionIdRef = useRef(getOrCreate('wt:sessionId', () => randomId('s-')));
+  const clientSeqRef = useRef(Number(sessionStorage.getItem('wt:clientSeq') || 0));
+
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
+
+  useEffect(() => {
+    if (roomInfoState !== 'ready') return;
+    setManageName(roomInfo?.name || '');
+  }, [roomInfoState, roomInfo?.name]);
+
+  useEffect(() => {
+    if (keyFromHash()) {
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+  }, []);
+
+  // Public rooms have no secret link: the key is derived from the room number.
+  // Ask the server whether this room is public before demanding a key.
+  useEffect(() => {
+    let alive = true;
+    setRoomInfoState('loading');
+    fetch(`${SERVER_URL}/api/rooms/${roomId}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!alive) return;
+        if (!data) {
+          setRoomInfoState('error');
+          return;
+        }
+        setRoomInfo(data);
+        setRoomInfoState('ready');
+        if (data.visibility === 'public') {
+          // Always derive and overwrite: a stale key from sessionStorage (for
+          // example a room id reused after deletion) would silently fail to
+          // decrypt a public room.
+          const key = publicRoomKey(roomId);
+          sessionStorage.setItem(`wt:key:${roomId}`, key);
+          setRoomKey(key);
+        }
+      })
+      .catch(() => {
+        if (alive) setRoomInfoState('error');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [roomId, roomInfoRetry]);
+
+  useEffect(() => {
+    function onChange() {
+      setIsFullscreen(Boolean(document.fullscreenElement || document.webkitFullscreenElement));
+    }
+    document.addEventListener('fullscreenchange', onChange);
+    document.addEventListener('webkitfullscreenchange', onChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange);
+      document.removeEventListener('webkitfullscreenchange', onChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!status) return undefined;
+    setToastMessage(status);
+    // Long error explanations need longer than a one-line confirmation.
+    const timer = setTimeout(() => setToastMessage(''), status.length > 60 ? 7000 : 4200);
+    return () => clearTimeout(timer);
+  }, [status, statusNonce]);
+
+  useEffect(() => {
+    if (!theater) return undefined;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = previous;
+    };
+  }, [theater]);
+
+  useEffect(() => {
+    let alive = true;
+    if (!roomKey) return undefined;
+    setKeyError('');
+    createCipher(roomKey, roomId)
+      .then((cipher) => {
+        if (!alive) return;
+        cipherRef.current = cipher;
+        setKeyReady(true);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        cipherRef.current = null;
+        setKeyReady(false);
+        setKeyError(`房间密钥无效：${err.message}`);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [roomKey, roomId]);
+
+  useEffect(() => () => {
+    socketRef.current?.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const list = chatListRef.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [chat.length]);
+
+  function serverNow() {
+    return Date.now() + offsetRef.current;
+  }
+
+  function pingClock() {
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) return;
+    const t0 = Date.now();
+    socket.emit('time:ping', { t0 }, (response) => {
+      if (!response || !Number.isFinite(response.tServer)) return;
+      offsetRef.current = response.tServer - (t0 + Date.now()) / 2;
+    });
+  }
+
+  useEffect(() => {
+    const timer = setInterval(pingClock, 15_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Calls play() and, on mobile, degrades to muted autoplay when the browser
+  // refuses to start a video with sound without a user gesture. Muted playback
+  // still shows the picture; the player then asks for one tap to enable audio.
+  async function playVideo({ userGesture = false } = {}) {
+    const video = videoRef.current;
+    if (!video) return false;
+    if (userGesture) {
+      video.muted = false;
+      soundEnabledRef.current = true;
+      userMutedRef.current = false;
+    } else if (soundEnabledRef.current && video.muted) {
+      video.muted = false;
+    }
+    try {
+      await video.play();
+      setIsMuted(video.muted);
+      if (video.muted) {
+        setAutoplayBlocked(false);
+        setSoundPrompt(!userMutedRef.current);
+        if (!userMutedRef.current) soundEnabledRef.current = false;
+      } else {
+        setAutoplayBlocked(false);
+        setSoundPrompt(false);
+        soundEnabledRef.current = true;
+      }
+      return true;
+    } catch (error) {
+      if (error?.name === 'AbortError') return false;
+      if (userGesture) {
+        setAutoplayBlocked(true);
+        setSoundPrompt(false);
+        setStatus('浏览器仍然阻止了播放，请再点一次画面');
+        return false;
+      }
+      if (error?.name === 'NotAllowedError' && !video.muted) {
+        try {
+          video.muted = true;
+          userMutedRef.current = false;
+          await video.play();
+          setIsMuted(true);
+          setAutoplayBlocked(false);
+          setSoundPrompt(true);
+          setStatus('已静音播放，点画面开启声音');
+          return true;
+        } catch (mutedError) {
+          if (mutedError?.name === 'AbortError') return false;
+          setAutoplayBlocked(true);
+          setSoundPrompt(false);
+          setStatus('浏览器阻止了自动播放，请点一下画面开始');
+          return false;
+        }
+      }
+      setStatus(`播放失败：${error?.message || '未知错误'}`);
+      return false;
+    }
+  }
+
+  // A tap/click on the video area. If the shared state says "playing", this
+  // only fixes local playback; the 1 Hz sync loop catches it up without
+  // yanking the other viewers back to this device's clock.
+  async function resumeFromGesture() {
+    if (Date.now() - suppressClickRef.current < 500) return;
+    const video = videoRef.current;
+    if (!video) return;
+    const wasMuted = video.muted;
+    const ok = await playVideo({ userGesture: true });
+    if (!ok) return;
+    setStatus(wasMuted ? '声音已开启' : '已开始播放，正在同步');
+    if (playbackRef.current?.paused) {
+      broadcastPlayback({ paused: false });
+    }
+  }
+
+  function applyPlayback(next) {
+    const video = videoRef.current;
+    if (!video || !next) return;
+    const base = next.paused
+      ? next.positionMs / 1000
+      : (next.positionMs + (serverNow() - next.anchorServerMs) * next.rate) / 1000;
+    const durationValue = Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : null;
+    const target = Math.max(0, durationValue ? Math.min(base, durationValue - 0.05) : base);
+
+    // A remote seek while paused does not always emit timeupdate in background
+    // tabs. Drive the slider from the shared state so the other device visibly
+    // follows immediately instead of waiting for the next media event.
+    setPositionMs(target * 1000);
+    try {
+      if (Math.abs(video.currentTime - target) > 0.08) video.currentTime = target;
+    } catch {
+      // Metadata may not be ready yet; onLoadedMetadata will retry.
+    }
+    try {
+      video.playbackRate = next.rate || 1;
+    } catch {
+      // Ignore unsupported rates.
+    }
+    if (next.paused) {
+      if (!video.paused) video.pause();
+      // Hide the "enable sound" prompt while the room is paused. The element
+      // stays muted; the next autoplay attempt re-detects it via playVideo().
+      setAutoplayBlocked(false);
+      setSoundPrompt(false);
+      setStatus('已暂停');
+    } else if (video.paused) {
+      setStatus('正在同步播放');
+      void playVideo();
+    }
+  }
+
+  function commitQueue(items) {
+    queueRef.current = items;
+    setQueue(items);
+  }
+
+  function clearSeekTimers() {
+    if (seekBroadcastTimerRef.current) {
+      clearTimeout(seekBroadcastTimerRef.current);
+      seekBroadcastTimerRef.current = null;
+    }
+    if (seekFallbackTimerRef.current) {
+      clearTimeout(seekFallbackTimerRef.current);
+      seekFallbackTimerRef.current = null;
+    }
+  }
+
+  function showItem(items, index, options = {}) {
+    const item = items[index];
+    if (!item) return;
+    clearSeekTimers();
+    seekingRef.current = false;
+    pointerActiveRef.current = false;
+    commitQueue(items);
+    queueCursorRef.current = index;
+    setQueueCursor(index);
+    currentItemRef.current = item;
+    setCurrentItem(item);
+    setVariantIndex(0);
+    setPositionMs(0);
+    setDuration(0);
+    setVideoAspect(item.aspect || 16 / 9);
+    setAutoplayBlocked(false);
+    setSoundPrompt(false);
+    setMediaError('');
+    const initial = {
+      itemId: item.id,
+      positionMs: 0,
+      paused: Boolean(options.paused),
+      anchorServerMs: Number(options.anchorServerMs) || serverNow(),
+      rate: 1,
+      updatedBy: options.updatedBy || clientIdRef.current,
+    };
+    playbackRef.current = initial;
+    setPlayback(initial);
+  }
+
+  function stopAtEnd() {
+    autoAdvanceRef.current = false;
+    const video = videoRef.current;
+    const current = playbackRef.current;
+    if (!video || !current || current.paused) return;
+    broadcastPlayback({
+      paused: true,
+      positionMs: Math.round((video.duration || video.currentTime || 0) * 1000),
+    });
+  }
+
+  function takeNextFeedSeed() {
+    const tried = feedTriedRef.current;
+    const items = queueRef.current;
+    const index = queueCursorRef.current;
+    const order = [];
+    for (let i = index + 1; i < items.length; i += 1) order.push(items[i]);
+    for (let i = index - 1; i >= 0; i -= 1) order.push(items[i]);
+    return order.find((item) => item && !tried.has(item.id)) || null;
+  }
+
+  function requestFeed({
+    reset = false,
+    seedItem = null,
+    insertAfterId = '',
+    autoPlay = false,
+  } = {}) {
+    if (!agentConnectedRef.current) {
+      setStatus('电脑端扩展未连接，无法获取相关视频');
+      return;
+    }
+    const current = currentItemRef.current;
+    if (!current) {
+      setStatus('先载入一条视频，再补充推荐');
+      return;
+    }
+    if (feedPendingRef.current) {
+      setStatus('正在获取相关视频，请稍候');
+      return;
+    }
+    if (reset) {
+      feedTriedRef.current = new Set();
+      feedReseedRef.current = 0;
+    }
+    if (seedItem) {
+      feedSeedRef.current = { id: seedItem.id, handle: seedItem.handle || '' };
+      feedCursorRef.current = '';
+    } else if (reset || !feedSeedRef.current) {
+      feedSeedRef.current = { id: current.id, handle: current.handle || '' };
+      feedCursorRef.current = '';
+    }
+    feedInsertAfterRef.current = String(insertAfterId || '');
+    feedAutoPlayRef.current = Boolean(autoPlay);
+    feedTriedRef.current.add(feedSeedRef.current.id);
+    feedPendingRef.current = true;
+    const requestId = randomId('f-');
+    feedRequestIdRef.current = requestId;
+    sendEvent({
+      type: MSG.FEED_REQUEST,
+      requestId,
+      seedId: feedSeedRef.current.id,
+      seedHandle: feedSeedRef.current.handle || '',
+      cursor: feedCursorRef.current || '',
+      insertAfterId: feedInsertAfterRef.current,
+      autoPlay: feedAutoPlayRef.current,
+    });
+    setStatus(
+      feedInsertAfterRef.current
+        ? '正在找相似的视频，会插到当前视频后面'
+        : '正在通过电脑端从 x.com 获取相关视频',
+    );
+    setTimeout(() => {
+      if (feedRequestIdRef.current !== requestId) return;
+      feedRequestIdRef.current = '';
+      feedPendingRef.current = false;
+      setStatus(
+        '电脑端 20 秒内没有返回相关视频。请查看扩展弹窗的“相关视频/最近错误”，'
+        + '确认已登录 x.com 并刷新过该标签页，然后重试。',
+      );
+    }, 20_000);
+  }
+
+  function clearSearchPending() {
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+      searchTimeoutRef.current = null;
+    }
+    searchPendingRef.current = false;
+    searchRequestIdRef.current = '';
+    setSearchBusy(false);
+  }
+
+  function requestSearch({
+    query,
+    autoPlay = false,
+    insertAfterId = '',
+  } = {}) {
+    const text = String(query || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .trim()
+      .slice(0, MAX_SEARCH_QUERY);
+    if (!text) {
+      setStatus('先输入一个关键词，或点“随便看看”');
+      return;
+    }
+    if (!agentConnectedRef.current) {
+      setStatus('电脑端扩展未连接，无法搜索视频');
+      return;
+    }
+    if (searchPendingRef.current) {
+      setStatus('正在搜索，请稍候');
+      return;
+    }
+    searchPendingRef.current = true;
+    setSearchBusy(true);
+    const current = currentItemRef.current;
+    const anchorId = /^\d{5,25}$/.test(String(insertAfterId || ''))
+      ? String(insertAfterId)
+      : current?.id || '';
+    const requestId = randomId('q-');
+    searchRequestIdRef.current = requestId;
+    sendEvent({
+      type: MSG.SEARCH_REQUEST,
+      requestId,
+      query: text,
+      insertAfterId: anchorId,
+      autoPlay: Boolean(autoPlay),
+    });
+    setStatus(`正在通过电脑端在 x.com 搜索“${text}”`);
+    clearTimeout(searchTimeoutRef.current);
+    searchTimeoutRef.current = setTimeout(() => {
+      if (searchRequestIdRef.current !== requestId) return;
+      searchTimeoutRef.current = null;
+      searchPendingRef.current = false;
+      searchRequestIdRef.current = '';
+      setSearchBusy(false);
+      setStatus(
+        '电脑端 20 秒内没有返回搜索结果。请确认 Chrome 里已登录 x.com，'
+        + '刷新该标签页后再试；扩展弹窗里有最近搜索错误。',
+      );
+    }, 20_000);
+  }
+
+  function randomSearch() {
+    const topic = RANDOM_TOPICS[Math.floor(Math.random() * RANDOM_TOPICS.length)];
+    setSearchQuery(topic);
+    requestSearch({ query: topic, autoPlay: true });
+  }
+
+  function requestMoreLikeThis() {
+    const current = currentItemRef.current;
+    if (!current) {
+      setStatus('先播放一条视频，再找相似的');
+      return;
+    }
+    requestFeed({
+      seedItem: { id: current.id, handle: current.handle || '' },
+      insertAfterId: current.id,
+      autoPlay: false,
+    });
+  }
+
+  function queueNext(auto = false) {
+    const items = queueRef.current;
+    const index = queueCursorRef.current;
+    const current = items[index];
+    if (!current) return;
+    if (!auto) autoAdvanceRef.current = false;
+    const target = items[index + 1];
+    if (!target) {
+      if (auto && agentConnectedRef.current) {
+        autoAdvanceRef.current = true;
+        requestFeed();
+      } else if (!auto) {
+        setStatus('已经是队列最后一条');
+      }
+      return;
+    }
+    sendEvent({
+      type: MSG.QUEUE_NEXT,
+      fromItemId: current.id,
+      toItemId: target.id,
+      paused: auto ? false : Boolean(playbackRef.current?.paused ?? true),
+    });
+  }
+
+  function queuePrev() {
+    const items = queueRef.current;
+    const index = queueCursorRef.current;
+    const current = items[index];
+    if (!current || index <= 0) return;
+    autoAdvanceRef.current = false;
+    const target = items[index - 1];
+    if (!target) return;
+    sendEvent({
+      type: MSG.QUEUE_PREV,
+      fromItemId: current.id,
+      toItemId: target.id,
+      paused: Boolean(playbackRef.current?.paused ?? true),
+    });
+  }
+
+  function queueJump(index) {
+    const items = queueRef.current;
+    const target = items[index];
+    if (!target) return;
+    autoAdvanceRef.current = false;
+    sendEvent({
+      type: MSG.QUEUE_JUMP,
+      fromItemId: currentItemRef.current?.id || '',
+      toItemId: target.id,
+      index,
+      paused: Boolean(playbackRef.current?.paused ?? true),
+    });
+  }
+
+  async function handleEnvelope(envelope) {
+    if (!envelope || !cipherRef.current) return;
+    const dedupeKey = `${envelope.senderId}:${envelope.clientSeq}`;
+    if (seenRef.current.has(dedupeKey)) return;
+    seenRef.current.add(dedupeKey);
+
+    let event;
+    try {
+      event = await cipherRef.current.open(envelope);
+    } catch {
+      setDecryptFailures((count) => count + 1);
+      return;
+    }
+
+    if (event.type === MSG.CHAT) {
+      const text = String(event.text || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 500);
+      if (!text) return;
+      setChat((previous) => [
+        ...previous.slice(-199),
+        { key: dedupeKey, senderId: envelope.senderId, text, at: envelope.serverTime },
+      ]);
+      return;
+    }
+
+    if (event.type === MSG.ITEM) {
+      const item = sanitizeItem(event.item);
+      if (!item) {
+        setStatus('电脑端返回了无效的视频源');
+        return;
+      }
+      const mode = event.mode === 'append' ? 'append' : 'play';
+      const items = mergeQueue(queueRef.current, [item]);
+      const index = items.findIndex((entry) => entry.id === item.id);
+      const shouldSelect = mode === 'play' || queueCursorRef.current < 0;
+      if (shouldSelect) {
+        showItem(items, index, {
+          paused: true,
+          anchorServerMs: envelope.serverTime,
+          updatedBy: envelope.senderId,
+        });
+        if (mode !== 'append' || !feedSeedRef.current) {
+          feedSeedRef.current = { id: item.id, handle: item.handle || '' };
+          feedCursorRef.current = '';
+          feedTriedRef.current = new Set([item.id]);
+          feedReseedRef.current = 0;
+        }
+        setStatus(`已载入 @${item.handle || 'unknown'} 的视频`);
+      } else {
+        commitQueue(items);
+        setStatus(`已加入队列：@${item.handle || 'unknown'}（共 ${items.length} 条）`);
+      }
+      return;
+    }
+
+    if (event.type === MSG.QUEUE_ADD) {
+      const incoming = sanitizeItems(event.items);
+      if (!incoming.length) return;
+      const items = mergeQueue(queueRef.current, incoming);
+      let index = queueCursorRef.current;
+      if (index < 0) index = 0;
+      if (typeof event.selectItemId === 'string') {
+        const found = items.findIndex((entry) => entry.id === event.selectItemId);
+        if (found >= 0) index = found;
+      }
+      if (index !== queueCursorRef.current) {
+        showItem(items, index, {
+          paused: true,
+          anchorServerMs: envelope.serverTime,
+          updatedBy: envelope.senderId,
+        });
+      } else {
+        commitQueue(items);
+      }
+      return;
+    }
+
+    if (event.type === MSG.QUEUE_NEXT) {
+      const items = queueRef.current;
+      const index = queueCursorRef.current;
+      const current = items[index];
+      if (!current || (event.fromItemId && event.fromItemId !== current.id)) return;
+      const target = items[index + 1];
+      if (!target || (event.toItemId && event.toItemId !== target.id)) return;
+      autoAdvanceRef.current = false;
+      showItem(items, index + 1, {
+        paused: Boolean(event.paused),
+        anchorServerMs: envelope.serverTime,
+        updatedBy: envelope.senderId,
+      });
+      return;
+    }
+
+    if (event.type === MSG.QUEUE_PREV) {
+      const items = queueRef.current;
+      const index = queueCursorRef.current;
+      const current = items[index];
+      if (!current || index <= 0 || (event.fromItemId && event.fromItemId !== current.id)) return;
+      const target = items[index - 1];
+      if (!target || (event.toItemId && event.toItemId !== target.id)) return;
+      autoAdvanceRef.current = false;
+      showItem(items, index - 1, {
+        paused: Boolean(event.paused),
+        anchorServerMs: envelope.serverTime,
+        updatedBy: envelope.senderId,
+      });
+      return;
+    }
+
+    if (event.type === MSG.QUEUE_JUMP) {
+      const items = queueRef.current;
+      const index = Number(event.index);
+      if (!Number.isInteger(index) || index < 0 || index >= items.length) return;
+      if (event.toItemId && items[index].id !== event.toItemId) return;
+      if (event.fromItemId && items[queueCursorRef.current]?.id !== event.fromItemId) return;
+      autoAdvanceRef.current = false;
+      showItem(items, index, {
+        paused: Boolean(event.paused),
+        anchorServerMs: envelope.serverTime,
+        updatedBy: envelope.senderId,
+      });
+      return;
+    }
+
+    if (event.type === MSG.FEED_ITEMS) {
+      // Only the client that made this request should try another seed or
+      // advance its own cursor; otherwise every phone in the room would
+      // replay the same request.
+      const isOwnRequest = !event.requestId
+        || event.requestId === feedRequestIdRef.current;
+      const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
+        ? String(event.insertAfterId)
+        : '';
+      const autoPlay = Boolean(event.autoPlay);
+      if (isOwnRequest) {
+        feedPendingRef.current = false;
+        feedRequestIdRef.current = '';
+        if (typeof event.cursor === 'string') feedCursorRef.current = event.cursor;
+      }
+      const incoming = sanitizeItems(event.items);
+      if (!incoming.length) {
+        if (!isOwnRequest) return;
+        // "More like this" targets one video; switching to another seed would
+        // not be the similar-video result the user asked for.
+        const insertMode = Boolean(insertAfterId);
+        const nextSeed = !insertMode && feedReseedRef.current < MAX_FEED_RESEEDS
+          ? takeNextFeedSeed()
+          : null;
+        if (nextSeed) {
+          feedReseedRef.current += 1;
+          const previousSeed = feedSeedRef.current;
+          requestFeed({ seedItem: nextSeed });
+          setStatus(
+            `@${previousSeed?.handle || previousSeed?.id || '当前视频'} 没有相关结果，`
+            + `换用 @${nextSeed.handle || nextSeed.id} 再试`
+            + `（${feedReseedRef.current}/${MAX_FEED_RESEEDS}）`,
+          );
+          return;
+        }
+        const rawCount = Number(event.rawCount);
+        const detail = rawCount === 0
+          ? 'X 返回 0 条相关视频'
+          : 'X 返回的相关视频都不可播放';
+        setStatus(
+          `${detail}。可能已到末尾、X 的“显示敏感媒体”未开启，或遇到限流；`
+          + '可点扩展图标查看“最近错误”。',
+        );        if (autoAdvanceRef.current) stopAtEnd();
+        return;
+      }
+      feedReseedRef.current = 0;
+      // The same event runs on every client, so insert-after resolves to the
+      // same list everywhere. Items are placed after a known id when present,
+      // and appended when that id is gone.
+      const result = insertQueue(queueRef.current, incoming, insertAfterId);
+      const items = result.items;
+      commitQueue(items);
+      if (result.firstIndex >= 0 && result.firstIndex <= queueCursorRef.current) {
+        // An insertion ahead of the current item shifts its index.
+        queueCursorRef.current += result.added;
+        setQueueCursor(queueCursorRef.current);
+      }
+      const added = result.added;
+      if (isOwnRequest && autoPlay && added > 0) {
+        const startIndex = insertAfterId ? result.firstIndex : queueCursorRef.current + 1;
+        if (startIndex >= 0 && startIndex < items.length) {
+          const target = items[startIndex];
+          // Only one jump survives: a duplicate carries a fromItemId that no
+          // longer matches the current item once the first jump is applied.
+          sendEvent({
+            type: MSG.QUEUE_JUMP,
+            fromItemId: currentItemRef.current?.id || '',
+            toItemId: target.id,
+            index: startIndex,
+            paused: false,
+          });
+          return;
+        }
+      }
+      if (autoAdvanceRef.current) {
+        autoAdvanceRef.current = false;
+        const startIndex = queueCursorRef.current + 1;
+        if (startIndex < items.length) {
+          const target = items[startIndex];
+          sendEvent({
+            type: MSG.QUEUE_JUMP,
+            fromItemId: currentItemRef.current?.id || '',
+            toItemId: target.id,
+            index: startIndex,
+            paused: false,
+          });
+          return;
+        }
+        stopAtEnd();
+        setStatus('相关视频都已加入队列，但没有新条目可继续');
+        return;
+      }
+      setStatus(added > 0
+        ? (insertAfterId
+          ? `已把 ${added} 条相似视频插到当前视频后面`
+          : `已追加 ${added} 条相关视频，点“下一条”继续`)
+        : '这些相关视频已经在队列里了');
+      return;
+    }
+
+    if (event.type === MSG.SEARCH_ITEMS) {
+      const isOwnRequest = !event.requestId
+        || event.requestId === searchRequestIdRef.current;
+      if (isOwnRequest) clearSearchPending();
+      const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
+        ? String(event.insertAfterId)
+        : '';
+      const autoPlay = Boolean(event.autoPlay);
+      const incoming = sanitizeItems(event.items);
+      const query = String(event.query || '').slice(0, MAX_SEARCH_QUERY);
+      if (!incoming.length) {
+        if (!isOwnRequest) return;
+        const rawCount = Number(event.rawCount);
+        setStatus(rawCount === 0
+          ? `没有搜到“${query}”的视频。换个关键词，或确认 x.com 已登录`
+          : `“${query}”的结果里没有可播放的视频`);
+        return;
+      }
+      const result = insertQueue(queueRef.current, incoming, insertAfterId);
+      commitQueue(result.items);
+      if (result.firstIndex >= 0 && result.firstIndex <= queueCursorRef.current) {
+        queueCursorRef.current += result.added;
+        setQueueCursor(queueCursorRef.current);
+      }
+      if (isOwnRequest && autoPlay && result.added > 0) {
+        const startIndex = insertAfterId ? result.firstIndex : queueCursorRef.current + 1;
+        const target = result.items[startIndex];
+        if (target) {
+          sendEvent({
+            type: MSG.QUEUE_JUMP,
+            fromItemId: currentItemRef.current?.id || '',
+            toItemId: target.id,
+            index: startIndex,
+            paused: false,
+          });
+          return;
+        }
+      }
+      setStatus(result.added > 0
+        ? `已把 ${result.added} 条“${query}”视频加入队列`
+        : `“${query}”的视频已经在队列里了`);
+      return;
+    }
+
+    if (event.type === MSG.PLAYBACK) {
+      if (!currentItemRef.current || event.itemId !== currentItemRef.current.id) return;
+      // Our own echo is not authoritative: while a finger is on the seek bar,
+      // an older broadcast can arrive after a newer local value and yank the
+      // slider backwards. Local state already reflects what we sent.
+      if (envelope.senderId === clientIdRef.current) return;
+      // Likewise, ignore remote playback that stopped being current before our
+      // latest local seek. This closes the race where the other device sends a
+      // pre-seek position while our seek is still in flight.
+      if (seekingRef.current) return;
+      const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
+      if (
+        Date.now() - lastLocalSeekAtRef.current < 2000
+        && anchorServerMs < lastLocalSeekAnchorRef.current - 100
+      ) {
+        return;
+      }
+      const next = {
+        itemId: event.itemId,
+        positionMs: Math.max(0, Number(event.positionMs) || 0),
+        paused: Boolean(event.paused),
+        anchorServerMs,
+        rate: Math.min(2, Math.max(0.5, Number(event.rate) || 1)),
+        updatedBy: event.updatedBy || envelope.senderId,
+      };
+      playbackRef.current = next;
+      setPlayback(next);
+      applyPlayback(next);
+      return;
+    }
+
+    if (event.type === MSG.AGENT_ERROR) {
+      const requestId = String(event.requestId || '');
+      const isSearch = requestId && requestId === searchRequestIdRef.current;
+      if (!requestId || isSearch) clearSearchPending();
+      if (!requestId || requestId === feedRequestIdRef.current) {
+        feedPendingRef.current = false;
+        feedRequestIdRef.current = '';
+      }
+      if (autoAdvanceRef.current) stopAtEnd();
+      setStatus(`电脑端解析失败：${String(event.message || 'unknown').slice(0, 300)}`);
+    }
+  }
+
+  function joinRoom() {
+    const clean = name.trim().slice(0, 32);
+    if (!clean) {
+      setStatus('请输入昵称');
+      return;
+    }
+    if (!cipherRef.current) {
+      setStatus('房间密钥尚未准备好');
+      return;
+    }
+    sessionStorage.setItem('wt:name', clean);
+    localStorage.setItem('wt:role', role);
+
+    socketRef.current?.disconnect();
+    const socket = roomConnection(SERVER_URL, {
+      transports: ['websocket'],
+      reconnection: true,
+    });
+    socketRef.current = socket;
+    setStatus('正在连接服务器');
+
+    socket.on('connect', () => {
+      setStatus('正在加入房间');
+      socket.emit(
+        'room:join',
+        {
+          roomId,
+          clientId: clientIdRef.current,
+          sessionId: sessionIdRef.current,
+          name: clean,
+        },
+        (response) => {
+          if (!response?.ok) {
+            setStatus(`加入失败：${response?.error || 'unknown'}`);
+            socket.disconnect();
+          }
+        },
+      );
+      pingClock();
+    });
+
+    socket.on('room:snapshot', async (snapshot) => {
+      setJoined(true);
+      setParticipants(snapshot.participants || []);
+      agentConnectedRef.current = Boolean(snapshot.agentConnected);
+      setAgentConnected(Boolean(snapshot.agentConnected));
+      setEnvelopes(snapshot.envelopes || []);
+      setStatus(
+        snapshot.agentConnected || roleRef.current === 'host'
+          ? '已加入房间'
+          : '已加入房间，等待电脑端上线',
+      );
+      const sorted = [...(snapshot.envelopes || [])].sort((a, b) => a.seq - b.seq);
+      for (const envelope of sorted) {
+        await handleEnvelope(envelope);
+      }
+    });
+
+    socket.on('room:msg', async (envelope) => {
+      setEnvelopes((previous) => [...previous.slice(-499), envelope]);
+      await handleEnvelope(envelope);
+    });
+
+    socket.on('presence:update', (nextParticipants) => {
+      setParticipants(nextParticipants || []);
+    });
+
+    socket.on('agent:status', (nextStatus) => {
+      agentConnectedRef.current = Boolean(nextStatus?.connected);
+      setAgentConnected(Boolean(nextStatus?.connected));
+      const label = roleRef.current === 'viewer' ? '电脑端' : '扩展';
+      setStatus(nextStatus?.connected ? `${label}已连接` : `${label}已断开`);
+    });
+
+    socket.on('room:closed', (payload) => {
+      handleRoomClosed(
+        payload?.reason === 'owner_closed' ? '房间已被房主销毁' : '房间已结束',
+      );
+    });
+
+    socket.on('disconnect', () => {
+      if (roomClosedRef.current) return;
+      setStatus('与服务器断开，正在重连');
+    });
+
+    socket.on('connect_error', (err) => {
+      setStatus(`连接失败：${err.message}`);
+    });
+  }
+
+  function sendEvent(event) {
+    const cipher = cipherRef.current;
+    const socket = socketRef.current;
+    if (!cipher) {
+      setStatus('房间密钥尚未准备好');
+      return Promise.resolve();
+    }
+    if (!socket || !socket.connected) {
+      setStatus('尚未连接服务器');
+      return Promise.resolve();
+    }
+
+    sendChainRef.current = sendChainRef.current
+      .then(async () => {
+        clientSeqRef.current += 1;
+        sessionStorage.setItem('wt:clientSeq', String(clientSeqRef.current));
+        const envelope = await cipher.seal(clientIdRef.current, clientSeqRef.current, event);
+        socket.emit('room:msg', envelope);
+      })
+      .catch((err) => {
+        setStatus(`发送失败：${err.message}`);
+      });
+    return sendChainRef.current;
+  }
+
+  function broadcastPlayback(patch = {}) {
+    const video = videoRef.current;
+    const current = playbackRef.current;
+    if (!video || !current || !currentItemRef.current) return;
+    const next = {
+      ...current,
+      positionMs: Math.round(video.currentTime * 1000),
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+      ...patch,
+    };
+    playbackRef.current = next;
+    setPlayback(next);
+    sendEvent({ type: MSG.PLAYBACK, ...next });
+  }
+
+  function sendSeek(positionSeconds) {
+    const current = playbackRef.current;
+    if (!current) return;
+    const next = {
+      ...current,
+      positionMs: Math.round(Math.max(0, positionSeconds) * 1000),
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    };
+    playbackRef.current = next;
+    lastLocalSeekAtRef.current = Date.now();
+    lastLocalSeekAnchorRef.current = next.anchorServerMs;
+    setPlayback(next);
+    setPositionMs(next.positionMs);
+    sendEvent({ type: MSG.PLAYBACK, ...next });
+  }
+
+  async function togglePlay() {
+    if (Date.now() - suppressClickRef.current < 500) return;
+    autoAdvanceRef.current = false;
+    const video = videoRef.current;
+    if (!video || !playbackRef.current) return;
+    const nextPaused = !video.paused;
+    if (nextPaused) {
+      video.pause();
+      setStatus('已暂停');
+    } else {
+      const ok = await playVideo({ userGesture: true });
+      if (!ok) return;
+      setStatus('正在同步播放');
+    }
+    broadcastPlayback({ paused: nextPaused });
+  }
+
+  function toggleMute() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.muted) {
+      video.muted = false;
+      soundEnabledRef.current = true;
+      userMutedRef.current = false;
+      setSoundPrompt(false);
+      setIsMuted(false);
+      setStatus('声音已开启');
+      if (playbackRef.current?.paused === false) {
+        void video.play().catch(() => {});
+      }
+    } else {
+      video.muted = true;
+      soundEnabledRef.current = false;
+      userMutedRef.current = true;
+      setSoundPrompt(false);
+      setIsMuted(true);
+      setStatus('已静音');
+    }
+  }
+
+  function toggleFullscreen() {
+    const player = playerRef.current;
+    const doc = document;
+    const active = doc.fullscreenElement || doc.webkitFullscreenElement;
+    if (active) {
+      const exit = doc.exitFullscreen || doc.webkitExitFullscreen;
+      try {
+        const result = exit?.call(doc);
+        if (result?.catch) result.catch(() => {});
+      } catch {
+        // Ignore; the fullscreenchange listener will settle the state.
+      }
+      setTheater(false);
+      return;
+    }
+    if (theater) {
+      setTheater(false);
+      return;
+    }
+    const request = player?.requestFullscreen || player?.webkitRequestFullscreen;
+    if (request) {
+      try {
+        const result = request.call(player, { navigationUI: 'hide' });
+        if (result?.catch) result.catch(() => setTheater(true));
+        return;
+      } catch {
+        // Fall through to the CSS overlay, used by iOS Safari.
+      }
+    }
+    setTheater(true);
+  }
+
+  async function renameRoom(event) {
+    event.preventDefault();
+    if (!ownerToken) return;
+    const nextName = manageName.trim();
+    if (!nextName) {
+      setManageError('名称不能为空');
+      return;
+    }
+    setManageBusy(true);
+    setManageError('');
+    try {
+      const response = await fetch(`${SERVER_URL}/api/rooms/${roomId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Owner-Token': ownerToken,
+        },
+        body: JSON.stringify({ name: nextName }),
+      });
+      if (response.status === 403) throw new Error('这个浏览器没有房主权限');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      setRoomInfo((previous) => (previous ? { ...previous, name: data.name } : previous));
+      setManageName(data.name);
+      setStatus('房间名称已更新');
+    } catch (err) {
+      setManageError(`保存失败：${err.message}`);
+    } finally {
+      setManageBusy(false);
+    }
+  }
+
+  async function destroyRoom() {
+    if (!ownerToken) return;
+    setManageBusy(true);
+    setManageError('');
+    try {
+      const response = await fetch(`${SERVER_URL}/api/rooms/${roomId}`, {
+        method: 'DELETE',
+        headers: { 'X-Owner-Token': ownerToken },
+      });
+      if (response.status === 403) throw new Error('这个浏览器没有房主权限');
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      handleRoomClosed('房间已销毁');
+    } catch (err) {
+      setManageError(`销毁失败：${err.message}`);
+      setManageBusy(false);
+    }
+  }
+
+  function onVideoClick(event) {
+    if (Date.now() - suppressClickRef.current < 500) return;
+    // A tap on a phone is usually just a tap, not a request to pause. Only a
+    // fine pointer (mouse/trackpad) toggles playback; touch users use the
+    // transport buttons, which stay reachable in fullscreen.
+    const coarse = event?.pointerType
+      ? event.pointerType === 'touch'
+      : window.matchMedia('(pointer: coarse)').matches;
+    if (coarse) return;
+    void togglePlay();
+  }
+
+  function onTouchStart() {
+    // A touch on the picture is an accidental tap far more often than a
+    // play/pause request. Suppress the synthetic click that follows; playback
+    // is controlled by the transport buttons. Vertical swipes are deliberately
+    // not a channel-change gesture: tapping or resting a thumb on the video
+    // must never skip to another video.
+    suppressClickRef.current = Date.now();
+  }
+
+  function handleRoomClosed(message = '房间已结束') {
+    if (roomClosedRef.current) return;
+    roomClosedRef.current = true;
+    setRoomClosed(true);
+    setJoined(false);
+    setStatus(message);
+    try {
+      socketRef.current?.disconnect();
+    } catch {
+      // Ignore.
+    }
+    const doc = document;
+    const active = doc.fullscreenElement || doc.webkitFullscreenElement;
+    if (active) {
+      const exit = doc.exitFullscreen || doc.webkitExitFullscreen;
+      try {
+        const result = exit?.call(doc);
+        if (result?.catch) result.catch(() => {});
+      } catch {
+        // Ignore; the fullscreenchange listener settles the state.
+      }
+    }
+    setTheater(false);
+    sessionStorage.removeItem(`wt:key:${roomId}`);
+    localStorage.removeItem(`wt:owner:${roomId}`);
+    setOwnerToken('');
+  }
+
+  function beginSeek() {
+    pointerActiveRef.current = true;
+    seekingRef.current = true;
+    seekValueRef.current = videoRef.current?.currentTime || 0;
+  }
+
+  function onSeek(event) {
+    const value = Number(event.target.value);
+    if (!Number.isFinite(value)) return;
+    if (seekingRef.current && value === seekValueRef.current) return;
+    seekingRef.current = true;
+    seekValueRef.current = value;
+    setPositionMs(value * 1000);
+    try {
+      if (videoRef.current) videoRef.current.currentTime = value;
+    } catch {
+      // Metadata may not be ready yet.
+    }
+
+    const now = Date.now();
+    if (now - lastSeekBroadcastRef.current > 240) {
+      lastSeekBroadcastRef.current = now;
+      sendSeek(value);
+    } else {
+      if (seekBroadcastTimerRef.current) clearTimeout(seekBroadcastTimerRef.current);
+      seekBroadcastTimerRef.current = setTimeout(() => {
+        seekBroadcastTimerRef.current = null;
+        if (seekingRef.current) sendSeek(seekValueRef.current);
+      }, 240);
+    }
+
+    // Some mobile browsers fire only one change event on release, and some
+    // fire a trailing change after pointerup. Commit from a timer if no
+    // pointerup reaches us, so the shared position can never stay stale.
+    if (seekFallbackTimerRef.current) clearTimeout(seekFallbackTimerRef.current);
+    seekFallbackTimerRef.current = setTimeout(() => {
+      seekFallbackTimerRef.current = null;
+      if (!pointerActiveRef.current) endSeek();
+    }, 420);
+  }
+
+  function endSeek() {
+    if (!seekingRef.current) return;
+    // Some mobile browsers only commit the range value on release. Read it
+    // back from the DOM so the final position can never fall back to the value
+    // from before the drag.
+    const inputValue = Number(seekInputRef.current?.value);
+    if (Number.isFinite(inputValue)) seekValueRef.current = inputValue;
+    const value = seekValueRef.current;
+    seekingRef.current = false;
+    pointerActiveRef.current = false;
+    clearSeekTimers();
+    try {
+      if (videoRef.current) videoRef.current.currentTime = value;
+    } catch {
+      // Metadata may not be ready yet.
+    }
+    setPositionMs(value * 1000);
+    sendSeek(value);
+    lastSeekBroadcastRef.current = Date.now();
+  }
+
+  useEffect(() => {
+    function finishAnywhere() {
+      pointerActiveRef.current = false;
+      if (seekingRef.current) endSeek();
+    }
+    function releasePointer() {
+      pointerActiveRef.current = false;
+    }
+    window.addEventListener('pointerup', finishAnywhere);
+    window.addEventListener('touchend', finishAnywhere);
+    window.addEventListener('touchcancel', finishAnywhere);
+    window.addEventListener('blur', releasePointer);
+    return () => {
+      window.removeEventListener('pointerup', finishAnywhere);
+      window.removeEventListener('touchend', finishAnywhere);
+      window.removeEventListener('touchcancel', finishAnywhere);
+      window.removeEventListener('blur', releasePointer);
+    };
+  }, []);
+
+  function onLoadedMetadata() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      setVideoAspect(Math.min(3, Math.max(0.33, video.videoWidth / video.videoHeight)));
+    }
+    setDuration(Number.isFinite(video.duration) ? video.duration : 0);
+    if (!seekingRef.current) applyPlayback(playbackRef.current);
+  }
+
+  function onVideoError() {
+    // Swapping src fires abort/emptied events; only a real MediaError should
+    // advance the variant or cover the player.
+    if (!videoRef.current?.error) return;
+    setMediaError('');
+    if (currentItem && variantIndex + 1 < currentItem.variants.length) {
+      setVariantIndex((index) => index + 1);
+      setStatus('当前清晰度不可用，正在尝试下一档');
+      return;
+    }
+    const code = Number(videoRef.current?.error?.code) || 0;
+    const reason = {
+      1: '播放被中止',
+      2: '网络错误，视频没有下载完成',
+      3: '视频解码失败',
+      4: '地址无法访问，或视频格式不受当前浏览器支持',
+    }[code] || '未知媒体错误';
+    setMediaError(`${reason}（MediaError ${code || '—'}）`);
+    setStatus('所有清晰度都播放失败：直链可能过期，或手机网络无法访问 video.twimg.com');
+  }
+
+  function retryVideo() {
+    setMediaError('');
+    setVariantIndex(0);
+    setMediaRetry((count) => count + 1);
+    setStatus('正在重新加载视频');
+  }
+
+  function resolveTweet(event) {
+    event?.preventDefault();
+    const id = extractTweetIds(tweetId)[0];
+    if (!id) {
+      setStatus('没有识别到推文，请粘贴 /status/<id> 形式的 X 链接');
+      return;
+    }
+    if (!agentConnectedRef.current) {
+      setStatus('电脑端解析端不在线，请先让电脑端连接扩展');
+      return;
+    }
+    sendEvent({
+      type: MSG.AGENT_FETCH,
+      requestId: randomId('r-'),
+      tweetId: id,
+      mode: 'play',
+    });
+    setStatus(
+      roleRef.current === 'viewer'
+        ? '已把链接交给电脑端解析'
+        : '已请求扩展解析',
+    );
+  }
+
+  function addLinksToQueue() {
+    const ids = extractTweetIds(bulkLinks);
+    if (!ids.length) {
+      setStatus('没有识别到推文链接或 ID');
+      return;
+    }
+    if (!agentConnectedRef.current) {
+      setStatus('电脑端解析端不在线，请先让电脑端连接扩展');
+      return;
+    }
+    for (const tweetIdValue of ids) {
+      sendEvent({
+        type: MSG.AGENT_FETCH,
+        requestId: randomId('r-'),
+        tweetId: tweetIdValue,
+        mode: 'append',
+      });
+    }
+    setBulkLinks('');
+    setStatus(`已请求解析 ${ids.length} 条，解析成功的会依次加入队列`);
+  }
+
+  function pairExtension() {
+    const id = extensionId.trim();
+    if (!id) {
+      setStatus('请填写扩展 ID');
+      return;
+    }
+    if (!socketRef.current?.connected) {
+      setStatus('请先加入房间');
+      return;
+    }
+    localStorage.setItem('wt:extensionId', id);
+    socketRef.current.emit('agent:token:request', (response) => {
+      if (!response?.ok) {
+        setStatus(`获取电脑端令牌失败：${response?.error || 'unknown'}`);
+        return;
+      }
+      if (!window.chrome?.runtime?.sendMessage) {
+        setStatus('当前页面不能连接扩展。请在电脑上用 Chrome 打开 http://localhost:5173');
+        return;
+      }
+      window.chrome.runtime.sendMessage(
+        id,
+        {
+          type: 'wt-pair',
+          serverUrl: SERVER_URL,
+          agentUrl: AGENT_URL,
+          roomId,
+          roomToken: response.token,
+          roomKey,
+        },
+        (reply) => {
+          const lastError = window.chrome.runtime.lastError;
+          if (lastError) {
+            setStatus(`扩展连接失败：${lastError.message}`);
+            return;
+          }
+          if (reply?.ok) {
+            setStatus('扩展连接命令已发送，等待电脑端上线');
+          } else {
+            setStatus(`扩展拒绝连接：${reply?.error || 'unknown'}`);
+          }
+        },
+      );
+    });
+  }
+
+  function sendChat(event) {
+    event.preventDefault();
+    const text = chatInput.trim();
+    if (!text) return;
+    sendEvent({ type: MSG.CHAT, text: text.slice(0, 500) });
+    setChatInput('');
+  }
+
+  async function copyInvite() {
+    // Public rooms derive their key from the room id, so the invitation is
+    // just the room URL. Private rooms keep the key in the URL fragment.
+    const url = isPublicRoom
+      ? `${location.origin}/r/${roomId}`
+      : `${location.origin}/r/${roomId}#k=${roomKey}`;
+    if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
+      try {
+        await navigator.share({
+          title: 'WatchTogether',
+          text: isPublicRoom ? '一起看 X 视频（公开房间）' : '一起看 X 视频',
+          url,
+        });
+        setStatus('邀请已分享');
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      setStatus(isPublicRoom
+        ? '公开房间链接已复制，任何拿到链接的人都能加入。'
+        : '邀请链接已复制。链接里包含房间密钥，只发给一起看的人。');
+    } catch {
+      setStatus(`复制失败，请手动复制：${url}`);
+    }
+  }
+
+  function changeRole() {
+    const next = role === 'host' ? 'viewer' : 'host';
+    setRole(next);
+    roleRef.current = next;
+    localStorage.setItem('wt:role', next);
+    setStatus(next === 'host' ? '已切换为电脑端' : '已切换为观看端');
+  }
+
+  function useManualKey(event) {
+    event?.preventDefault();
+    const next = manualKey.trim();
+    if (!next) return;
+    sessionStorage.setItem(`wt:key:${roomId}`, next);
+    setRoomKey(next);
+  }
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (seekingRef.current) return;
+      const video = videoRef.current;
+      const current = playbackRef.current;
+      const item = currentItemRef.current;
+      if (!video || !current || !item || current.itemId !== item.id) return;
+
+      const target = current.paused
+        ? current.positionMs / 1000
+        : (current.positionMs + (serverNow() - current.anchorServerMs) * current.rate) / 1000;
+      const delta = target - video.currentTime;
+
+      if (current.paused) {
+        if (Math.abs(delta) > SYNC_PAUSED_TOLERANCE_S) {
+          try {
+            video.currentTime = target;
+          } catch {
+            // Metadata may still be loading.
+          }
+        }
+        if (!video.paused) video.pause();
+        if (video.playbackRate !== 1) video.playbackRate = 1;
+        return;
+      }
+      if (video.paused) {
+        void playVideo();
+        return;
+      }
+      // Small differences are left alone: a fraction of a second is invisible
+      // across two screens, and constant rate changes are more distracting
+      // than the drift itself. Bigger gaps get a gentle nudge; only a real
+      // desync (channel change, buffering stall) is worth a hard seek.
+      if (Math.abs(delta) < SYNC_TOLERANCE_S) {
+        if (video.playbackRate !== 1) video.playbackRate = 1;
+      } else if (Math.abs(delta) < SYNC_HARD_SEEK_S) {
+        const nudge = Math.min(0.06, Math.max(-0.06, delta * 0.08));
+        video.playbackRate = 1 + nudge;
+      } else {
+        try {
+          video.currentTime = target;
+        } catch {
+          // Metadata may still be loading.
+        }
+        video.playbackRate = 1;
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!mediaRetry) return;
+    videoRef.current?.load();
+  }, [mediaRetry]);
+
+  useEffect(() => {
+    function onKeyDown(event) {
+      const target = event.target;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      if (event.key === 'ArrowDown' || event.key === 'j' || event.key === 'J') {
+        event.preventDefault();
+        queueNext();
+      } else if (event.key === 'ArrowUp' || event.key === 'k' || event.key === 'K') {
+        event.preventDefault();
+        queuePrev();
+      } else if (event.key === 'Escape') {
+        // Native fullscreen handles its own Escape; this closes the iOS
+        // fixed-overlay fallback.
+        setTheater(false);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  if (!roomKey && roomInfoState === 'loading') {
+    return (
+      <div className="gate">
+        <header className="entry-top">
+          <Brand />
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </header>
+        <main className="gate-main">
+          <section className="gate-card" aria-labelledby="room-loading-title">
+            <p className="eyebrow">房间 {roomId}</p>
+            <h1 id="room-loading-title">正在读取房间</h1>
+            <p className="panel-note" role="status">
+              正在向服务器确认这是公开房间还是私人房间。公开房间会自动准备好密钥。
+            </p>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (!roomKey) {
+    return (
+      <div className="gate">
+        <header className="entry-top">
+          <Brand />
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </header>
+        <main className="gate-main">
+          <section className="gate-card" aria-labelledby="key-title">
+            <p className="eyebrow">房间 {roomId}</p>
+            <h1 id="key-title">需要房间密钥</h1>
+            {roomInfoState === 'error' ? (
+              <p className="panel-note">
+                没能从服务器读到房间信息。请确认服务器在线；私人房间仍可手动粘贴密钥。
+              </p>
+            ) : (
+              <p className="panel-note">
+                邀请链接应该长这样：<code>https://…/r/{roomId}#k=…</code>。
+                密钥只放在 URL 片段里，不会发送给服务器。
+              </p>
+            )}
+            <form onSubmit={useManualKey} className="form-stack">
+              <label className="field">
+                <span>手动粘贴密钥</span>
+                <input
+                  className="input"
+                  value={manualKey}
+                  onChange={(event) => setManualKey(event.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <button className="btn primary block" type="submit">使用密钥</button>
+            </form>
+            {keyError ? <p className="error" role="alert">{keyError}</p> : null}
+            {roomInfoState === 'error' ? (
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => setRoomInfoRetry((value) => value + 1)}
+              >
+                <Icon name="refresh" size={15} />
+                重新读取房间信息
+              </button>
+            ) : null}
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (roomClosed) {
+    return (
+      <div className="gate">
+        <header className="entry-top">
+          <Brand />
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </header>
+        <main className="gate-main">
+          <section className="gate-card" aria-labelledby="room-closed-title">
+            <p className="eyebrow">房间 {roomId}</p>
+            <h1 id="room-closed-title">房间已结束</h1>
+            <p className="panel-note">
+              房主销毁了这个房间，所有设备已离开。房间号、邀请链接和密钥都不再生效。
+            </p>
+            <a className="btn primary block" href="/">返回首页</a>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (!joined) {
+    return (
+      <div className="gate">
+        <header className="entry-top">
+          <Brand />
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </header>
+        <main className="gate-main">
+          <section className="gate-card" aria-labelledby="join-title">
+            <div>
+              <p className="eyebrow">
+                {isPublicRoom ? '公开房间' : '房间'} {roomId}
+              </p>
+              <h1 id="join-title">
+                {isPublicRoom && roomInfo?.name ? roomInfo.name : '加入放映'}
+              </h1>
+              <p className="panel-note">
+                {isPublicRoom
+                  ? '不需要密码。密钥由房间号推导，任何拿到房间号的人都能解码。'
+                  : `${ROOM_CAPACITY} 人以内 · 端到端加密 · 视频直连 X CDN`}
+              </p>
+            </div>
+
+            {keyError ? <p className="error" role="alert">{keyError}</p> : null}
+
+            <form
+              className="form-stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                joinRoom();
+              }}
+            >
+              <label className="field">
+                <span>昵称</span>
+                <input
+                  className="input"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="例如 小明"
+                  maxLength={32}
+                />
+              </label>
+
+              <fieldset className="role-picker">
+                <legend>这台设备做什么</legend>
+                <label className={`role-option ${role === 'host' ? 'selected' : ''}`}>
+                  <input
+                    type="radio"
+                    name="role"
+                    value="host"
+                    checked={role === 'host'}
+                    onChange={() => setRole('host')}
+                  />
+                  <span className="role-icon"><Icon name="monitor" size={18} /></span>
+                  <span className="role-copy">
+                    <strong>电脑端</strong>
+                    <small>连接 Chrome 扩展，负责解析 X 视频和推荐流</small>
+                  </span>
+                </label>
+                <label className={`role-option ${role === 'viewer' ? 'selected' : ''}`}>
+                  <input
+                    type="radio"
+                    name="role"
+                    value="viewer"
+                    checked={role === 'viewer'}
+                    onChange={() => setRole('viewer')}
+                  />
+                  <span className="role-icon"><Icon name="smartphone" size={18} /></span>
+                  <span className="role-copy">
+                    <strong>观看端</strong>
+                    <small>不用安装扩展；可以粘贴链接交给电脑端解析</small>
+                  </span>
+                </label>
+              </fieldset>
+
+              <button className="btn primary block" type="submit" disabled={!keyReady}>
+                {keyReady ? '加入房间' : '正在准备密钥'}
+              </button>
+            </form>
+
+            {isPublicRoom ? (
+              <p className="panel-note">
+                公开房间的内容不保密。服务器仍然只转发密文，但密钥由房间号推导，
+                能进这个房间的人都能解开。不要在这里放私密内容。
+              </p>
+            ) : null}
+
+            {keyError ? (
+              <details className="quiet-details" open>
+                <summary>重新输入房间密钥</summary>
+                <form onSubmit={useManualKey} className="form-stack">
+                  <label className="field">
+                    <span>邀请链接里 #k= 后面的内容</span>
+                    <input
+                      className="input"
+                      value={manualKey}
+                      onChange={(event) => setManualKey(event.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <button className="btn secondary block" type="submit">使用这个密钥</button>
+                </form>
+              </details>
+            ) : null}
+
+            <details className="quiet-details">
+              <summary>连接信息</summary>
+              <p className="fineprint">
+                服务器 <code>{SERVER_URL}</code><br />
+                电脑端代理 <code>{AGENT_URL}</code>
+              </p>
+            </details>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  const variant = currentItem?.variants?.[variantIndex] || null;
+  const nextItem = queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
+  const prefetchUrl = nextItem?.variants?.[0]?.url || '';
+  const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
+  const senderName = (senderId) => {
+    if (senderId === 'agent') return '电脑端';
+    return participants.find((participant) => participant.clientId === senderId)?.name
+      || senderId.slice(0, 8);
+  };
+  const extensionFields = (
+    <>
+      <label className="field">
+        <span>扩展 ID</span>
+        <input
+          className="input"
+          value={extensionId}
+          onChange={(event) => setExtensionId(event.target.value.trim())}
+          placeholder="abcdefghijklmnop"
+          autoComplete="off"
+          spellCheck={false}
+        />
+      </label>
+      <button className="btn secondary block" type="button" onClick={pairExtension}>
+        连接扩展
+      </button>
+    </>
+  );
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="topbar-left">
+          <Brand compact />
+          <span className="room-code" title="房间号">{roomId}</span>
+          {isPublicRoom ? (
+            <span className="room-badge" title={roomInfo?.name || '公开房间'}>
+              公开
+            </span>
+          ) : null}
+          <span className="presence" title={`${participants.length} / ${ROOM_CAPACITY} 人`}>
+            <Icon name="users" size={14} />
+            <span>{participants.length}/{ROOM_CAPACITY}</span>
+          </span>
+        </div>
+        <div className="topbar-right">
+          <span
+            className="agent-state"
+            title={agentConnected ? '电脑端解析端在线' : '电脑端解析端离线'}
+          >
+            <span className={`status-dot ${agentConnected ? 'on' : 'off'}`} />
+            <span className="agent-prefix">解析端</span>
+            <span>{agentConnected ? '在线' : '离线'}</span>
+          </span>
+          <button
+            type="button"
+            className="btn secondary invite-button"
+            onClick={copyInvite}
+          >
+            <Icon name="link" size={16} />
+            <span>邀请</span>
+          </button>
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </div>
+      </header>
+
+      <main className="workspace">
+        <section className="stage" aria-label="播放器">
+          {currentItem ? (
+            <>
+              <div
+                className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}`}
+                ref={playerRef}
+              >
+                <div
+                  className="video-frame"
+                  style={{ '--aspect': videoAspect || 16 / 9 }}
+                  onTouchStart={onTouchStart}
+                >
+                  <video
+                    ref={videoRef}
+                    src={variant?.url || ''}
+                    poster={currentItem.poster || undefined}
+                    playsInline
+                    preload="metadata"
+                    referrerPolicy="no-referrer"
+                    onClick={onVideoClick}
+                    onCanPlay={() => setMediaError('')}
+                    onPlay={() => {
+                      const video = videoRef.current;
+                      if (!video) return;
+                      setIsMuted(video.muted);
+                      if (!video.muted) {
+                        setAutoplayBlocked(false);
+                        setSoundPrompt(false);
+                      }
+                    }}
+                    onVolumeChange={() => {
+                      const video = videoRef.current;
+                      if (!video) return;
+                      setIsMuted(video.muted);
+                      if (!video.muted) {
+                        setAutoplayBlocked(false);
+                        setSoundPrompt(false);
+                      }
+                    }}
+                    onLoadedMetadata={onLoadedMetadata}
+                    onEnded={() => {
+                      if (seekingRef.current) return;
+                      const current = playbackRef.current;
+                      const video = videoRef.current;
+                      if (!current || current.paused || !video) return;
+                      if (variant?.url && video.currentSrc && video.currentSrc !== variant.url) return;
+                      if (queueCursorRef.current + 1 < queueRef.current.length) {
+                        queueNext(true);
+                      } else if (agentConnectedRef.current) {
+                        autoAdvanceRef.current = true;
+                        requestFeed();
+                      } else {
+                        broadcastPlayback({
+                          paused: true,
+                          positionMs: Math.round((video.duration || 0) * 1000),
+                        });
+                      }
+                    }}
+                    onTimeUpdate={(event) => {
+                      if (seekingRef.current) return;
+                      setPositionMs(event.currentTarget.currentTime * 1000);
+                    }}
+                    onError={onVideoError}
+                  />
+
+                  {soundPrompt && !autoplayBlocked && !mediaError ? (
+                    <button
+                      type="button"
+                      className="sound-pill"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void resumeFromGesture();
+                      }}
+                    >
+                      <Icon name="volume-x" size={16} />
+                      开启声音
+                    </button>
+                  ) : null}
+
+                  {autoplayBlocked && !mediaError ? (
+                    <button
+                      type="button"
+                      className="tap-gate"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void resumeFromGesture();
+                      }}
+                    >
+                      <span className="tap-gate-icon"><Icon name="play" size={22} /></span>
+                      <span className="tap-gate-label">点击开始播放</span>
+                      <span className="tap-gate-note">手机浏览器需要一次触摸</span>
+                    </button>
+                  ) : null}
+
+                  {mediaError ? (
+                    <div className="media-error" role="alert">
+                      <span className="media-error-icon"><Icon name="alert" size={22} /></span>
+                      <strong>视频无法播放</strong>
+                      <p>{mediaError}</p>
+                      <p className="media-error-hint">
+                        电脑能播、手机黑屏时，通常是手机网络无法访问 X 的 CDN
+                        （video.twimg.com）。本应用只转发加密链接，不代理视频。
+                      </p>
+                      <div className="media-error-actions">
+                        <button type="button" className="btn primary" onClick={retryVideo}>
+                          重试
+                        </button>
+                        {variant?.url ? (
+                          <a href={variant.url} target="_blank" rel="noreferrer">
+                            打开直链
+                            <Icon name="external" size={14} />
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {toastMessage && !mediaError && (isFullscreen || theater) ? (
+                    <div className="player-toast" role="status" aria-live="polite">
+                      {toastMessage}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="transport">
+                  <input
+                    ref={seekInputRef}
+                    className="seek"
+                    type="range"
+                    min="0"
+                    max={duration || 0}
+                    step="0.1"
+                    value={Math.min(positionMs / 1000, duration || 0)}
+                    style={{ '--progress': `${progress}%` }}
+                    aria-label="播放进度"
+                    aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
+                    onPointerDown={beginSeek}
+                    onPointerUp={endSeek}
+                    onPointerCancel={endSeek}
+                    onTouchStart={beginSeek}
+                    onTouchEnd={endSeek}
+                    onInput={onSeek}
+                    onChange={onSeek}
+                    onKeyUp={endSeek}
+                    onBlur={endSeek}
+                  />
+
+                  <div className="transport-extras">
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={requestMoreLikeThis}
+                      disabled={!agentConnected || !currentItem}
+                      title="以当前视频为种子，让电脑端找相似的视频并插到当前视频后面"
+                    >
+                      <Icon name="sparkles" size={15} />
+                      更多这类
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => requestFeed({ reset: true })}
+                      disabled={!agentConnected}
+                      title="让电脑端从 x.com 补充相关视频"
+                    >
+                      <Icon name="refresh" size={15} />
+                      补充推荐
+                    </button>
+                  </div>
+
+                  <div className="transport-row">
+                    <div className="transport-group">
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={queuePrev}
+                        disabled={queueCursor <= 0}
+                        title="上一条（键盘 ↑ / K）"
+                        aria-label="上一条"
+                      >
+                        <Icon name="chevron-left" size={19} />
+                      </button>
+                      <button
+                        type="button"
+                        className="play-button"
+                        onClick={togglePlay}
+                        title={playback?.paused === false ? '暂停' : '播放'}
+                        aria-label={playback?.paused === false ? '暂停' : '播放'}
+                      >
+                        <Icon
+                          name={playback?.paused === false ? 'pause' : 'play'}
+                          size={playback?.paused === false ? 18 : 20}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={() => queueNext()}
+                        disabled={queueCursor < 0 || queueCursor + 1 >= queue.length}
+                        title="下一条（键盘 ↓ / J）"
+                        aria-label="下一条"
+                      >
+                        <Icon name="chevron-right" size={19} />
+                      </button>
+                    </div>
+
+                    <span className="timecode">
+                      {formatTime(positionMs / 1000)}
+                      <span>/</span>
+                      {formatTime(duration)}
+                    </span>
+
+                    <div className="transport-group end">
+                      <span className="sync-state">
+                        <span className={`sync-dot ${playback?.paused ? 'paused' : 'playing'}`} />
+                        {playback?.paused ? '暂停' : '同步'}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={toggleFullscreen}
+                        title={isFullscreen || theater ? '退出全屏（Esc）' : '全屏播放'}
+                        aria-label={isFullscreen || theater ? '退出全屏' : '全屏播放'}
+                      >
+                        <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={toggleMute}
+                        title={isMuted ? '开启声音' : '静音'}
+                        aria-label={isMuted ? '开启声音' : '静音'}
+                      >
+                        <Icon name={isMuted ? 'volume-x' : 'volume-2'} size={18} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="queue-block">
+                <div className="queue-head">
+                  <span className="queue-title">
+                    队列
+                    <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
+                  </span>
+                  <div className="queue-actions">
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={requestMoreLikeThis}
+                      disabled={!agentConnected || !currentItem}
+                      title="以当前视频为种子，让电脑端找相似的视频并插到当前视频后面"
+                    >
+                      <Icon name="sparkles" size={15} />
+                      更多这类
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => requestFeed({ reset: true })}
+                      disabled={!agentConnected}
+                      title="以当前视频为种子，让电脑端从 x.com 补充相关视频"
+                    >
+                      <Icon name="refresh" size={15} />
+                      补充推荐
+                    </button>
+                  </div>
+                </div>
+                {queue.length > 0 ? (
+                  <div className="queue-strip">
+                    {queue.map((item, index) => (
+                      <button
+                        type="button"
+                        key={item.id}
+                        className={`queue-chip ${index === queueCursor ? 'active' : ''}`}
+                        onClick={() => queueJump(index)}
+                        title={item.text || item.id}
+                      >
+                        <span className="queue-index">{String(index + 1).padStart(2, '0')}</span>
+                        <span className="queue-handle">@{item.handle || item.id}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              {prefetchUrl ? (
+                <div className="prefetch" aria-hidden="true">
+                  <video
+                    key={prefetchUrl}
+                    src={prefetchUrl}
+                    preload="metadata"
+                    muted
+                    playsInline
+                    referrerPolicy="no-referrer"
+                  />
+                </div>
+              ) : null}
+
+              <article className="now-playing">
+                <div className="now-head">
+                  <strong>@{currentItem.handle || 'unknown'}</strong>
+                  <span className="meta">
+                    {currentItem.variants.length} 档清晰度
+                    {variant ? ` · ${Math.round((variant.bitrate || 0) / 1000)} kbps` : ''}
+                  </span>
+                </div>
+                {currentItem.text ? (
+                  <p>{currentItem.text}</p>
+                ) : (
+                  <p className="muted">这条视频没有文字内容</p>
+                )}
+              </article>
+            </>
+          ) : (
+            <div className="screen-empty">
+              <span className="empty-icon"><Icon name="film" size={22} /></span>
+              <h2>{role === 'viewer' ? '等待电脑端载入视频' : '还没有视频'}</h2>
+              <p>
+                {role === 'viewer'
+                  ? '电脑端粘贴 X 链接后，视频和进度会同步到这里。'
+                  : '在解析台粘贴 X 视频链接，或先连接 Chrome 扩展。'}
+              </p>
+            </div>
+          )}
+        </section>
+
+        <aside className="side">
+          <section className="panel" aria-labelledby="parse-title">
+            <div className="panel-head">
+              <h2 id="parse-title">{role === 'host' ? '解析台' : '载入视频'}</h2>
+              <span className="agent-state">
+                <span className={`status-dot ${agentConnected ? 'on' : 'off'}`} />
+                {agentConnected ? '在线' : '离线'}
+              </span>
+            </div>
+
+            {role === 'host' ? (
+              <>
+                {agentConnected ? (
+                  <div className="status-row">
+                    <span className="status-dot on" />
+                    扩展已连接
+                  </div>
+                ) : (
+                  <p className="panel-note">
+                    在电脑的 Chrome 加载 <code>apps/extension</code>，复制扩展 ID 后配对。
+                    页面需从 <code>http://localhost:5173</code> 打开。
+                  </p>
+                )}
+                <details className="quiet-details" {...(!agentConnected ? { open: true } : {})}>
+                  <summary>{agentConnected ? '重新配对扩展' : '填写扩展 ID'}</summary>
+                  <div className="extension-block">{extensionFields}</div>
+                </details>
+              </>
+            ) : (
+              <p className="panel-note">
+                这台设备不需要安装扩展。粘贴链接后，由房间里的电脑端解析，
+                结果会加密同步给所有人。
+              </p>
+            )}
+
+            <form className="form-stack" onSubmit={resolveTweet}>
+              <label className="field">
+                <span>X 视频链接</span>
+                <input
+                  className="input"
+                  value={tweetId}
+                  onChange={(event) => setTweetId(event.target.value)}
+                  placeholder="https://x.com/Tessatosx/status/2121133119130751111/video/1"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <button className="btn primary block" type="submit" disabled={!agentConnected}>
+                解析并载入
+              </button>
+            </form>
+
+            {!agentConnected ? (
+              <p className="panel-note">电脑端不在线，链接暂时无法解析。</p>
+            ) : null}
+
+            <details className="quiet-details">
+              <summary>批量加入队列</summary>
+              <div className="form-stack">
+                <label className="field">
+                  <span>每行一条链接，最多 {MAX_FEED_BATCH} 条</span>
+                  <textarea
+                    className="input"
+                    value={bulkLinks}
+                    onChange={(event) => setBulkLinks(event.target.value)}
+                    placeholder={'https://x.com/…/status/…\nhttps://x.com/…/status/…'}
+                    rows={3}
+                  />
+                </label>
+                <button
+                  className="btn secondary block"
+                  type="button"
+                  onClick={addLinksToQueue}
+                  disabled={!agentConnected}
+                >
+                  批量解析
+                </button>
+              </div>
+            </details>
+
+            <button type="button" className="text-button role-switch" onClick={changeRole}>
+              <Icon name={role === 'host' ? 'smartphone' : 'monitor'} size={15} />
+              {role === 'host' ? '切换为观看端' : '切换为电脑端'}
+            </button>
+          </section>
+
+          <section className="panel" aria-labelledby="discover-title">
+            <div className="panel-head">
+              <h2 id="discover-title">发现</h2>
+              <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
+            </div>
+            <form
+              className="form-stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                requestSearch({
+                  query: searchQuery,
+                  autoPlay: true,
+                  insertAfterId: currentItemRef.current?.id || '',
+                });
+              }}
+            >
+              <label className="field">
+                <span>关键词</span>
+                <input
+                  className="input"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="例如 猫、街舞、宇宙"
+                  maxLength={MAX_SEARCH_QUERY}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <div className="button-row">
+                <button
+                  className="btn primary"
+                  type="submit"
+                  disabled={!agentConnected || searchBusy || !searchQuery.trim()}
+                >
+                  <Icon name="search" size={16} />
+                  {searchBusy ? '正在搜索' : '搜索视频'}
+                </button>
+                <button
+                  className="btn secondary"
+                  type="button"
+                  onClick={randomSearch}
+                  disabled={!agentConnected || searchBusy}
+                  title="随机挑一个话题，从 x.com 搜视频并插到当前视频后面"
+                >
+                  <Icon name="shuffle" size={16} />
+                  随便看看
+                </button>
+              </div>
+            </form>
+            <p className="panel-note">
+              搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
+              结果排在当前视频后面，并直接播放第一条。
+            </p>
+          </section>
+
+          {ownerToken ? (
+            <section className="panel manage-panel" aria-labelledby="manage-title">
+              <div className="panel-head">
+                <h2 id="manage-title">房间管理</h2>
+                <span className="meta">房主</span>
+              </div>
+              {isPublicRoom ? (
+                <form className="form-stack manage-form" onSubmit={renameRoom}>
+                  <label className="field">
+                    <span>公开名称</span>
+                    <input
+                      className="input"
+                      value={manageName}
+                      onChange={(event) => setManageName(event.target.value)}
+                      maxLength={40}
+                      autoComplete="off"
+                    />
+                  </label>
+                  <button
+                    className="btn secondary block"
+                    type="submit"
+                    disabled={
+                      manageBusy
+                      || !manageName.trim()
+                      || manageName.trim() === (roomInfo?.name || '')
+                    }
+                  >
+                    保存名称
+                  </button>
+                </form>
+              ) : (
+                <p className="panel-note">
+                  私人房间不出现在主页。房主可以在这里销毁房间。
+                </p>
+              )}
+              {manageError ? <p className="error" role="alert">{manageError}</p> : null}
+              {confirmDestroy ? (
+                <div className="manage-danger" role="alert">
+                  <p>
+                    销毁后所有设备会立即离开，房间号、邀请链接和密钥都会失效，
+                    无法恢复。
+                  </p>
+                  <div className="button-row">
+                    <button
+                      className="btn danger"
+                      type="button"
+                      onClick={destroyRoom}
+                      disabled={manageBusy}
+                    >
+                      {manageBusy ? '正在销毁' : '确认销毁'}
+                    </button>
+                    <button
+                      className="btn secondary"
+                      type="button"
+                      onClick={() => setConfirmDestroy(false)}
+                      disabled={manageBusy}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  className="btn danger block"
+                  type="button"
+                  onClick={() => setConfirmDestroy(true)}
+                >
+                  <Icon name="trash" size={15} />
+                  销毁房间
+                </button>
+              )}
+            </section>
+          ) : null}
+
+          <section className="panel chat-panel" aria-labelledby="chat-title">
+            <div className="panel-head">
+              <h2 id="chat-title">聊天</h2>
+              <span className="meta">{chat.length ? `${chat.length} 条` : '加密'}</span>
+            </div>
+            <div className="chat-list" ref={chatListRef}>
+              {chat.length === 0 ? <p className="panel-note">还没有消息</p> : null}
+              {chat.map((message) => (
+                <div
+                  className={`chat-row${message.senderId === clientIdRef.current ? ' own' : ''}`}
+                  key={message.key}
+                >
+                  <div className="chat-meta">
+                    <strong>{senderName(message.senderId)}</strong>
+                    <time>{formatClock(message.at)}</time>
+                  </div>
+                  <p>{message.text}</p>
+                </div>
+              ))}
+            </div>
+            <form className="chat-form" onSubmit={sendChat}>
+              <input
+                className="input"
+                value={chatInput}
+                onChange={(event) => setChatInput(event.target.value)}
+                placeholder="发送消息"
+                maxLength={500}
+              />
+              <button className="icon-button" type="submit" aria-label="发送" title="发送">
+                <Icon name="send" size={16} />
+              </button>
+            </form>
+          </section>
+
+          <details className="room-info">
+            <summary>房间信息</summary>
+            <div className="info-grid">
+              <div><dt>房间</dt><dd>{roomId}</dd></div>
+              <div><dt>可见性</dt><dd>{isPublicRoom ? '公开' : '私人'}</dd></div>
+              <div><dt>加密</dt><dd>AES-256-GCM</dd></div>
+              <div><dt>解密失败</dt><dd>{decryptFailures}</dd></div>
+              <div><dt>密文</dt><dd>{envelopes.length}</dd></div>
+            </div>
+            <p className="panel-note">
+              服务器只能看到房间号、发送者、序号和密文长度。视频链接、聊天和播放状态都在密文里。
+            </p>
+            {isPublicRoom ? (
+              <p className="panel-note">
+                这是公开房间{roomInfo?.name ? `「${roomInfo.name}」` : ''}：密钥由房间号推导，
+                主页上的人不用密码就能加入。服务器仍只转发密文，但内容不保密。
+              </p>
+            ) : null}
+            <div className="envelope-list">
+              {envelopes.slice(-6).reverse().map((envelope) => (
+                <div className="envelope" key={`${envelope.senderId}:${envelope.seq ?? envelope.clientSeq}`}>
+                  <span>#{envelope.seq ?? '—'}</span>
+                  <span>{String(envelope.senderId).slice(0, 10)}</span>
+                  <span>{envelope.ciphertext?.length || 0} B</span>
+                </div>
+              ))}
+            </div>
+            <p className="fineprint">
+              服务器 <code>{SERVER_URL}</code><br />
+              电脑端代理 <code>{AGENT_URL}</code>
+            </p>
+          </details>
+        </aside>
+      </main>
+
+      <footer className="statusbar">
+        <span className="status-text" role="status" aria-live="polite">
+          {status || (agentConnected ? '已连接' : '等待电脑端上线')}
+        </span>
+        <span className="status-meta">
+          <Icon name="lock" size={13} />
+          端到端加密 · 视频直连 X CDN
+        </span>
+      </footer>
+    </div>
+  );
+}
+
+export default function App() {
+  const roomId = roomIdFromPath();
+  if (!roomId) return <Home />;
+  return <Room roomId={roomId} />;
+}
