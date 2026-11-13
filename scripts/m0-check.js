@@ -1,0 +1,195 @@
+import { io } from 'socket.io-client';
+import { WebSocket as NodeWebSocket } from 'ws';
+import {
+  createCipher,
+  generateRoomKey,
+  randomId,
+} from '@wt/shared';
+
+const BASE = process.env.BASE_URL || 'http://localhost:8080';
+const AGENT_URL = process.env.AGENT_URL
+  || BASE.replace(/^http/, 'ws').replace(/\/$/, '').replace(/:8080$/, ':8081') + '/agent';
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function assert(condition, message) {
+  if (!condition) fail(message);
+}
+
+function once(socket, event, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.off(event, handler);
+      reject(new Error(`timeout waiting for ${event}`));
+    }, timeoutMs);
+    function handler(...args) {
+      clearTimeout(timer);
+      resolve(args);
+    }
+    socket.once(event, handler);
+  });
+}
+
+async function waitConnected(socket) {
+  if (socket.connected) return;
+  await once(socket, 'connect');
+}
+
+function emitAck(socket, event, payload, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      reject(new Error(`timeout waiting for ack: ${event}`));
+    }, timeoutMs);
+    socket.emit(event, payload, (response) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(response);
+    });
+  });
+}
+
+function openAgent(url) {
+  return new Promise((resolve, reject) => {
+    const agent = new NodeWebSocket(url);
+    const timer = setTimeout(() => {
+      agent.terminate();
+      reject(new Error(`timeout connecting ${url}`));
+    }, 4000);
+    agent.once('open', () => {
+      clearTimeout(timer);
+      resolve(agent);
+    });
+    agent.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+function waitAgentSnapshot(agent, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      agent.off('message', handler);
+      reject(new Error('timeout waiting for agent:snapshot'));
+    }, timeoutMs);
+    function handler(raw) {
+      let message;
+      try {
+        message = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (message.type !== 'agent:snapshot') return;
+      clearTimeout(timer);
+      agent.off('message', handler);
+      resolve(message);
+    }
+    agent.on('message', handler);
+  });
+}
+
+async function main() {
+  console.log(`[m0] server ${BASE}`);
+  const health = await (await fetch(`${BASE}/api/health`)).json();
+  assert(health.ok, 'health check failed');
+
+  const createdResponse = await fetch(`${BASE}/api/rooms`, { method: 'POST' });
+  assert(createdResponse.ok, `create room HTTP ${createdResponse.status}`);
+  const room = await createdResponse.json();
+  assert(/^[A-Z0-9]{6}$/.test(room.roomId), 'bad room id');
+  console.log(`[ok] room ${room.roomId}`);
+
+  const roomKey = generateRoomKey();
+  const client1 = randomId('c1-');
+  const client2 = randomId('c2-');
+  const cipher1 = await createCipher(roomKey, room.roomId);
+  const cipher2 = await createCipher(roomKey, room.roomId);
+  const agentCipher = await createCipher(roomKey, room.roomId);
+
+  const socket1 = io(BASE, { transports: ['websocket'], reconnection: false });
+  const socket2 = io(BASE, { transports: ['websocket'], reconnection: false });
+  await Promise.all([waitConnected(socket1), waitConnected(socket2)]);
+
+  const snapshot1 = once(socket1, 'room:snapshot');
+  const join1 = await emitAck(socket1, 'room:join', {
+    roomId: room.roomId,
+    clientId: client1,
+    sessionId: randomId('s1-'),
+    name: 'tester-1',
+  });
+  assert(join1.ok, `join1: ${join1.error}`);
+  await snapshot1;
+
+  const snapshot2 = once(socket2, 'room:snapshot');
+  const join2 = await emitAck(socket2, 'room:join', {
+    roomId: room.roomId,
+    clientId: client2,
+    sessionId: randomId('s2-'),
+    name: 'tester-2',
+  });
+  assert(join2.ok, `join2: ${join2.error}`);
+  await snapshot2;
+  console.log('[ok] two Socket.IO clients joined');
+
+  const receiveFromClient = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('client relay timeout')), 4000);
+    socket2.on('room:msg', async (envelope) => {
+      try {
+        const event = await cipher2.open(envelope);
+        clearTimeout(timer);
+        resolve({ envelope, event });
+      } catch (error) {
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
+  });
+
+  const chatEnvelope = await cipher1.seal(client1, 1, { type: 'chat', text: 'm0-hello' });
+  socket1.emit('room:msg', chatEnvelope);
+  const received = await receiveFromClient;
+  assert(received.event.type === 'chat', 'wrong decrypted type');
+  assert(received.event.text === 'm0-hello', 'wrong decrypted text');
+  assert(received.envelope.seq >= 1, 'missing server seq');
+  assert(!JSON.stringify(received.envelope).includes('m0-hello'), 'plaintext leaked to server envelope');
+  console.log(`[ok] encrypted relay (seq=${received.envelope.seq}, ${received.envelope.ciphertext.length} B ciphertext)`);
+
+  const tokenResponse = await emitAck(socket1, 'agent:token:request', undefined);
+  assert(tokenResponse.ok && tokenResponse.token, 'agent token failed');
+
+  const agent = await openAgent(AGENT_URL);
+  const agentSnapshot = waitAgentSnapshot(agent);
+  agent.send(JSON.stringify({
+    type: 'agent:hello',
+    roomId: room.roomId,
+    roomToken: tokenResponse.token,
+  }));
+  await agentSnapshot;
+  console.log('[ok] raw WebSocket agent authenticated');
+
+  const fromAgent = once(socket1, 'room:msg');
+  const agentEnvelope = await agentCipher.seal('agent', 1, { type: 'chat', text: 'from-agent' });
+  agent.send(JSON.stringify({ type: 'agent:msg', envelope: agentEnvelope }));
+  const [agentBroadcast] = await fromAgent;
+  const agentEvent = await cipher1.open(agentBroadcast);
+  assert(agentEvent.type === 'chat' && agentEvent.text === 'from-agent', 'agent relay failed');
+  console.log(`[ok] agent -> room relay (seq=${agentBroadcast.seq})`);
+
+  agent.close();
+  socket1.disconnect();
+  socket2.disconnect();
+  console.log('[m0] all checks passed');
+}
+
+main()
+  .then(() => setTimeout(() => process.exit(0), 100))
+  .catch((error) => {
+    console.error(`[m0] FAILED: ${error.message}`);
+    process.exit(1);
+  });

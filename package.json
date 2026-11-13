@@ -1,0 +1,29 @@
+{
+  "name": "watchtogether-m0",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,green \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:server": "npm --workspace @wt/server run dev",
+    "dev:web": "npm --workspace @wt/web run dev",
+    "build": "npm --workspace @wt/web run build",
+    "start": "npm --workspace @wt/server run start",
+    "m0:check": "node scripts/m0-check.js",
+    "m0:extension": "node scripts/m0-extension-check.js",
+    "m0:syndication": "node scripts/check-syndication.js",
+    "m2:check": "node scripts/m2-check.js",
+    "queue:check": "node scripts/queue-check.js",
+    "crypto:check": "node scripts/crypto-check.js",
+    "sync:shared": "node scripts/sync-shared.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "socket.io-client": "^4.8.1",
+    "ws": "^8.18.0"
+  }
+}
