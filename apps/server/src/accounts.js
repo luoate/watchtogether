@@ -3,7 +3,7 @@
 // claim any username. Private rooms remain protected by the room key in the
 // URL fragment. Accounts exist so rooms belong to someone, the preset computer
 // account is the only resolver, and a restart-scoped session can be revoked.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   COMPUTER_DISPLAY_NAME,
   COMPUTER_USER_ID,
@@ -19,6 +19,14 @@ const usersById = new Map();
 const usersByName = new Map();
 const sessions = new Map();
 
+// Must match computerKeyId() in @wt/shared and the web noble fallback.
+function computerKeyId(publicKey) {
+  return createHash('sha256')
+    .update(`P-256|${publicKey.x}|${publicKey.y}`)
+    .digest('base64url')
+    .slice(0, 22);
+}
+
 function makeUser({ id, username, displayName, isComputer = false }) {
   return {
     id,
@@ -26,6 +34,9 @@ function makeUser({ id, username, displayName, isComputer = false }) {
     displayName,
     isComputer,
     createdAt: Date.now(),
+    publicKey: null,
+    publicKeyId: '',
+    lastSeenAt: 0,
   };
 }
 
@@ -81,4 +92,36 @@ export function userForToken(token) {
     return null;
   }
   return usersById.get(session.userId) || null;
+}
+
+const COMPUTER_ONLINE_MS = 60_000;
+
+export function computerUser() {
+  return computer;
+}
+
+export function setComputerPublicKey(publicKey) {
+  computer.publicKey = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: publicKey.x,
+    y: publicKey.y,
+  };
+  computer.publicKeyId = computerKeyId(computer.publicKey);
+  computer.lastSeenAt = Date.now();
+  return computer.publicKeyId;
+}
+
+export function touchComputer() {
+  computer.lastSeenAt = Date.now();
+}
+
+export function computerKeyInfo() {
+  const seen = computer.lastSeenAt || 0;
+  return {
+    publicKey: computer.publicKey,
+    keyId: computer.publicKeyId || '',
+    online: Boolean(computer.publicKey) && Date.now() - seen < COMPUTER_ONLINE_MS,
+    lastSeenAt: seen,
+  };
 }

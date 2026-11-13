@@ -10,6 +10,13 @@ import {
   randomId,
 } from '@wt/shared';
 import { createCipher } from './crypto.js';
+import {
+  deliverRoomKey,
+  getComputerKey,
+  pairComputerExtension,
+  requestComputerRooms,
+  wrapRoomKeyForComputer,
+} from './computer-key.js';
 import { clearAccount, currentAccount, login, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
@@ -79,6 +86,8 @@ function formatClock(ms) {
   }
 }
 
+const ROOM_MODE_LABEL = { solo: '单人', shared: '一起看', public: '公开' };
+
 function isHttpsHost(url, hostname) {
   try {
     const parsed = new URL(url);
@@ -94,6 +103,41 @@ function sanitizeAspect(raw) {
   const height = Number(raw[1]);
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0;
   return Math.min(3, Math.max(0.33, width / height));
+}
+
+// Hands the room key to the always-online computer resolver. The key is
+// wrapped to the extension's published P-256 key in this browser; the server
+// stores only the wrapper. Delivery is best effort: the room page retries when
+// the owner is around and the computer is reachable.
+async function deliverRoomKeyToComputer(roomId, roomKey, ownerToken, accountToken = '') {
+  if (!roomKey) return { ok: false, error: '房间密钥还没有准备好' };
+  const info = await getComputerKey(SERVER_URL);
+  if (!info?.publicKey) return { ok: false, error: '电脑端还没有登记公钥' };
+
+  const send = async (keyId, publicKey) => {
+    const wrapped = await wrapRoomKeyForComputer(publicKey, roomKey, roomId);
+    await deliverRoomKey(SERVER_URL, roomId, ownerToken, wrapped, { accountToken });
+    return { ok: true, keyId };
+  };
+
+  try {
+    return await send(info.keyId, info.publicKey);
+  } catch (error) {
+    // The extension registered a new keypair while this page held the old one.
+    // Re-read the key and wrap again, but only if it really changed.
+    if (error?.status === 409 && error.data?.error === 'computer_key_changed') {
+      const fresh = await getComputerKey(SERVER_URL);
+      if (fresh?.publicKey) {
+        const retried = await send(fresh.keyId, fresh.publicKey);
+        return retried;
+      }
+    }
+    return {
+      ok: false,
+      error: error?.data?.error || error?.message || String(error),
+      status: error?.status || 0,
+    };
+  }
 }
 
 // Feed items arrive inside encrypted room messages, but the sender is still an
@@ -311,6 +355,15 @@ function Home({ account, onLogout }) {
   const [publicRooms, setPublicRooms] = useState([]);
   const [publicError, setPublicError] = useState('');
   const [listVersion, setListVersion] = useState(0);
+  const [extensionId, setExtensionId] = useState(
+    () => localStorage.getItem('wt:extensionId') || '',
+  );
+  const [computerOnline, setComputerOnline] = useState(false);
+  const [computerKeyId, setComputerKeyId] = useState('');
+  const [computerRooms, setComputerRooms] = useState([]);
+  const [computerBusy, setComputerBusy] = useState(false);
+  const [computerNotice, setComputerNotice] = useState('');
+  const [computerError, setComputerError] = useState('');
   const [theme, toggleTheme] = useTheme();
   const isPublic = mode === 'public';
   const user = account.user;
@@ -336,6 +389,54 @@ function Home({ account, onLogout }) {
       clearInterval(timer);
     };
   }, [listVersion]);
+
+  // The computer account home is a read-only console: the extension polls
+  // /api/computer/rooms as its heartbeat, so this list shows exactly the rooms
+  // the resolver is serving and whether it is online.
+  useEffect(() => {
+    if (!user.isComputer) return undefined;
+    let alive = true;
+    async function pollComputer() {
+      const info = await getComputerKey(SERVER_URL);
+      if (!alive) return;
+      setComputerOnline(Boolean(info?.online));
+      if (info?.keyId) setComputerKeyId(info.keyId);
+      try {
+        const data = await requestComputerRooms(SERVER_URL, account.token);
+        if (!alive) return;
+        setComputerKeyId(data?.keyId || info?.keyId || '');
+        setComputerRooms(Array.isArray(data?.rooms) ? data.rooms : []);
+        setComputerError('');
+      } catch (err) {
+        if (alive) setComputerError(err.status === 403 ? '当前账号不是电脑端账号' : `房间状态读取失败：${err.message}`);
+      }
+    }
+    pollComputer();
+    const timer = setInterval(pollComputer, 5_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [user.isComputer, account.token]);
+
+  async function pairComputer() {
+    setComputerBusy(true);
+    setComputerNotice('');
+    setComputerError('');
+    try {
+      await pairComputerExtension(extensionId, {
+        serverUrl: SERVER_URL,
+        agentUrl: AGENT_URL,
+        computerToken: account.token,
+      });
+      localStorage.setItem('wt:extensionId', extensionId.trim());
+      setComputerNotice('已连接。扩展会保持在线，自动服务所有房间。');
+    } catch (err) {
+      setComputerError(`配对失败：${err.message}`);
+    } finally {
+      setComputerBusy(false);
+    }
+  }
 
   async function createRoom() {
     setBusy(true);
@@ -366,6 +467,22 @@ function Home({ account, onLogout }) {
       // A solo room is reopened on the owner's own devices. Keeping the key in
       // this browser avoids losing the room when a tab closes.
       if (mode === 'solo') localStorage.setItem(`wt:solo-key:${data.roomId}`, key);
+      // Hand the key to the always-online computer before leaving for the
+      // room. This is best effort; the room page retries if it fails.
+      if (!user.isComputer) {
+        const delivery = await deliverRoomKeyToComputer(
+          data.roomId,
+          key,
+          data.ownerToken || '',
+          account.token,
+        );
+        if (!delivery.ok) {
+          sessionStorage.setItem(
+            `wt:computer-pending:${data.roomId}`,
+            delivery.error || 'pending',
+          );
+        }
+      }
       location.href = isPublic
         ? `/r/${data.roomId}`
         : `/r/${data.roomId}#k=${key}`;
@@ -420,12 +537,83 @@ function Home({ account, onLogout }) {
             <span className="term">端到端加密</span>，视频直连 X CDN，不经过服务器。
           </p>
           <ol className="steps">
-            <li>创建房间：私人房间只有你，电脑端负责视频队列</li>
-            <li>电脑端用预设账号登录，连接扩展，粘贴链接或搜索视频</li>
+            <li>电脑端用预设账号登录，在主页配对扩展一次，之后保持在线</li>
+            <li>创建房间，电脑端自动接管视频解析和队列</li>
             <li>一起看时把链接发给对方，播放与进度保持同步</li>
           </ol>
         </section>
 
+        {user.isComputer ? (
+          <section className="entry-card" aria-labelledby="computer-card-title">
+            <div className="entry-card-head">
+              <h2 id="computer-card-title">电脑端</h2>
+              <span className="meta">{computerOnline ? '在线' : '离线'}</span>
+            </div>
+
+            <p className="entry-note">
+              <Icon name="monitor" size={14} />
+              只负责在线解析，不占观看席位。配对一次后扩展保持在线，创建房间时自动接管，不用再打开房间页。
+            </p>
+
+            <label className="field">
+              <span>扩展 ID</span>
+              <input
+                className="input"
+                value={extensionId}
+                onChange={(event) => setExtensionId(event.target.value.trim())}
+                placeholder="abcdefghijklmnop"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <button
+              className="btn primary block"
+              type="button"
+              onClick={pairComputer}
+              disabled={computerBusy}
+            >
+              {computerBusy ? '正在连接' : '连接电脑端扩展'}
+            </button>
+
+            {computerNotice ? <p className="panel-note">{computerNotice}</p> : null}
+            {computerError ? <p className="error" role="alert">{computerError}</p> : null}
+
+            <div className="computer-rooms">
+              <div className="computer-rooms-head">
+                <span>正在服务的房间</span>
+                <span className="meta">{computerRooms.length}</span>
+              </div>
+              {computerRooms.length ? (
+                <div className="computer-room-list">
+                  {computerRooms.map((room) => (
+                    <article className="public-card" key={room.roomId}>
+                      <div className="public-card-copy">
+                        <strong className="mono">{room.roomId}</strong>
+                        <span className="public-meta">
+                          <span>{ROOM_MODE_LABEL[room.mode] || room.mode || '房间'}</span>
+                          <span>{room.participants}/{room.capacity} 人</span>
+                          <span className={room.agentConnected ? 'public-live' : ''}>
+                            {room.agentConnected ? '解析中' : '等待连接'}
+                          </span>
+                        </span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <p className="panel-note">
+                  还没有房间。其他人创建房间后会自动出现在这里。
+                </p>
+              )}
+            </div>
+
+            <p className="entry-note">
+              <Icon name="lock" size={14} />
+              房间密钥在房主浏览器里包装后交给服务器，扩展本地解包；服务器看不到密钥。
+              {computerKeyId ? <> 当前公钥 <code>{computerKeyId}</code></> : null}
+            </p>
+          </section>
+        ) : (
         <section className="entry-card" aria-labelledby="entry-card-title">
           <div className="entry-card-head">
             <h2 id="entry-card-title">进入放映</h2>
@@ -483,7 +671,7 @@ function Home({ account, onLogout }) {
           {mode === 'solo' ? (
             <p className="entry-note">
               <Icon name="monitor" size={14} />
-              创建后把房间链接在电脑上用「电脑」账号打开，电脑端就会接管视频队列。
+              只有你能进入，不同步。电脑端会自动接管视频队列，不用再打开房间页。
             </p>
           ) : null}
 
@@ -526,9 +714,10 @@ function Home({ account, onLogout }) {
 
           <p className="entry-note">
             <Icon name="lock" size={14} />
-            私人房间的密钥只留在链接的 # 片段里，不会发送给服务器
+            私人房间的密钥只留在链接的 # 片段里；给电脑端的只有包装后的密文
           </p>
         </section>
+        )}
       </main>
 
       <section className="entry-public" aria-labelledby="public-rooms-title">
@@ -682,11 +871,9 @@ function Room({ roomId, account, onLogout }) {
   const [manageError, setManageError] = useState('');
   const [confirmDestroy, setConfirmDestroy] = useState(false);
 
-  const [extensionId, setExtensionId] = useState(
-    () => localStorage.getItem('wt:extensionId') || '',
-  );
   const [tweetId, setTweetId] = useState('');
   const [bulkLinks, setBulkLinks] = useState('');
+  const [computerDelivery, setComputerDelivery] = useState('');
 
   const socketRef = useRef(null);
   const cipherRef = useRef(null);
@@ -782,6 +969,57 @@ function Room({ roomId, account, onLogout }) {
       alive = false;
     };
   }, [roomId, roomInfoRetry]);
+
+  // The room owner re-delivers the room key whenever the computer's current
+  // keypair differs from the one this room remembers. That covers a fresh
+  // room, an extension reinstall, and a computer that was offline at creation.
+  const computerDeliveryBusyRef = useRef(false);
+  useEffect(() => {
+    if (!ownerToken || !roomKey || roomInfoState !== 'ready' || user.isComputer) {
+      return undefined;
+    }
+    let alive = true;
+    (async () => {
+      const info = await getComputerKey(SERVER_URL);
+      if (!alive) return;
+      if (!info?.publicKey) {
+        setComputerDelivery('电脑端还没有登记公钥');
+        return;
+      }
+      if (info.keyId === (roomInfo?.computerKeyId || '')) {
+        sessionStorage.removeItem(`wt:computer-pending:${roomId}`);
+        setComputerDelivery('ready');
+        return;
+      }
+      if (computerDeliveryBusyRef.current) return;
+      computerDeliveryBusyRef.current = true;
+      setComputerDelivery('delivering');
+      try {
+        const result = await deliverRoomKeyToComputer(roomId, roomKey, ownerToken, account.token);
+        if (!alive) return;
+        if (result.ok) {
+          sessionStorage.removeItem(`wt:computer-pending:${roomId}`);
+          setComputerDelivery('ready');
+          setRoomInfoRetry((value) => value + 1);
+        } else {
+          setComputerDelivery(result.error || '交付失败');
+        }
+      } finally {
+        computerDeliveryBusyRef.current = false;
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [
+    ownerToken,
+    roomKey,
+    roomInfoState,
+    roomInfo?.computerKeyId,
+    roomId,
+    account.token,
+    user.isComputer,
+  ]);
 
   useEffect(() => {
     function onChange() {
@@ -1687,7 +1925,7 @@ function Room({ roomId, account, onLogout }) {
     socket.on('agent:status', (nextStatus) => {
       agentConnectedRef.current = Boolean(nextStatus?.connected);
       setAgentConnected(Boolean(nextStatus?.connected));
-      const label = roleRef.current === 'viewer' ? '电脑端' : '扩展';
+      const label = '电脑端';
       setStatus(nextStatus?.connected ? `${label}已连接` : `${label}已断开`);
     });
 
@@ -2107,52 +2345,6 @@ function Room({ roomId, account, onLogout }) {
     setStatus(`已请求解析 ${ids.length} 条，解析成功的会依次加入队列`);
   }
 
-  function pairExtension() {
-    const id = extensionId.trim();
-    if (!id) {
-      setStatus('请填写扩展 ID');
-      return;
-    }
-    if (!socketRef.current?.connected) {
-      setStatus('请先加入房间');
-      return;
-    }
-    localStorage.setItem('wt:extensionId', id);
-    socketRef.current.emit('agent:token:request', (response) => {
-      if (!response?.ok) {
-        setStatus(`获取电脑端令牌失败：${response?.error || 'unknown'}`);
-        return;
-      }
-      if (!window.chrome?.runtime?.sendMessage) {
-        setStatus('当前页面不能连接扩展。请在电脑上用 Chrome 打开 http://localhost:5173');
-        return;
-      }
-      window.chrome.runtime.sendMessage(
-        id,
-        {
-          type: 'wt-pair',
-          serverUrl: SERVER_URL,
-          agentUrl: AGENT_URL,
-          roomId,
-          roomToken: response.token,
-          roomKey,
-        },
-        (reply) => {
-          const lastError = window.chrome.runtime.lastError;
-          if (lastError) {
-            setStatus(`扩展连接失败：${lastError.message}`);
-            return;
-          }
-          if (reply?.ok) {
-            setStatus('扩展连接命令已发送，等待电脑端上线');
-          } else {
-            setStatus(`扩展拒绝连接：${reply?.error || 'unknown'}`);
-          }
-        },
-      );
-    });
-  }
-
   function sendChat(event) {
     event.preventDefault();
     const text = chatInput.trim();
@@ -2491,24 +2683,6 @@ function Room({ roomId, account, onLogout }) {
     return participants.find((participant) => participant.clientId === senderId)?.name
       || senderId.slice(0, 8);
   };
-  const extensionFields = (
-    <>
-      <label className="field">
-        <span>扩展 ID</span>
-        <input
-          className="input"
-          value={extensionId}
-          onChange={(event) => setExtensionId(event.target.value.trim())}
-          placeholder="abcdefghijklmnop"
-          autoComplete="off"
-          spellCheck={false}
-        />
-      </label>
-      <button className="btn secondary block" type="button" onClick={pairExtension}>
-        连接扩展
-      </button>
-    </>
-  );
 
   return (
     <div className="app">
@@ -2542,10 +2716,10 @@ function Room({ roomId, account, onLogout }) {
             type="button"
             className="btn secondary invite-button"
             onClick={copyInvite}
-            title={isSoloRoom ? '复制链接，在电脑上用「电脑」账号打开' : '复制邀请链接'}
+            title={isSoloRoom ? '复制链接，在自己的其他设备上打开' : '复制邀请链接'}
           >
             <Icon name="link" size={16} />
-            <span>{isSoloRoom ? '电脑端链接' : '邀请'}</span>
+            <span>{isSoloRoom ? '链接' : '邀请'}</span>
           </button>
           <span className="account-chip topbar-account" title="当前账号">
             {user.displayName}
@@ -2927,7 +3101,7 @@ function Room({ roomId, account, onLogout }) {
               <p>
                 {role === 'viewer'
                   ? '电脑端粘贴 X 链接后，视频和进度会同步到这里。'
-                  : '在解析台粘贴 X 视频链接，或先连接 Chrome 扩展。'}
+                  : '在解析台粘贴 X 视频链接，电脑端会自动解析。'}
               </p>
             </div>
           )}
@@ -2952,18 +3126,17 @@ function Room({ roomId, account, onLogout }) {
                 {agentConnected ? (
                   <div className="status-row">
                     <span className="status-dot on" />
-                    扩展已连接
+                    电脑端已接管
                   </div>
                 ) : (
                   <p className="panel-note">
-                    在电脑的 Chrome 加载 <code>apps/extension</code>，复制扩展 ID 后配对。
-                    页面需从 <code>http://localhost:5173</code> 打开。
+                    电脑端扩展还没有连上这个房间。请在主页用「电脑」账号配对并保持在线，
+                    密钥交付后几秒内会自动接管。
                   </p>
                 )}
-                <details className="quiet-details" {...(!agentConnected ? { open: true } : {})}>
-                  <summary>{agentConnected ? '重新配对扩展' : '填写扩展 ID'}</summary>
-                  <div className="extension-block">{extensionFields}</div>
-                </details>
+                <p className="panel-note">
+                  解析端由主页统一管理，房间页不用再配对扩展。
+                </p>
               </>
             ) : (
               <p className="panel-note">
@@ -2971,6 +3144,14 @@ function Room({ roomId, account, onLogout }) {
                 结果会加密同步给所有人。
               </p>
             )}
+
+            {!user.isComputer && ownerToken && computerDelivery && computerDelivery !== 'ready' ? (
+              <p className="panel-note">
+                {computerDelivery === 'delivering'
+                  ? '正在把房间密钥交给电脑端…'
+                  : `电脑端尚未取得本房间密钥：${computerDelivery}`}
+              </p>
+            ) : null}
 
             <form className="form-stack" onSubmit={resolveTweet}>
               <label className="field">

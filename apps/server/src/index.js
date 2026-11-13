@@ -14,7 +14,15 @@ import {
   cleanName,
   isValidClientId,
 } from '@wt/shared';
-import { loginUser, publicUser, userForToken } from './accounts.js';
+import {
+  computerKeyInfo,
+  computerUser,
+  loginUser,
+  publicUser,
+  setComputerPublicKey,
+  touchComputer,
+  userForToken,
+} from './accounts.js';
 
 const PORT = Number(process.env.PORT || 8080);
 const AGENT_PORT = Number(process.env.AGENT_PORT || 8081);
@@ -70,6 +78,8 @@ function createRoom({ visibility = 'private', mode = '', name = '', ownerUserId 
     participants: new Map(),
     agents: new Set(),
     agentTokens: new Set(),
+    computerKey: null,
+    computerKeyId: '',
   };
   rooms.set(room.id, room);
   return room;
@@ -134,6 +144,40 @@ function canManageRoom(room, req) {
   if (ownerMatches(room, ownerTokenFrom(req))) return true;
   const user = sessionUser(req);
   return Boolean(user && room.ownerUserId && room.ownerUserId === user.id);
+}
+
+const ROOM_IDLE_MS = 10 * 60_000;
+const WRAPPED_KEY_MAX_BYTES = 4096;
+const COMPUTER_KEY_ID = /^[A-Za-z0-9_-]{16,44}$/;
+
+function isRoomLive(room) {
+  return room.participants.size > 0 || room.agents.size > 0
+    || Date.now() - room.lastActive <= ROOM_IDLE_MS;
+}
+
+function cleanComputerPublicKey(input) {
+  if (!input || input.kty !== 'EC' || input.crv !== 'P-256') return null;
+  const x = typeof input.x === 'string' ? input.x : '';
+  const y = typeof input.y === 'string' ? input.y : '';
+  if (!B64URL.test(x) || !B64URL.test(y)) return null;
+  if (Buffer.from(x, 'base64url').length !== 32) return null;
+  if (Buffer.from(y, 'base64url').length !== 32) return null;
+  return { kty: 'EC', crv: 'P-256', x, y };
+}
+
+// Rebuild the wrapper so unknown fields never reach storage or the extension.
+function cleanWrappedRoomKey(input) {
+  if (!input || typeof input !== 'object' || input.v !== 1) return null;
+  if (typeof input.keyId !== 'string' || !COMPUTER_KEY_ID.test(input.keyId)) return null;
+  const epk = cleanComputerPublicKey(input.epk);
+  if (!epk) return null;
+  const nonce = typeof input.nonce === 'string' ? input.nonce : '';
+  const ciphertext = typeof input.ciphertext === 'string' ? input.ciphertext : '';
+  if (!B64URL.test(nonce) || Buffer.from(nonce, 'base64url').length !== 12) return null;
+  if (!B64URL.test(ciphertext) || Buffer.from(ciphertext, 'base64url').length !== 48) return null;
+  const wrapped = { v: 1, keyId: input.keyId, epk, nonce, ciphertext };
+  if (Buffer.byteLength(JSON.stringify(wrapped)) > WRAPPED_KEY_MAX_BYTES) return null;
+  return wrapped;
 }
 
 function closeRoom(room) {
@@ -242,6 +286,53 @@ app.get('/api/auth/me', (req, res) => {
   return res.json({ user: publicUser(user) });
 });
 
+// The computer resolver publishes one long-lived ECDH key. Room owners wrap
+// their room key to it; the server only stores and relays the wrapper.
+app.get('/api/computer/key', (req, res) => {
+  res.json(computerKeyInfo());
+});
+
+app.post('/api/computer/key', (req, res) => {
+  const user = sessionUser(req);
+  if (!user || !user.isComputer) {
+    return res.status(403).json({ error: 'computer_only' });
+  }
+  const publicKey = cleanComputerPublicKey(req.body?.publicKey);
+  if (!publicKey) return res.status(400).json({ error: 'bad_public_key' });
+  const keyId = setComputerPublicKey(publicKey);
+  return res.json({ keyId, publicKey });
+});
+
+// Also the computer heartbeat. Liveness is inferred from this call, so the
+// dashboard can show whether the extension is actually running.
+app.get('/api/computer/rooms', (req, res) => {
+  const user = sessionUser(req);
+  if (!user || !user.isComputer) {
+    return res.status(403).json({ error: 'computer_only' });
+  }
+  const keyId = user.publicKeyId || '';
+  if (!keyId) return res.json({ keyId, rooms: [] });
+  touchComputer();
+  const list = [];
+  for (const room of rooms.values()) {
+    if (!room.computerKey || room.computerKeyId !== keyId) continue;
+    if (!isRoomLive(room)) continue;
+    list.push({
+      roomId: room.id,
+      mode: room.mode,
+      participants: viewerCount(room),
+      capacity: ROOM_CAPACITY,
+      agentConnected: room.agents.size > 0,
+      wrappedKey: JSON.parse(room.computerKey),
+      createdAt: room.createdAt,
+      lastActive: room.lastActive,
+      idleExpiresAt: room.lastActive + ROOM_IDLE_MS,
+    });
+  }
+  list.sort((a, b) => b.lastActive - a.lastActive);
+  return res.json({ keyId, rooms: list });
+});
+
 app.post('/api/rooms', (req, res) => {
   const user = sessionUser(req);
   if (!user) return res.status(401).json({ error: 'auth_required' });
@@ -288,6 +379,8 @@ app.get('/api/rooms/:id', (req, res) => {
     mode: room.mode,
     visibility: room.visibility,
     name: room.name,
+    ownerUserId: room.ownerUserId,
+    computerKeyId: room.computerKeyId || '',
   });
 });
 
@@ -319,6 +412,53 @@ app.delete('/api/rooms/:id', (req, res) => {
   }
   closeRoom(room);
   return res.json({ ok: true, roomId: room.id });
+});
+
+// Room owner (or the owner account) hands the computer a wrapped room key.
+app.put('/api/rooms/:id/computer-key', (req, res) => {
+  const room = rooms.get(String(req.params.id || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'room_not_found' });
+  if (!canManageRoom(room, req)) {
+    return res.status(403).json({ error: 'forbidden' });
+  }
+  const wrapped = cleanWrappedRoomKey(req.body?.wrappedKey);
+  if (!wrapped) return res.status(400).json({ error: 'bad_computer_key' });
+  const computer = computerUser();
+  if (!computer.publicKeyId) {
+    return res.status(409).json({ error: 'computer_key_missing' });
+  }
+  if (wrapped.keyId !== computer.publicKeyId) {
+    return res.status(409).json({
+      error: 'computer_key_changed',
+      keyId: computer.publicKeyId,
+    });
+  }
+  room.computerKey = JSON.stringify(wrapped);
+  room.computerKeyId = wrapped.keyId;
+  room.lastActive = Date.now();
+  return res.json({ ok: true, roomId: room.id, keyId: wrapped.keyId });
+});
+
+// The extension exchanges the computer account for a normal per-room agent
+// token after it has unwrapped that room's key locally.
+app.post('/api/rooms/:id/computer-join', (req, res) => {
+  const user = sessionUser(req);
+  if (!user || !user.isComputer) {
+    return res.status(403).json({ error: 'computer_only' });
+  }
+  const room = rooms.get(String(req.params.id || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'room_not_found' });
+  if (!user.publicKeyId || !room.computerKey || room.computerKeyId !== user.publicKeyId) {
+    return res.status(409).json({ error: 'computer_key_missing' });
+  }
+  touchComputer();
+  if (room.agentTokens.size >= 20) {
+    room.agentTokens.delete(room.agentTokens.values().next().value);
+  }
+  const token = randomBytes(24).toString('base64url');
+  room.agentTokens.add(token);
+  room.lastActive = Date.now();
+  return res.json({ ok: true, roomId: room.id, token, mode: room.mode });
 });
 
 // Optional production build. In development Vite serves the web app.

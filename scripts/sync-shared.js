@@ -7,5 +7,6 @@ const source = path.join(root, 'packages/shared/src/crypto.js');
 const target = path.join(root, 'apps/extension/src/crypto.js');
 
 fs.copyFileSync(source, target);
+fs.copyFileSync(path.join(root, 'packages/shared/src/computer.js'), path.join(root, 'apps/extension/src/computer-key.js'));
 fs.copyFileSync(path.join(root, 'packages/shared/src/polling.js'), path.join(root, 'apps/extension/src/polling.js'));
 console.log(`[sync] ${path.relative(root, source)} -> ${path.relative(root, target)}`);

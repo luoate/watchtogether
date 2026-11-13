@@ -2,8 +2,11 @@ import { io } from 'socket.io-client';
 import { WebSocket as NodeWebSocket } from 'ws';
 import {
   createCipher,
+  generateComputerKeyPair,
   generateRoomKey,
   randomId,
+  unwrapRoomKey,
+  wrapRoomKey,
 } from '@wt/shared';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
@@ -228,6 +231,140 @@ async function main() {
   const agentEvent = await cipher1.open(agentBroadcast);
   assert(agentEvent.type === 'chat' && agentEvent.text === 'from-agent', 'agent relay failed');
   console.log(`[ok] agent -> room relay (seq=${agentBroadcast.seq})`);
+
+  // The global computer resolver registers one long-lived key. Owners wrap
+  // room keys to it; the computer lists and unwraps them without a per-room
+  // pairing step.
+  const computerPair = await generateComputerKeyPair();
+  const register = await fetch(`${BASE}/api/computer/key`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${computer.token}`,
+    },
+    body: JSON.stringify({ publicKey: computerPair.publicKey }),
+  });
+  assert(register.ok, `register computer key HTTP ${register.status}`);
+  const { keyId } = await register.json();
+  const keyInfo = await (await fetch(`${BASE}/api/computer/key`)).json();
+  assert(keyInfo.keyId === keyId, 'computer key id mismatch');
+  assert(keyInfo.online, 'computer must be online right after registration');
+
+  const viewerRegister = await fetch(`${BASE}/api/computer/key`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${viewer.token}`,
+    },
+    body: JSON.stringify({ publicKey: computerPair.publicKey }),
+  });
+  assert(viewerRegister.status === 403, 'a viewer account registered a computer key');
+  console.log('[ok] only the computer account owns the resolver key');
+
+  const deliver = await fetch(`${BASE}/api/rooms/${room.roomId}/computer-key`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Owner-Token': room.ownerToken,
+    },
+    body: JSON.stringify({
+      wrappedKey: await wrapRoomKey(computerPair.publicKey, roomKey, room.roomId),
+    }),
+  });
+  assert(deliver.ok, `deliver computer key HTTP ${deliver.status}`);
+
+  const viewerDeliver = await fetch(`${BASE}/api/rooms/${room.roomId}/computer-key`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${viewer.token}`,
+    },
+    body: JSON.stringify({
+      wrappedKey: await wrapRoomKey(computerPair.publicKey, roomKey, room.roomId),
+    }),
+  });
+  assert(viewerDeliver.status === 403, 'a non-owner delivered a room key');
+
+  const stalePair = await generateComputerKeyPair();
+  const staleDeliver = await fetch(`${BASE}/api/rooms/${room.roomId}/computer-key`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Owner-Token': room.ownerToken,
+    },
+    body: JSON.stringify({
+      wrappedKey: await wrapRoomKey(stalePair.publicKey, roomKey, room.roomId),
+    }),
+  });
+  assert(staleDeliver.status === 409, 'a stale computer key was accepted');
+  console.log('[ok] room keys are delivered only to the registered computer key');
+
+  const viewerRooms = await fetch(`${BASE}/api/computer/rooms`, {
+    headers: { Authorization: `Bearer ${viewer.token}` },
+  });
+  assert(viewerRooms.status === 403, 'a viewer account listed computer rooms');
+
+  const roomsResponse = await fetch(`${BASE}/api/computer/rooms`, {
+    headers: { Authorization: `Bearer ${computer.token}` },
+  });
+  assert(roomsResponse.ok, `computer rooms HTTP ${roomsResponse.status}`);
+  const servedRooms = await roomsResponse.json();
+  const served = servedRooms.rooms.find((entry) => entry.roomId === room.roomId);
+  assert(served, 'delivered room missing from the computer room list');
+  assert(served.wrappedKey.keyId === keyId, 'room list exposes a stale wrapper');
+  assert(
+    (await unwrapRoomKey(computerPair.privateKey, room.roomId, served.wrappedKey)) === roomKey,
+    'the computer could not unwrap the delivered room key',
+  );
+
+  // A second room is picked up from the same list, no extra pairing needed.
+  const secondResponse = await fetch(`${BASE}/api/rooms`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${owner.token}` },
+  });
+  const secondRoom = await secondResponse.json();
+  const secondKey = generateRoomKey();
+  const secondDeliver = await fetch(`${BASE}/api/rooms/${secondRoom.roomId}/computer-key`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Owner-Token': secondRoom.ownerToken,
+    },
+    body: JSON.stringify({
+      wrappedKey: await wrapRoomKey(computerPair.publicKey, secondKey, secondRoom.roomId),
+    }),
+  });
+  assert(secondDeliver.ok, `second delivery HTTP ${secondDeliver.status}`);
+  const servedBoth = await (await fetch(`${BASE}/api/computer/rooms`, {
+    headers: { Authorization: `Bearer ${computer.token}` },
+  })).json();
+  const servedIds = new Set(servedBoth.rooms.map((entry) => entry.roomId));
+  assert(servedIds.has(room.roomId) && servedIds.has(secondRoom.roomId),
+    'the computer does not serve both rooms');
+  const secondServed = servedBoth.rooms.find((entry) => entry.roomId === secondRoom.roomId);
+  assert(
+    (await unwrapRoomKey(computerPair.privateKey, secondRoom.roomId, secondServed.wrappedKey)) === secondKey,
+    'the second room key did not unwrap',
+  );
+  console.log('[ok] one computer serves two rooms with independently wrapped keys');
+
+  const computerJoin = await fetch(`${BASE}/api/rooms/${room.roomId}/computer-join`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${computer.token}` },
+  });
+  assert(computerJoin.ok, `computer join HTTP ${computerJoin.status}`);
+  const computerToken = await computerJoin.json();
+  assert(computerToken.token, 'computer join returned no agent token');
+  const computerAgent = await openAgent(AGENT_URL);
+  const computerAgentSnapshot = waitAgentSnapshot(computerAgent);
+  computerAgent.send(JSON.stringify({
+    type: 'agent:hello',
+    roomId: room.roomId,
+    roomToken: computerToken.token,
+  }));
+  await computerAgentSnapshot;
+  computerAgent.close();
+  console.log('[ok] the computer exchanges its account for a room agent session');
 
   agent.close();
   socket1.disconnect();

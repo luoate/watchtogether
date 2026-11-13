@@ -1,39 +1,53 @@
 import { io } from 'socket.io-client';
 import { WebSocket as NodeWebSocket } from 'ws';
-import { createCipher, generateRoomKey, randomId } from '@wt/shared';
+import { createCipher, generateRoomKey, randomId, wrapRoomKey } from '@wt/shared';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const AGENT_URL = process.env.AGENT_URL
   || BASE.replace(/^http/, 'ws').replace(/\/$/, '').replace(/:8080$/, ':8081') + '/agent';
 
-// Minimal chrome.storage.session mock so the real extension agent module can
-// run under Node. This tests the code path; it is not a Chrome environment.
-const store = new Map();
-globalThis.chrome = {
-  storage: {
-    session: {
-      async get(keys) {
-        const list = typeof keys === 'string'
-          ? [keys]
-          : (Array.isArray(keys) ? keys : Object.keys(keys || {}));
-        const out = {};
-        for (const key of list) {
-          if (store.has(key)) out[key] = store.get(key);
-        }
-        return out;
-      },
-      async set(values) {
-        for (const [key, value] of Object.entries(values)) store.set(key, value);
-      },
+// Minimal chrome.storage mock so the real extension modules can run under
+// Node. This tests the code path; it is not a Chrome environment.
+const local = new Map();
+const session = new Map();
+function storageArea(map) {
+  return {
+    async get(keys) {
+      const list = typeof keys === 'string'
+        ? [keys]
+        : (Array.isArray(keys) ? keys : Object.keys(keys || {}));
+      const out = {};
+      for (const key of list) {
+        if (map.has(key)) out[key] = map.get(key);
+      }
+      return out;
     },
-  },
+    async set(values) {
+      for (const [key, value] of Object.entries(values)) map.set(key, value);
+    },
+    async remove(key) {
+      map.delete(key);
+    },
+  };
+}
+globalThis.chrome = {
+  storage: { local: storageArea(local), session: storageArea(session) },
 };
 globalThis.WebSocket = NodeWebSocket;
 
-const { startAgent } = await import('../apps/extension/src/agent.js');
+const { startComputer, computerState, stopComputer } = await import('../apps/extension/src/computer.js');
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+async function waitFor(check, message, timeoutMs = 30_000, stepMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
+  throw new Error(message);
 }
 
 function once(socket, event, predicate = () => true, timeoutMs = 20_000) {
@@ -106,19 +120,39 @@ async function main() {
   await snapshot;
   assert(joinResult.ok, 'join failed');
 
-  const token = await emitAck(socket, 'agent:token:request', {});
-  assert(token.ok && token.token, 'agent token failed');
-
-  const online = once(socket, 'agent:status', (status) => status?.connected === true);
-  await startAgent({
+  // Pair the extension once with the computer account. It registers its own
+  // long-lived key, and the room owner only has to hand over a wrapped key.
+  const keyId = await startComputer({
     serverUrl: BASE,
     agentUrl: AGENT_URL,
-    roomId: created.roomId,
-    roomToken: token.token,
-    roomKey,
+    computerToken: computer.token,
   });
+  assert(keyId, 'computer controller did not publish a key id');
+  await waitFor(async () => {
+    const info = await (await fetch(`${BASE}/api/computer/key`)).json();
+    return info.keyId === keyId && info.online;
+  }, 'computer key was not registered');
+
+  const info = await (await fetch(`${BASE}/api/computer/key`)).json();
+  const wrapped = await wrapRoomKey(info.publicKey, roomKey, created.roomId);
+  const delivered = await fetch(`${BASE}/api/rooms/${created.roomId}/computer-key`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Owner-Token': created.ownerToken,
+    },
+    body: JSON.stringify({ wrappedKey: wrapped }),
+  });
+  assert(delivered.ok, `deliver room key HTTP ${delivered.status}`);
+
+  const online = once(socket, 'agent:status', (status) => status?.connected === true, 30_000);
   await online;
-  console.log('[ok] extension agent module connected');
+  await waitFor(async () => {
+    const state = await computerState();
+    return state.online
+      && state.rooms.some((room) => room.roomId === created.roomId && room.connected);
+  }, 'computer controller did not join the room');
+  console.log('[ok] computer controller paired once, unwrapped the key, and joined');
 
   const itemPromise = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('no item/agent:error from extension')), 25_000);
@@ -151,6 +185,7 @@ async function main() {
   console.log(`[ok] best ${Math.round(event.item.variants[0].bitrate / 1000)} kbps`);
 
   socket.disconnect();
+  stopComputer();
   setTimeout(() => process.exit(0), 100);
 }
 

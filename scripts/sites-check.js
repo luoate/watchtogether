@@ -3,6 +3,7 @@ import worker from '../worker/index.js';
 import { localD1 } from './local-d1.js';
 import { serveWorker } from './dev-sites.js';
 import { pollingRoom, PollingAgent } from '../packages/shared/src/polling.js';
+import { generateComputerKeyPair, generateRoomKey, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
 
 const db = localD1();
 const server = serveWorker(worker, db, 0);
@@ -70,6 +71,60 @@ try {
   assert.equal((await request(`${prefix}/poll`, null, token)).status, 404);
   assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS count FROM envelopes').get().count, 0);
   console.log('[ok] D1 SQL: accounts, capacity, takeover, authentication, replay deduplication, cursors, agent leases, owner actions and cascade deletion');
+
+  // The computer resolver publishes one key on D1. Owners wrap room keys to
+  // it; the resolver lists and unwraps them without opening a room page.
+  const pair = await generateComputerKeyPair();
+  const registered = await request('/api/computer/key', { publicKey: pair.publicKey }, computer.token);
+  assert.equal(registered.status, 200);
+  assert.ok(registered.data.keyId);
+  const publicKeyInfo = await request('/api/computer/key');
+  assert.equal(publicKeyInfo.data.keyId, registered.data.keyId);
+  assert.equal(publicKeyInfo.data.online, true);
+  assert.equal((await request('/api/computer/key', { publicKey: pair.publicKey }, owner.token)).status, 403);
+  assert.equal((await request('/api/computer/rooms', null, owner.token)).status, 403);
+
+  const keyA = generateRoomKey();
+  const roomA = await request('/api/rooms', {}, owner.token);
+  const wrappedA = await wrapRoomKey(pair.publicKey, keyA, roomA.data.roomId);
+  const deliverA = await request(`/api/rooms/${roomA.data.roomId}/computer-key`, { wrappedKey: wrappedA },
+    null, 'PUT', { 'X-Owner-Token': roomA.data.ownerToken });
+  assert.equal(deliverA.status, 200);
+  const stalePair = await generateComputerKeyPair();
+  const staleDeliver = await request(`/api/rooms/${roomA.data.roomId}/computer-key`,
+    { wrappedKey: await wrapRoomKey(stalePair.publicKey, keyA, roomA.data.roomId) },
+    null, 'PUT', { 'X-Owner-Token': roomA.data.ownerToken });
+  assert.equal(staleDeliver.status, 409);
+  assert.equal((await request(`/api/rooms/${roomA.data.roomId}`)).data.computerKeyId, registered.data.keyId);
+
+  const served = await request('/api/computer/rooms', null, computer.token);
+  assert.equal(served.status, 200);
+  const servedA = served.data.rooms.find(room => room.roomId === roomA.data.roomId);
+  assert.ok(servedA);
+  assert.equal(await unwrapRoomKey(pair.privateKey, roomA.data.roomId, servedA.wrappedKey), keyA);
+
+  const keyB = generateRoomKey();
+  const roomB = await request('/api/rooms', { mode: 'solo' }, owner.token);
+  assert.equal((await request(`/api/rooms/${roomB.data.roomId}/computer-key`,
+    { wrappedKey: await wrapRoomKey(pair.publicKey, keyB, roomB.data.roomId) },
+    null, 'PUT', { 'X-Owner-Token': roomB.data.ownerToken })).status, 200);
+  const servedBoth = await request('/api/computer/rooms', null, computer.token);
+  assert.ok(servedBoth.data.rooms.some(room => room.roomId === roomA.data.roomId));
+  assert.ok(servedBoth.data.rooms.some(room => room.roomId === roomB.data.roomId));
+  assert.equal(await unwrapRoomKey(pair.privateKey, roomB.data.roomId,
+    servedBoth.data.rooms.find(room => room.roomId === roomB.data.roomId).wrappedKey), keyB);
+
+  const joinA = await request(`/api/rooms/${roomA.data.roomId}/computer-join`, {}, computer.token);
+  assert.equal(joinA.status, 200);
+  assert.ok(joinA.data.token);
+  const computerChannel = new PollingAgent(base, 'computer-agent-a');
+  sockets.push(computerChannel);
+  computerChannel.onopen = () => computerChannel.send(JSON.stringify({
+    type: 'agent:hello', roomId: roomA.data.roomId, roomToken: joinA.data.token,
+  }));
+  await until(() => computerChannel.session?.token);
+  assert.equal((await request(`/api/rooms/${roomA.data.roomId}`)).data.agentConnected, true);
+  console.log('[ok] D1 computer key, wrapped room keys, room list and automatic agent join');
 
   // A solo room is one owner plus the resolver. Other viewer accounts are
   // refused even when they know the room id.

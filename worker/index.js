@@ -4,13 +4,51 @@ import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES
 
 const LEASE_MS = 90_000;
 const ROOM_IDLE_MS = 10 * 60_000;
+const COMPUTER_ONLINE_MS = 60_000;
+const WRAPPED_KEY_MAX_BYTES = 4096;
+const COMPUTER_KEY_ID = /^[A-Za-z0-9_-]{16,44}$/;
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 const fail = (error, status = 400) => { throw Object.assign(new Error(error), { status }); };
-const random = (size = 32) => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(size)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64url = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const random = (size = 32) => b64url(crypto.getRandomValues(new Uint8Array(size)));
 async function hash(value) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))), b => b.toString(16).padStart(2, '0')).join('');
 }
+// Must match computerKeyId() in @wt/shared and the Node server.
+async function computerKeyId(publicKey) {
+  const digest = await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(`P-256|${publicKey.x}|${publicKey.y}`));
+  return b64url(new Uint8Array(digest)).slice(0, 22);
+}
 const cleanRoomName = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+const B64URL = /^[A-Za-z0-9_-]+$/;
+
+function b64urlLength(value) {
+  if (typeof value !== 'string' || !value || !B64URL.test(value)) return -1;
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/');
+  return atob(padded + '='.repeat((4 - (padded.length % 4)) % 4)).length;
+}
+
+function cleanComputerPublicKey(input) {
+  if (!input || input.kty !== 'EC' || input.crv !== 'P-256') return null;
+  const x = typeof input.x === 'string' ? input.x : '';
+  const y = typeof input.y === 'string' ? input.y : '';
+  if (b64urlLength(x) !== 32 || b64urlLength(y) !== 32) return null;
+  return { kty: 'EC', crv: 'P-256', x, y };
+}
+
+function cleanWrappedRoomKey(input) {
+  if (!input || typeof input !== 'object' || input.v !== 1) return null;
+  if (typeof input.keyId !== 'string' || !COMPUTER_KEY_ID.test(input.keyId)) return null;
+  const epk = cleanComputerPublicKey(input.epk);
+  if (!epk) return null;
+  if (b64urlLength(input.nonce) !== 12) return null;
+  if (b64urlLength(input.ciphertext) !== 48) return null;
+  const wrapped = { v: 1, keyId: input.keyId, epk, nonce: input.nonce, ciphertext: input.ciphertext };
+  if (new TextEncoder().encode(JSON.stringify(wrapped)).length > WRAPPED_KEY_MAX_BYTES) return null;
+  return wrapped;
+}
+
 const statement = (db, sql, ...args) => db.prepare(sql).bind(...args);
 const rows = async (db, sql, ...args) => (await statement(db, sql, ...args).all()).results;
 const first = (db, sql, ...args) => statement(db, sql, ...args).first();
@@ -63,7 +101,7 @@ async function sessionFor(db, request, roomId) {
 
 // Username-only accounts. The token is a bearer credential issued by
 // /api/auth/login; no password exists by design.
-const ACCOUNT_COLUMNS = 'u.id, u.username, u.display_name AS displayName, u.is_computer AS isComputer';
+const ACCOUNT_COLUMNS = 'u.id, u.username, u.display_name AS displayName, u.is_computer AS isComputer, u.public_key AS publicKey, u.public_key_id AS publicKeyId, u.computer_seen_at AS computerSeenAt';
 const accountJson = row => ({
   id: row.id,
   username: row.username,
@@ -95,6 +133,20 @@ async function ensureComputerUser(db, now) {
     COMPUTER_USER_ID, COMPUTER_USERNAME, COMPUTER_USERNAME, COMPUTER_DISPLAY_NAME, now);
   return first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.id = ?`, COMPUTER_USER_ID);
 }
+
+async function computerRow(db) {
+  return first(db, 'SELECT public_key AS publicKey, public_key_id AS publicKeyId, computer_seen_at AS computerSeenAt FROM users WHERE id = ?', COMPUTER_USER_ID);
+}
+
+async function roomOwnerAllowed(db, request, room) {
+  if (await hash(request.headers.get('x-owner-token') || '') === room.owner_hash) return true;
+  const user = await accountFor(db, request);
+  return Boolean(user && room.owner_user_id && user.id === room.owner_user_id);
+}
+
+const touchComputer = (db, now = Date.now()) => run(
+  db, 'UPDATE users SET computer_seen_at = ? WHERE id = ?', now, COMPUTER_USER_ID,
+);
 
 async function state(db, room, after = 0) {
   const cutoff = Date.now() - LEASE_MS;
@@ -147,6 +199,59 @@ export async function api(request, env) {
     return json({ user: accountJson(user) });
   }
 
+  // The extension publishes its P-256 public key once. Owners wrap room keys
+  // to it; the Worker only stores and relays the wrapper.
+  if (path === '/api/computer/key') {
+    if (request.method === 'GET') {
+      const row = await computerRow(db);
+      const seen = Number(row?.computerSeenAt || 0);
+      return json({
+        publicKey: row?.publicKey ? JSON.parse(row.publicKey) : null,
+        keyId: row?.publicKeyId || '',
+        online: Boolean(row?.publicKey) && Date.now() - seen < COMPUTER_ONLINE_MS,
+        lastSeenAt: seen,
+      });
+    }
+    if (request.method === 'POST') {
+      const user = await requireAccount(db, request);
+      if (!user.isComputer) fail('computer_only', 403);
+      const input = await body(request);
+      const publicKey = cleanComputerPublicKey(input.publicKey);
+      if (!publicKey) fail('bad_public_key');
+      const keyId = await computerKeyId(publicKey);
+      const now = Date.now();
+      await run(db, 'UPDATE users SET public_key = ?, public_key_id = ?, computer_seen_at = ? WHERE id = ?',
+        JSON.stringify(publicKey), keyId, now, user.id);
+      return json({ keyId, publicKey });
+    }
+    fail('method_not_allowed', 405);
+  }
+  if (path === '/api/computer/rooms' && request.method === 'GET') {
+    const user = await requireAccount(db, request);
+    if (!user.isComputer) fail('computer_only', 403);
+    const keyId = user.publicKeyId || '';
+    if (!keyId) return json({ keyId, rooms: [] });
+    const now = Date.now();
+    await touchComputer(db, now);
+    const list = await rows(db, `SELECT r.id AS roomId, r.mode, r.created_at AS createdAt, r.last_active AS lastActive,
+      r.computer_key AS computerKey,
+      (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.is_computer = 0 AND s.last_seen > ?) AS participants,
+      EXISTS(SELECT 1 FROM sessions s WHERE s.room_id = r.id AND s.kind = 'agent' AND s.last_seen > ?) AS agentConnected
+      FROM rooms r WHERE r.computer_key_id = ? AND r.computer_key IS NOT NULL AND r.last_active > ?
+      ORDER BY r.last_active DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, keyId, now - ROOM_IDLE_MS);
+    return json({
+      keyId,
+      rooms: list.map(({ computerKey, ...room }) => ({
+        ...room,
+        participants: Number(room.participants) || 0,
+        capacity: ROOM_CAPACITY,
+        agentConnected: Boolean(room.agentConnected),
+        wrappedKey: JSON.parse(computerKey),
+        idleExpiresAt: room.lastActive + ROOM_IDLE_MS,
+      })),
+    });
+  }
+
   if (path === '/api/rooms' && request.method === 'POST') {
     const user = await requireAccount(db, request);
     const input = await body(request);
@@ -173,18 +278,25 @@ export async function api(request, env) {
       ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
     return json({ rooms: rooms.map(room => ({ ...room, agentConnected: Boolean(room.agentConnected) })) });
   }
-  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|agent-token|leave))?$/.exec(path);
+  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|agent-token|computer-key|computer-join|leave))?$/.exec(path);
   if (!match) fail('not_found', 404);
   const [, id, action] = match;
   const room = await roomFor(db, id);
   if (!action) {
-    if (request.method === 'GET') return json({ ...(await state(db, room)), envelopes: undefined, createdAt: room.created_at, visibility: room.visibility, mode: room.mode, name: room.name });
+    if (request.method === 'GET') {
+      return json({
+        ...(await state(db, room)),
+        envelopes: undefined,
+        createdAt: room.created_at,
+        visibility: room.visibility,
+        mode: room.mode,
+        name: room.name,
+        ownerUserId: room.owner_user_id || '',
+        computerKeyId: room.computer_key_id || '',
+      });
+    }
     if (request.method === 'PATCH' || request.method === 'DELETE') {
-      let allowed = await hash(request.headers.get('x-owner-token') || '') === room.owner_hash;
-      if (!allowed) {
-        const user = await accountFor(db, request);
-        allowed = Boolean(user && room.owner_user_id && user.id === room.owner_user_id);
-      }
+      const allowed = await roomOwnerAllowed(db, request, room);
       if (!allowed) fail('forbidden', 403);
       if (request.method === 'DELETE') {
         await run(db, 'DELETE FROM rooms WHERE id = ?', id);
@@ -197,6 +309,37 @@ export async function api(request, env) {
       return json({ roomId: id, name, visibility: room.visibility });
     }
     fail('method_not_allowed', 405);
+  }
+  if (action === 'computer-key' && request.method === 'PUT') {
+    const allowed = await roomOwnerAllowed(db, request, room);
+    if (!allowed) fail('forbidden', 403);
+    const input = await body(request);
+    const wrapped = cleanWrappedRoomKey(input.wrappedKey);
+    if (!wrapped) fail('bad_computer_key');
+    const computer = await computerRow(db);
+    if (!computer?.publicKeyId) fail('computer_key_missing', 409);
+    if (wrapped.keyId !== computer.publicKeyId) {
+      return json({ error: 'computer_key_changed', keyId: computer.publicKeyId }, 409);
+    }
+    await run(db, 'UPDATE rooms SET computer_key = ?, computer_key_id = ?, last_active = ? WHERE id = ?',
+      JSON.stringify(wrapped), wrapped.keyId, Date.now(), id);
+    return json({ ok: true, roomId: id, keyId: wrapped.keyId });
+  }
+  if (action === 'computer-join' && request.method === 'POST') {
+    const user = await requireAccount(db, request);
+    if (!user.isComputer) fail('computer_only', 403);
+    if (!user.publicKeyId || !room.computer_key || room.computer_key_id !== user.publicKeyId) {
+      fail('computer_key_missing', 409);
+    }
+    const now = Date.now();
+    const token = random(24);
+    await db.batch([
+      statement(db, 'DELETE FROM agent_tokens WHERE room_id = ? AND (expires_at < ? OR token_hash NOT IN (SELECT token_hash FROM agent_tokens WHERE room_id = ? ORDER BY expires_at DESC LIMIT 19))', id, now, id),
+      statement(db, 'INSERT INTO agent_tokens (token_hash, room_id, expires_at) VALUES (?, ?, ?)', await hash(token), id, now + 24 * 60 * 60_000),
+      statement(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id),
+    ]);
+    await touchComputer(db, now);
+    return json({ ok: true, roomId: id, token, mode: room.mode });
   }
   if (action === 'join' && request.method === 'POST') {
     const input = await body(request);

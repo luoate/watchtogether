@@ -663,6 +663,30 @@ textarea.input {
   margin-top: 1px;
 }
 
+.computer-rooms {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.computer-rooms-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.computer-room-list {
+  display: grid;
+  gap: 8px;
+}
+
 .mode-picker {
   display: grid;
   gap: 6px;

@@ -5,7 +5,7 @@
     <style>
       :root { color-scheme: dark; }
       body {
-        width: 320px;
+        width: 340px;
         margin: 0;
         padding: 14px;
         background: #0b0d10;
@@ -16,6 +16,7 @@
       dl { display: grid; grid-template-columns: 64px 1fr; gap: 6px 8px; margin: 0 0 12px; }
       dt { color: #8b95a5; }
       dd { margin: 0; overflow-wrap: anywhere; }
+      #rooms div { margin-bottom: 3px; }
       .ok { color: #34d399; }
       .off { color: #fb7185; }
       button {
@@ -38,17 +39,18 @@
     <h1>WatchTogether Agent</h1>
     <dl>
       <dt>状态</dt><dd id="status">读取中…</dd>
-      <dt>房间</dt><dd id="room">—</dd>
+      <dt>电脑端</dt><dd id="computer">—</dd>
+      <dt>公钥</dt><dd id="keyId">—</dd>
       <dt>服务器</dt><dd id="server">—</dd>
       <dt>代理</dt><dd id="agent">—</dd>
-      <dt>相关视频</dt><dd id="feed">—</dd>
-      <dt>最近错误</dt><dd id="feedError">—</dd>
+      <dt>房间</dt><dd id="rooms">—</dd>
+      <dt>最近错误</dt><dd id="error">—</dd>
       <dt>更新</dt><dd id="time">—</dd>
     </dl>
     <button id="reconnect">重新连接</button>
     <p>
-      房间密钥只保存在 <code>chrome.storage.session</code>，不会显示在这里。
-      重新配对请回到网页房间。
+      房间密钥在扩展本地解包，服务器只保存包装后的密文。
+      重新配对或退出电脑端请回到网页主页。
     </p>
     <script type="module" src="status.js"></script>
   </body>

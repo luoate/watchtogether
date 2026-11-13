@@ -5,23 +5,12 @@ import { resolveTweet } from './syndication.js';
 import { fetchRelatedFromTab, fetchTweetFromTab, searchVideosFromTab } from './feed.js';
 
 const CONFIG_KEY = 'wtAgent';
-const SEQ_KEY = 'wtAgentSeq';
-const SENDER_KEY = 'wtAgentSenderId';
 const STATUS_KEY = 'wtAgentStatus';
+// One legacy pairing used these global keys. New per-room agents namespace
+// their sequence and sender id by room so several can run at once.
+const LEGACY_SEQ_KEY = 'wtAgentSeq';
+const LEGACY_SENDER_KEY = 'wtAgentSenderId';
 const FATAL_CODES = new Set([4003, 4004, 4005]);
-
-let cfg = null;
-let ws = null;
-let cipher = null;
-let clientSeq = 0;
-let senderId = '';
-let reconnectTimer = null;
-let pingTimer = null;
-// Recommendation and search requests used to share one chain, so a slow feed
-// lookup delayed every search behind it. They now run independently and the
-// shared history is merged when written.
-let discoveryChain = Promise.resolve();
-let searchChain = Promise.resolve();
 const HISTORY_LIMIT = 1500;
 
 function mergeHistory(...histories) {
@@ -37,27 +26,7 @@ function mergeHistory(...histories) {
   };
 }
 
-async function discoverForRoom(event, stream, fetchPage, seedId = '') {
-  const key = `wtDiscovery:${cfg.roomId}`;
-  const stored = await chrome.storage.session.get(key);
-  const state = stored[key] || {};
-  const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
-    .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id)).slice(-1500);
-  const explicitCursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
-  const result = await discover({ fetchPage, convert: toFeedItem, history: state,
-    excludeIds, seedId, cursor: explicitCursor || state.cursors?.[stream] || '' });
-  // Feed and search may now finish out of order. Re-read before writing and
-  // merge, so the request that finishes second does not drop the ids the other
-  // just learned (which would resurface the same videos).
-  const latest = (await chrome.storage.session.get(key))[key] || {};
-  const history = mergeHistory(state, latest, result.history);
-  const cursors = { ...state.cursors, ...latest.cursors, [stream]: result.cursor };
-  const boundedCursors = Object.fromEntries(Object.entries(cursors).slice(-50));
-  await chrome.storage.session.set({ [key]: { ...history, cursors: boundedCursors } });
-  return result;
-}
-
-function deriveAgentUrl(serverUrl) {
+export function deriveAgentUrl(serverUrl) {
   const url = new URL(serverUrl);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.port = '8081';
@@ -67,7 +36,7 @@ function deriveAgentUrl(serverUrl) {
   return url.toString();
 }
 
-function validateConfig(input) {
+export function validateConfig(input) {
   if (!input || typeof input !== 'object') throw new Error('bad pairing message');
   const serverUrl = String(input.serverUrl || '');
   if (!/^https?:\/\//.test(serverUrl)) throw new Error('bad serverUrl');
@@ -100,7 +69,7 @@ function validateConfig(input) {
   };
 }
 
-async function setStatus(status) {
+async function writeLegacyStatus(status) {
   try {
     const stored = await chrome.storage.session.get(STATUS_KEY);
     const current = stored[STATUS_KEY] && typeof stored[STATUS_KEY] === 'object'
@@ -110,140 +79,6 @@ async function setStatus(status) {
   } catch {
     // Storage may be unavailable during shutdown; status is best-effort.
   }
-}
-
-function clearReconnect() {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
-function closeSocket() {
-  const old = ws;
-  ws = null;
-  cipher = null;
-  if (!old) return;
-  try {
-    old.close();
-  } catch {
-    // Ignore.
-  }
-}
-
-async function connect() {
-  if (!cfg) return;
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-
-  cipher = await createCipher(cfg.roomKey, cfg.roomId);
-  const stored = await chrome.storage.session.get([SEQ_KEY, SENDER_KEY]);
-  clientSeq = Number(stored[SEQ_KEY] || 0);
-  senderId = stored[SENDER_KEY] || `agent-${randomId('')}`;
-  if (!stored[SENDER_KEY]) {
-    await chrome.storage.session.set({ [SENDER_KEY]: senderId });
-  }
-
-  const socket = /^https?:/.test(cfg.agentUrl)
-    ? new PollingAgent(cfg.serverUrl, senderId)
-    : new WebSocket(cfg.agentUrl);
-  ws = socket;
-
-  socket.onopen = () => {
-    if (ws !== socket) return;
-    socket.send(JSON.stringify({
-      type: 'agent:hello',
-      roomId: cfg.roomId,
-      roomToken: cfg.roomToken,
-    }));
-    setStatus({ connected: true, roomId: cfg.roomId, at: Date.now() });
-  };
-
-  socket.onmessage = (event) => {
-    if (ws !== socket) return;
-    let message;
-    try {
-      message = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    if (message.type === 'agent:msg') {
-      onEnvelope(message.envelope).catch(() => {});
-    } else if (message.type === 'agent:ping') {
-      try {
-        socket.send(JSON.stringify({ type: 'agent:pong' }));
-      } catch {
-        // Ignore.
-      }
-    }
-  };
-
-  socket.onclose = async (event) => {
-    if (ws !== socket) return;
-    const closedRoomId = cfg?.roomId;
-    ws = null;
-    cipher = null;
-    setStatus({
-      connected: false,
-      roomId: closedRoomId,
-      at: Date.now(),
-      code: event.code,
-      reason: event.reason || '',
-    });
-    if (event.code === 4004) {
-      // The room was destroyed or no longer exists. Forget the pairing so the
-      // keepalive alarm does not retry a dead room every minute.
-      cfg = null;
-      clearReconnect();
-      try {
-        await chrome.storage.session.remove?.(CONFIG_KEY);
-      } catch {
-        // Best effort; a stale config only causes one failed reconnect.
-      }
-      return;
-    }
-    if (FATAL_CODES.has(event.code)) return;
-    scheduleReconnect();
-  };
-
-  socket.onerror = () => {
-    // onclose handles status and retry.
-  };
-
-  if (!pingTimer) {
-    pingTimer = setInterval(() => {
-      if (ws?.readyState !== WebSocket.OPEN) return;
-      try {
-        ws.send(JSON.stringify({ type: 'agent:ping' }));
-      } catch {
-        // onclose handles retry.
-      }
-    }, 25_000);
-  }
-}
-
-function scheduleReconnect() {
-  clearReconnect();
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect().catch(() => scheduleReconnect());
-  }, 3_000);
-}
-
-async function reply(event) {
-  if (!cipher || !ws || ws.readyState !== WebSocket.OPEN) return;
-  clientSeq += 1;
-  const sequence = clientSeq;
-  await chrome.storage.session.set({ [SEQ_KEY]: sequence });
-  const envelope = await cipher.seal(senderId, sequence, event);
-  await ws.send(JSON.stringify({ type: 'agent:msg', envelope }));
-}
-
-async function replyError(requestId, message) {
-  await reply({
-    type: 'agent:error',
-    requestId,
-    message: String(message || 'unknown').slice(0, 300),
-  });
 }
 
 function toFeedItem(raw) {
@@ -278,222 +113,486 @@ function toFeedItem(raw) {
   };
 }
 
-async function handleFetch(event) {
-  const requestId = String(event.requestId || '');
-  const tweetId = String(event.tweetId || '');
-  if (!/^\d{5,25}$/.test(tweetId)) {
-    await replyError(requestId, 'invalid tweet id');
-    return;
+// One RoomAgent serves one room. The computer controller starts several of
+// them at once; the legacy single-room pairing starts exactly one.
+export class RoomAgent {
+  constructor(config, { onStatus = null, configKey = '', legacyStorage = false } = {}) {
+    this.cfg = validateConfig(config);
+    this.onStatus = onStatus;
+    this.configKey = configKey;
+    this.legacyStorage = legacyStorage;
+    this.ws = null;
+    this.cipher = null;
+    this.clientSeq = 0;
+    this.senderId = '';
+    this.reconnectTimer = null;
+    this.pingTimer = null;
+    this.discoveryChain = Promise.resolve();
+    this.searchChain = Promise.resolve();
+    this.stopped = false;
+    this.status = { connected: false, roomId: this.cfg.roomId };
   }
 
-  const mode = event.mode === 'append' ? 'append' : 'play';
-  try {
-    let item = null;
-    let syndicationError = null;
-    try {
-      item = await resolveTweet(tweetId);
-    } catch (error) {
-      syndicationError = error;
-    }
+  get roomId() {
+    return this.cfg.roomId;
+  }
 
-    // Syndication returns TweetTombstone for age-restricted, sensitive, or
-    // otherwise non-public posts. Fall back to the logged-in x.com tab, which
-    // can read the same GraphQL data yt-dlp uses with cookies.
-    if (!item) {
+  isConnected() {
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  seqKey() {
+    return this.legacyStorage ? LEGACY_SEQ_KEY : `wtAgentSeq:${this.cfg.roomId}`;
+  }
+
+  senderKey() {
+    return this.legacyStorage ? LEGACY_SENDER_KEY : `wtAgentSenderId:${this.cfg.roomId}`;
+  }
+
+  async report(status) {
+    this.status = { ...this.status, ...status };
+    if (this.onStatus) {
       try {
-        const tweet = await fetchTweetFromTab({ tweetId });
-        item = toFeedItem(tweet);
-        if (!item) throw new Error('x.com 返回的数据里没有 video.twimg.com 变体');
-        item = {
-          ...item,
-          name: String(tweet.name || '').slice(0, 80),
-          avatar: String(tweet.avatar || '').startsWith('https://pbs.twimg.com/')
-            ? String(tweet.avatar)
-            : '',
-          aspect: Array.isArray(tweet.video?.aspect) ? tweet.video.aspect : undefined,
-          durationMs: Number(tweet.video?.durationMs) || undefined,
-          isGif: Boolean(tweet.video?.isGif),
-          sensitive: Boolean(tweet.sensitive),
-          resolvedAt: Date.now(),
-          source: 'x-graphql',
-        };
-      } catch (fallbackError) {
-        const primary = syndicationError?.message || 'syndication 没有返回视频';
-        throw new Error(`公开接口无法解析（${primary}），登录态解析也失败：${fallbackError?.message || fallbackError}`);
+        await this.onStatus(this.status);
+      } catch {
+        // Status is diagnostic only.
       }
     }
-
-    await reply({ type: 'item', requestId, item, mode });
-    await setStatus({
-      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-      roomId: cfg?.roomId,
-      at: Date.now(),
-      lastItemAt: Date.now(),
-      lastTweetId: tweetId,
-    });
-  } catch (error) {
-    await replyError(requestId, error?.message || error);
-  }
-}
-
-async function handleFeed(event) {
-  const requestId = String(event.requestId || '');
-  const seedId = String(event.seedId || '');
-  if (!/^\d{5,25}$/.test(seedId)) {
-    await replyError(requestId, 'invalid seed id');
-    return;
   }
 
-  const seedHandle = String(event.seedHandle || '')
-    .replace(/[^A-Za-z0-9_]/g, '')
-    .slice(0, 30);
-  // Queue placement travels with the result so every client inserts the same
-  // way. It is a tweet id, never free text.
-  const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
-    ? String(event.insertAfterId)
-    : '';
-  const autoPlay = Boolean(event.autoPlay);
+  clearReconnect() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
 
-  try {
-    const result = await discoverForRoom(event, `feed:${seedId}`,
-      cursor => fetchRelatedFromTab({ seedId, seedHandle, cursor }), seedId);
-    const items = result.items;
+  closeSocket() {
+    const old = this.ws;
+    this.ws = null;
+    this.cipher = null;
+    if (!old) return;
+    try {
+      old.close();
+    } catch {
+      // Ignore.
+    }
+  }
 
-    await reply({
-      type: 'feed:items',
+  async start() {
+    this.stopped = false;
+    if (this.configKey) {
+      await chrome.storage.session.set({ [this.configKey]: this.cfg });
+    }
+    this.clearReconnect();
+    this.closeSocket();
+    await this.connect();
+    return this;
+  }
+
+  stop(reason = 'stopped') {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.clearReconnect();
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    const old = this.ws;
+    this.ws = null;
+    this.cipher = null;
+    if (old) {
+      try {
+        old.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    this.report({ connected: false, roomId: this.cfg.roomId, reason, at: Date.now() });
+  }
+
+  async connect() {
+    if (this.stopped || !this.cfg) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+
+    this.cipher = await createCipher(this.cfg.roomKey, this.cfg.roomId);
+    const seqKey = this.seqKey();
+    const senderKey = this.senderKey();
+    const stored = await chrome.storage.session.get([seqKey, senderKey]);
+    this.clientSeq = Number(stored[seqKey] || 0);
+    this.senderId = stored[senderKey] || `agent-${randomId('')}`;
+    if (!stored[senderKey]) {
+      await chrome.storage.session.set({ [senderKey]: this.senderId });
+    }
+
+    const socket = /^https?:/.test(this.cfg.agentUrl)
+      ? new PollingAgent(this.cfg.serverUrl, this.senderId)
+      : new WebSocket(this.cfg.agentUrl);
+    this.ws = socket;
+
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
+      socket.send(JSON.stringify({
+        type: 'agent:hello',
+        roomId: this.cfg.roomId,
+        roomToken: this.cfg.roomToken,
+      }));
+      this.report({ connected: true, roomId: this.cfg.roomId, at: Date.now() });
+    };
+
+    socket.onmessage = (event) => {
+      if (this.ws !== socket) return;
+      let message;
+      try {
+        message = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (message.type === 'agent:msg') {
+        this.onEnvelope(message.envelope).catch(() => {});
+      } else if (message.type === 'agent:ping') {
+        try {
+          socket.send(JSON.stringify({ type: 'agent:pong' }));
+        } catch {
+          // Ignore.
+        }
+      }
+    };
+
+    socket.onclose = async (event) => {
+      if (this.ws !== socket) return;
+      this.ws = null;
+      this.cipher = null;
+      await this.report({
+        connected: false,
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        code: event.code,
+        reason: event.reason || '',
+      });
+      if (this.stopped) return;
+      if (event.code === 4004) {
+        // The room was destroyed or no longer exists. Forget the pairing so the
+        // keepalive alarm does not retry a dead room every minute.
+        this.stopped = true;
+        this.clearReconnect();
+        await this.report({ roomClosed: true });
+        return;
+      }
+      if (FATAL_CODES.has(event.code)) return;
+      this.scheduleReconnect();
+    };
+
+    socket.onerror = () => {
+      // onclose handles status and retry.
+    };
+
+    if (!this.pingTimer) {
+      this.pingTimer = setInterval(() => {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+        try {
+          this.ws.send(JSON.stringify({ type: 'agent:ping' }));
+        } catch {
+          // onclose handles retry.
+        }
+      }, 25_000);
+    }
+  }
+
+  scheduleReconnect() {
+    this.clearReconnect();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect().catch(() => this.scheduleReconnect());
+    }, 3_000);
+  }
+
+  async reply(event) {
+    if (!this.cipher || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.clientSeq += 1;
+    const sequence = this.clientSeq;
+    await chrome.storage.session.set({ [this.seqKey()]: sequence });
+    const envelope = await this.cipher.seal(this.senderId, sequence, event);
+    await this.ws.send(JSON.stringify({ type: 'agent:msg', envelope }));
+  }
+
+  async replyError(requestId, message) {
+    await this.reply({
+      type: 'agent:error',
       requestId,
+      message: String(message || 'unknown').slice(0, 300),
+    });
+  }
+
+  async discoverForRoom(event, stream, fetchPage, seedId = '') {
+    const key = `wtDiscovery:${this.cfg.roomId}`;
+    const stored = await chrome.storage.session.get(key);
+    const state = stored[key] || {};
+    const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
+      .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id)).slice(-1500);
+    const explicitCursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
+    const result = await discover({
+      fetchPage,
+      convert: toFeedItem,
+      history: state,
+      excludeIds,
       seedId,
-      seedHandle,
-      items,
-      rawCount: result.rawCount,
-      cursor: result.cursor || '',
-      insertAfterId,
-      autoPlay,
+      cursor: explicitCursor || state.cursors?.[stream] || '',
     });
-    await setStatus({
-      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-      roomId: cfg?.roomId,
-      at: Date.now(),
-      lastFeedAt: Date.now(),
-      lastFeedSeedId: seedId,
-      lastFeedSeedHandle: seedHandle,
-      lastFeedRawCount: result.rawCount,
-      lastFeedCount: items.length,
-      lastFeedHasCursor: Boolean(result.cursor),
-      lastFeedError: '',
-    });
-  } catch (error) {
-    await setStatus({
-      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-      roomId: cfg?.roomId,
-      at: Date.now(),
-      lastFeedAt: Date.now(),
-      lastFeedSeedId: seedId,
-      lastFeedSeedHandle: seedHandle,
-      lastFeedError: String(error?.message || error).slice(0, 300),
-    });
-    await replyError(requestId, error?.message || error);
+    // Feed and search may now finish out of order. Re-read before writing and
+    // merge, so the request that finishes second does not drop the ids the other
+    // just learned (which would resurface the same videos).
+    const latest = (await chrome.storage.session.get(key))[key] || {};
+    const history = mergeHistory(state, latest, result.history);
+    const cursors = { ...state.cursors, ...latest.cursors, [stream]: result.cursor };
+    const boundedCursors = Object.fromEntries(Object.entries(cursors).slice(-50));
+    await chrome.storage.session.set({ [key]: { ...history, cursors: boundedCursors } });
+    return result;
+  }
+
+  async handleFetch(event) {
+    const requestId = String(event.requestId || '');
+    const tweetId = String(event.tweetId || '');
+    if (!/^\d{5,25}$/.test(tweetId)) {
+      await this.replyError(requestId, 'invalid tweet id');
+      return;
+    }
+
+    const mode = event.mode === 'append' ? 'append' : 'play';
+    try {
+      let item = null;
+      let syndicationError = null;
+      try {
+        item = await resolveTweet(tweetId);
+      } catch (error) {
+        syndicationError = error;
+      }
+
+      // Syndication returns TweetTombstone for age-restricted, sensitive, or
+      // otherwise non-public posts. Fall back to the logged-in x.com tab, which
+      // can read the same GraphQL data yt-dlp uses with cookies.
+      if (!item) {
+        try {
+          const tweet = await fetchTweetFromTab({ tweetId });
+          item = toFeedItem(tweet);
+          if (!item) throw new Error('x.com 返回的数据里没有 video.twimg.com 变体');
+          item = {
+            ...item,
+            name: String(tweet.name || '').slice(0, 80),
+            avatar: String(tweet.avatar || '').startsWith('https://pbs.twimg.com/')
+              ? String(tweet.avatar)
+              : '',
+            aspect: Array.isArray(tweet.video?.aspect) ? tweet.video.aspect : undefined,
+            durationMs: Number(tweet.video?.durationMs) || undefined,
+            isGif: Boolean(tweet.video?.isGif),
+            sensitive: Boolean(tweet.sensitive),
+            resolvedAt: Date.now(),
+            source: 'x-graphql',
+          };
+        } catch (fallbackError) {
+          const primary = syndicationError?.message || 'syndication 没有返回视频';
+          throw new Error(`公开接口无法解析（${primary}），登录态解析也失败：${fallbackError?.message || fallbackError}`);
+        }
+      }
+
+      await this.reply({ type: 'item', requestId, item, mode });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastItemAt: Date.now(),
+        lastTweetId: tweetId,
+      });
+    } catch (error) {
+      await this.replyError(requestId, error?.message || error);
+    }
+  }
+
+  async handleFeed(event) {
+    const requestId = String(event.requestId || '');
+    const seedId = String(event.seedId || '');
+    if (!/^\d{5,25}$/.test(seedId)) {
+      await this.replyError(requestId, 'invalid seed id');
+      return;
+    }
+
+    const seedHandle = String(event.seedHandle || '')
+      .replace(/[^A-Za-z0-9_]/g, '')
+      .slice(0, 30);
+    // Queue placement travels with the result so every client inserts the same
+    // way. It is a tweet id, never free text.
+    const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
+      ? String(event.insertAfterId)
+      : '';
+    const autoPlay = Boolean(event.autoPlay);
+
+    try {
+      const result = await this.discoverForRoom(event, `feed:${seedId}`,
+        cursor => fetchRelatedFromTab({ seedId, seedHandle, cursor }), seedId);
+      const items = result.items;
+
+      await this.reply({
+        type: 'feed:items',
+        requestId,
+        seedId,
+        seedHandle,
+        items,
+        rawCount: result.rawCount,
+        cursor: result.cursor || '',
+        insertAfterId,
+        autoPlay,
+      });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastFeedAt: Date.now(),
+        lastFeedSeedId: seedId,
+        lastFeedSeedHandle: seedHandle,
+        lastFeedRawCount: result.rawCount,
+        lastFeedCount: items.length,
+        lastFeedHasCursor: Boolean(result.cursor),
+        lastFeedError: '',
+      });
+    } catch (error) {
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastFeedAt: Date.now(),
+        lastFeedSeedId: seedId,
+        lastFeedSeedHandle: seedHandle,
+        lastFeedError: String(error?.message || error).slice(0, 300),
+      });
+      await this.replyError(requestId, error?.message || error);
+    }
+  }
+
+  async handleSearch(event) {
+    const requestId = String(event.requestId || '');
+    const query = String(event.query || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .trim()
+      .slice(0, 120);
+    if (!query) {
+      await this.replyError(requestId, 'empty search query');
+      return;
+    }
+
+    const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
+      ? String(event.insertAfterId)
+      : '';
+    const autoPlay = Boolean(event.autoPlay);
+
+    try {
+      const result = await this.discoverForRoom(event, `search:${query.toLowerCase()}`,
+        cursor => searchVideosFromTab({ query, cursor }));
+      const items = result.items;
+
+      await this.reply({
+        type: 'search:items',
+        requestId,
+        query,
+        items,
+        rawCount: result.rawCount,
+        cursor: result.cursor || '',
+        insertAfterId,
+        autoPlay,
+      });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastSearchAt: Date.now(),
+        lastSearchQuery: query,
+        lastSearchRawCount: result.rawCount,
+        lastSearchCount: items.length,
+        lastSearchError: '',
+      });
+    } catch (error) {
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastSearchAt: Date.now(),
+        lastSearchQuery: query,
+        lastSearchRawCount: 0,
+        lastSearchCount: 0,
+        lastSearchError: String(error?.message || error).slice(0, 300),
+      });
+      await this.replyError(requestId, error?.message || error);
+    }
+  }
+
+  async onEnvelope(envelope) {
+    if (!this.cipher || !envelope) return;
+    let event;
+    try {
+      event = await this.cipher.open(envelope);
+    } catch {
+      return;
+    }
+
+    if (event?.type === 'agent:fetch') {
+      await this.handleFetch(event);
+      return;
+    }
+    // The web app emits `feed:request`; `agent:feed` is the older spelling and
+    // remains accepted so previously paired pages keep working.
+    if (event?.type === 'feed:request' || event?.type === 'agent:feed') {
+      this.discoveryChain = this.discoveryChain.then(() => this.handleFeed(event)).catch(() => {});
+      await this.discoveryChain;
+      return;
+    }
+    if (event?.type === 'search:request') {
+      this.searchChain = this.searchChain.then(() => this.handleSearch(event)).catch(() => {});
+      await this.searchChain;
+    }
   }
 }
 
-async function handleSearch(event) {
-  const requestId = String(event.requestId || '');
-  const query = String(event.query || '')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .trim()
-    .slice(0, 120);
-  if (!query) {
-    await replyError(requestId, 'empty search query');
-    return;
-  }
+let legacyAgent = null;
 
-  const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
-    ? String(event.insertAfterId)
-    : '';
-  const autoPlay = Boolean(event.autoPlay);
-
-  try {
-    const result = await discoverForRoom(event, `search:${query.toLowerCase()}`,
-      cursor => searchVideosFromTab({ query, cursor }));
-    const items = result.items;
-
-    await reply({
-      type: 'search:items',
-      requestId,
-      query,
-      items,
-      rawCount: result.rawCount,
-      cursor: result.cursor || '',
-      insertAfterId,
-      autoPlay,
-    });
-    await setStatus({
-      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-      roomId: cfg?.roomId,
-      at: Date.now(),
-      lastSearchAt: Date.now(),
-      lastSearchQuery: query,
-      lastSearchRawCount: result.rawCount,
-      lastSearchCount: items.length,
-      lastSearchError: '',
-    });
-  } catch (error) {
-    await setStatus({
-      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-      roomId: cfg?.roomId,
-      at: Date.now(),
-      lastSearchAt: Date.now(),
-      lastSearchQuery: query,
-      lastSearchRawCount: 0,
-      lastSearchCount: 0,
-      lastSearchError: String(error?.message || error).slice(0, 300),
-    });
-    await replyError(requestId, error?.message || error);
-  }
-}
-
-async function onEnvelope(envelope) {
-  if (!cipher || !envelope) return;
-  let event;
-  try {
-    event = await cipher.open(envelope);
-  } catch {
-    return;
-  }
-
-  if (event?.type === 'agent:fetch') {
-    await handleFetch(event);
-    return;
-  }
-  // The web app emits `feed:request`; `agent:feed` is the older spelling and
-  // remains accepted so previously paired pages keep working.
-  if (event?.type === 'feed:request' || event?.type === 'agent:feed') {
-    discoveryChain = discoveryChain.then(() => handleFeed(event)).catch(() => {});
-    await discoveryChain;
-    return;
-  }
-  if (event?.type === 'search:request') {
-    searchChain = searchChain.then(() => handleSearch(event)).catch(() => {});
-    await searchChain;
-  }
-}
-
+// Kept for the old per-room pairing flow and its tests. The computer
+// controller creates RoomAgent instances directly.
 export async function startAgent(input) {
-  const next = validateConfig(input);
-  await chrome.storage.session.set({ [CONFIG_KEY]: next });
-  cfg = next;
-  clearReconnect();
-  closeSocket();
-  await connect();
+  const cfg = validateConfig(input);
+  if (legacyAgent) legacyAgent.stop('replaced');
+  legacyAgent = new RoomAgent(cfg, {
+    configKey: CONFIG_KEY,
+    legacyStorage: true,
+    onStatus: writeLegacyStatus,
+  });
+  await legacyAgent.start();
+  return legacyAgent;
 }
 
 export async function restoreAgent(force = false) {
   const stored = await chrome.storage.session.get(CONFIG_KEY);
-  if (!stored[CONFIG_KEY]) return;
-  cfg = validateConfig(stored[CONFIG_KEY]);
-  if (force) {
-    clearReconnect();
-    closeSocket();
+  if (!stored[CONFIG_KEY]) return null;
+  let cfg;
+  try {
+    cfg = validateConfig(stored[CONFIG_KEY]);
+  } catch {
+    await chrome.storage.session.remove?.(CONFIG_KEY);
+    return null;
   }
-  await connect();
+  if (!force && legacyAgent?.isConnected()) return legacyAgent;
+  if (!legacyAgent || force) {
+    legacyAgent?.stop('restored');
+    legacyAgent = new RoomAgent(cfg, {
+      configKey: CONFIG_KEY,
+      legacyStorage: true,
+      onStatus: writeLegacyStatus,
+    });
+  }
+  await legacyAgent.start();
+  return legacyAgent;
+}
+
+export function stopAgent() {
+  if (legacyAgent) {
+    legacyAgent.stop('stopped');
+    legacyAgent = null;
+  }
 }

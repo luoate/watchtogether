@@ -1,4 +1,5 @@
 import { restoreAgent, startAgent } from './src/agent.js';
+import { restoreComputer, startComputer } from './src/computer.js';
 import { SITE_ORIGINS } from './src/sites-origins.js';
 
 const ALLOWED_ORIGINS = new Set([
@@ -38,7 +39,17 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
     return false;
   }
 
-  startAgent(message)
+  // Computer pairing is one-time and global: the extension stays online, serves
+  // every room the account can see, and keeps the credential in local storage.
+  const pairing = message.mode === 'computer' || Boolean(message.computerToken)
+    ? startComputer({
+      serverUrl: message.serverUrl,
+      agentUrl: message.agentUrl,
+      computerToken: message.computerToken,
+    })
+    : startAgent(message);
+
+  pairing
     .then(() => sendResponse({ ok: true }))
     .catch((error) => sendResponse({
       ok: false,
@@ -49,7 +60,7 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== 'wt-reconnect') return false;
-  restoreAgent(true)
+  Promise.all([restoreAgent(true), restoreComputer(true)])
     .then(() => sendResponse({ ok: true }))
     .catch((error) => sendResponse({
       ok: false,
@@ -67,7 +78,9 @@ chrome.runtime.onStartup.addListener(ensureAlarm);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== 'wt-keepalive') return;
   restoreAgent().catch(() => {});
+  restoreComputer().catch(() => {});
 });
 
 ensureAlarm();
 restoreAgent().catch(() => {});
+restoreComputer().catch(() => {});

@@ -3,10 +3,20 @@
 import {
   b64urlDecode,
   b64urlEncode,
+  computerKeyId,
   createCipher as createWebCryptoCipher,
+  generateComputerKeyPair,
   generateRoomKey,
+  unwrapRoomKey,
+  validateWrappedRoomKey,
+  wrapRoomKey,
 } from '@wt/shared';
 import { createNobleCipher } from '../apps/web/src/crypto.js';
+import {
+  computerKeyIdNoble,
+  unwrapRoomKeyNoble,
+  wrapRoomKeyNoble,
+} from '../apps/web/src/computer-key.js';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -63,3 +73,72 @@ assert(shortKeyRejected, 'short room key was accepted');
 
 console.log('[ok] LAN fallback and Web Crypto produce interoperable envelopes');
 console.log('[ok] cross-room, tampered ciphertext, and short keys are rejected');
+
+// The always-online computer resolver receives the room key as a P-256 ECDH
+// wrapper. Web Crypto (localhost/HTTPS/extension) and the LAN noble fallback
+// must produce wrappers each other can open.
+const computerRoom = 'CMP234';
+const computerKey = generateRoomKey();
+const pair = await generateComputerKeyPair();
+const webKeyId = await computerKeyId(pair.publicKey);
+const nobleKeyId = computerKeyIdNoble(pair.publicKey);
+assert(webKeyId === nobleKeyId, 'computer key ids differ between implementations');
+
+const wrappedByWeb = await wrapRoomKey(pair.publicKey, computerKey, computerRoom);
+validateWrappedRoomKey(wrappedByWeb);
+assert(wrappedByWeb.keyId === webKeyId, 'wrapper carries the wrong key id');
+assert((await unwrapRoomKey(pair.privateKey, computerRoom, wrappedByWeb)) === computerKey,
+  'Web Crypto could not open its own wrapper');
+assert(unwrapRoomKeyNoble(pair.privateKey, computerRoom, wrappedByWeb) === computerKey,
+  'noble could not open a Web Crypto wrapper');
+
+const wrappedByNoble = wrapRoomKeyNoble(pair.publicKey, computerKey, computerRoom);
+validateWrappedRoomKey(wrappedByNoble);
+assert((await unwrapRoomKey(pair.privateKey, computerRoom, wrappedByNoble)) === computerKey,
+  'Web Crypto could not open a noble wrapper');
+assert(unwrapRoomKeyNoble(pair.privateKey, computerRoom, wrappedByNoble) === computerKey,
+  'noble could not open its own wrapper');
+
+let wrongRoomRejected = false;
+try {
+  await unwrapRoomKey(pair.privateKey, 'DIF234', wrappedByWeb);
+} catch {
+  wrongRoomRejected = true;
+}
+assert(wrongRoomRejected, 'wrapper opened under another room id');
+
+const otherPair = await generateComputerKeyPair();
+let wrongKeyRejected = false;
+try {
+  await unwrapRoomKey(otherPair.privateKey, computerRoom, wrappedByWeb);
+} catch (error) {
+  wrongKeyRejected = /another computer key|tag|operation/i.test(error.message);
+}
+assert(wrongKeyRejected, 'wrapper opened with another computer key');
+
+const tamperedWrapper = {
+  ...wrappedByWeb,
+  ciphertext: b64urlEncode((() => {
+    const bytes = b64urlDecode(wrappedByWeb.ciphertext);
+    bytes[0] ^= 1;
+    return bytes;
+  })()),
+};
+let tamperedWrapperRejected = false;
+try {
+  await unwrapRoomKey(pair.privateKey, computerRoom, tamperedWrapper);
+} catch {
+  tamperedWrapperRejected = true;
+}
+assert(tamperedWrapperRejected, 'wrapper accepted a tampered ciphertext');
+
+let shortWrapperRejected = false;
+try {
+  validateWrappedRoomKey({ ...wrappedByWeb, ciphertext: b64urlEncode(new Uint8Array(47)) });
+} catch {
+  shortWrapperRejected = true;
+}
+assert(shortWrapperRejected, 'wrapper accepted a short ciphertext');
+
+console.log('[ok] computer key ids match and wrappers round-trip across Web Crypto and noble');
+console.log('[ok] stale, cross-room, and tampered wrappers are rejected');

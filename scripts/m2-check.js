@@ -1,7 +1,7 @@
 import { io } from 'socket.io-client';
 import { pollingRoom } from '../packages/shared/src/polling.js';
 import { WebSocket as NodeWebSocket } from 'ws';
-import { createCipher, generateRoomKey, publicRoomKey, randomId } from '@wt/shared';
+import { createCipher, generateComputerKeyPair, generateRoomKey, publicRoomKey, randomId, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
 
 const BASE = process.env.BASE_URL || 'http://localhost:8080';
 const AGENT_URL = process.env.AGENT_URL
@@ -534,6 +534,47 @@ async function main() {
   assert(soloState.participants.filter(p => !p.isComputer).length === 1, 'solo room must have one viewer');
   for (const soloSocket of soloSockets) soloSocket.disconnect();
   console.log('[ok] solo room admits the owner and the resolver only');
+
+  // A solo room is served automatically: the owner wraps its key to the
+  // computer's published key, the computer lists the room and joins with an
+  // agent token without anyone opening the room page on the computer.
+  const computerPair = await generateComputerKeyPair();
+  const register = await fetch(`${BASE}/api/computer/key`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${computer.token}` },
+    body: JSON.stringify({ publicKey: computerPair.publicKey }),
+  });
+  assert(register.ok, `solo computer key registration HTTP ${register.status}`);
+  const soloKey = generateRoomKey();
+  const soloDeliver = await fetch(`${BASE}/api/rooms/${soloCreated.roomId}/computer-key`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', 'X-Owner-Token': soloCreated.ownerToken },
+    body: JSON.stringify({
+      wrappedKey: await wrapRoomKey(computerPair.publicKey, soloKey, soloCreated.roomId),
+    }),
+  });
+  assert(soloDeliver.ok, `solo computer key delivery HTTP ${soloDeliver.status}`);
+  const soloInfoAfter = await (await fetch(`${BASE}/api/rooms/${soloCreated.roomId}`)).json();
+  const { keyId: soloKeyId } = await (await fetch(`${BASE}/api/computer/key`)).json();
+  assert(soloInfoAfter.computerKeyId === soloKeyId, 'solo room lost the delivered key id');
+
+  const soloServed = await (await fetch(`${BASE}/api/computer/rooms`, {
+    headers: { Authorization: `Bearer ${computer.token}` },
+  })).json();
+  const soloEntry = soloServed.rooms.find((entry) => entry.roomId === soloCreated.roomId);
+  assert(soloEntry, 'solo room missing from the computer list');
+  assert(soloEntry.mode === 'solo', 'solo room mode missing from the computer list');
+  assert(
+    (await unwrapRoomKey(computerPair.privateKey, soloCreated.roomId, soloEntry.wrappedKey)) === soloKey,
+    'solo room key did not unwrap for the computer',
+  );
+  const soloAgentToken = await fetch(`${BASE}/api/rooms/${soloCreated.roomId}/computer-join`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${computer.token}` },
+  });
+  assert(soloAgentToken.ok, `solo computer-join HTTP ${soloAgentToken.status}`);
+  assert((await soloAgentToken.json()).token, 'solo computer-join returned no token');
+  console.log('[ok] solo room is wrapped and served automatically');
 
   // Destroying a live room must notify its clients and remove the room record.
   const closedNotice = once(

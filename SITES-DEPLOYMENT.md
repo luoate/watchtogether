@@ -51,8 +51,35 @@ key in the URL fragment, which never reaches the Worker.
 The preset account `computer` (display name `电脑`, `isComputer: true`) is created
 on first login. It is the only account that can pair the extension
 (`/agent-token` returns `computer_only` for anyone else), and it never counts as a
-viewer or takes a viewer seat. Anonymous room creation returns 401; web joins
-require `sessionToken` in the join body.
+viewer or takes a viewer seat. Pairing happens once on the account home: the
+extension stores the computer token in `chrome.storage.local`, publishes an ECDH
+P-256 public key, and then serves every room automatically. Anonymous room
+creation returns 401; web joins require `sessionToken` in the join body.
+
+## Computer resolver keys
+
+The resolver publishes one long-lived key with `POST /api/computer/key`
+(`{ publicKey }`), readable by anyone through `GET /api/computer/key`. Room owners
+wrap the 32-byte room key to it and store only the wrapper with
+`PUT /api/rooms/:id/computer-key` (`{ wrappedKey }`), authenticated as the owner.
+The wrapper is `{ v, keyId, epk, nonce, ciphertext }`: ephemeral ECDH P-256 →
+HKDF-SHA256 (`salt=roomId`, `info=wt-computer-key-v1`) → AES-256-GCM over the room
+key, with AAD `wt-computer-key-v1|roomId|keyId`. `keyId` is
+`base64url(SHA-256("P-256|x|y")).slice(0,22)`. A wrapper for a different key is
+refused with 409 `computer_key_changed`; a missing registration with 409
+`computer_key_missing`.
+
+`GET /api/computer/rooms` is the resolver's heartbeat and room list: only rooms
+whose `computer_key_id` matches the registered key are returned, together with
+the wrapper. The extension unwraps each key locally, then exchanges its account
+for an ordinary per-room agent credential with
+`POST /api/rooms/:id/computer-join`. That inserts an `agent_tokens` row directly,
+without a page session. The server never sees a plaintext room key.
+
+Migration `0003_computer.sql` adds `users.public_key`, `users.public_key_id`,
+`users.computer_seen_at`, `rooms.computer_key` and `rooms.computer_key_id`.
+Values are written only by the routes above; publish the migration before
+pairing a new extension.
 
 Rooms have three modes:
 
@@ -68,8 +95,8 @@ Rooms have three modes:
 `X-Owner-Token` or the owner account's Bearer token; a different account is
 refused even when it can join the room. Solo room keys are also kept in the
 browser's `localStorage` (`wt:solo-key:<roomId>`) so the creating device can
-reopen the room without the fragment; the “电脑端链接” action hands the same key
-to the PC.
+reopen the room without the fragment; the resolver picks the room up through its
+key list, so no page needs to be opened on the PC.
 
 D1 migrations `0001_accounts.sql` (`users`, `account_tokens`, room
 `owner_user_id`, session account columns) and `0002_room_mode.sql`
@@ -82,7 +109,8 @@ The Sites build polls once per second while connected, with retries backing off
 to ten seconds. Messages retain their encrypted envelope format and are ordered
 by server sequence. Retries with the same sender/sequence/nonce are deduplicated.
 Web sessions and extension agents use random bearer credentials stored only on
-the client; D1 stores credential hashes. Room encryption keys never reach the API.
+the client; D1 stores credential hashes. Plaintext room keys never reach the API;
+the server stores and relays only keys wrapped to the computer's public key.
 Private and solo room names are not stored. Public room keys remain intentionally derived
 from their room IDs, as in the original implementation.
 
@@ -90,16 +118,20 @@ Presence expires after 90 seconds without a heartbeat; heartbeats write at most
 once every 20 seconds per session. Rooms expire after ten minutes without activity.
 Each room retains its latest 500 encrypted envelopes. Expired rooms are removed
 in bounded batches when another room is created; deletion cascades to sessions,
-agent grants and envelopes. Agent pairing grants last 24 hours, after which an
-extension that needs to reconnect must be paired again from the room page.
+agent grants and envelopes. Agent pairing grants last 24 hours; the global
+computer controller simply asks `computer-join` for a fresh grant when it
+reconnects, so a paired extension does not need to be paired again.
 
 ## Extension
 
-Reload `apps/extension` from Chrome's extension manager after updating. Pair the
-extension again from the hosted room page. The extension supports the old local
-WebSocket transport and the new HTTPS polling transport. Hosted origins must be
-explicitly listed in both its manifest and `background.js`; never add arbitrary
-origins or pass a room key to a different API host.
+Reload `apps/extension` from Chrome's extension manager after updating. Sign in
+with the `电脑` account on the hosted home page and pair the extension once; it
+stays online and serves every room the account can see. Re-pairing is only needed
+after moving to a different Site origin or clearing extension storage. The
+extension supports the old local WebSocket transport and the new HTTPS polling
+transport. Hosted origins must be explicitly listed in both its manifest and
+`background.js`; never add arbitrary origins or pass a room key to a different
+API host.
 
 The Site retains its existing owner-only audience. Room visibility does not grant
 access to a private Site: another visitor also needs Site access. Hosted browser
