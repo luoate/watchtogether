@@ -1,9 +1,40 @@
 import assert from 'node:assert/strict';
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
-import { autoFeedKey, insertQueue } from '../apps/web/src/queue.js';
+import { autoFeedKey, editQueue, insertNext, insertQueue } from '../apps/web/src/queue.js';
 
 const item = (id) => ({ id, handle: id });
 const ids = (list) => list.map((entry) => entry.id);
+
+const original = ['played', 'current', 'old-next', 'existing', 'tail'].map(item);
+const priority = insertNext(original, ['existing', 'new', 'current', 'new'].map(item), 'current');
+assert.deepEqual(ids(priority.items), ['played', 'current', 'existing', 'new', 'old-next', 'tail']);
+assert.equal(priority.added, 1);
+assert.equal(priority.placed, 2);
+assert.deepEqual(ids(insertNext([], ['first', 'second'].map(item), '').items), ['first', 'second']);
+// Results from earlier in the queue move next without changing the active ID.
+assert.deepEqual(ids(insertNext(original, [item('played')], 'current').items), ['current', 'played', 'old-next', 'existing', 'tail']);
+let edit = editQueue(original, 'current', { action: 'next', itemId: 'tail' });
+assert.deepEqual(ids(edit.items), ['played', 'current', 'tail', 'old-next', 'existing']);
+assert.equal(edit.items[edit.index].id, 'current');
+edit = editQueue(original, 'current', { action: 'up', itemId: 'current' });
+assert.equal(edit.index, 0);
+assert.equal(edit.items[edit.index].id, 'current');
+assert.deepEqual(ids(editQueue(original, 'current', { action: 'clear-played' }).items), ['current', 'old-next', 'existing', 'tail']);
+assert.deepEqual(ids(editQueue(original, 'current', { action: 'clear-pending' }).items), ['played', 'current']);
+edit = editQueue(original, 'current', { action: 'remove', itemId: 'current' });
+assert.equal(edit.items[edit.index].id, 'old-next');
+assert.equal(editQueue([item('only')], 'only', { action: 'remove', itemId: 'only' }).index, -1);
+// Missing IDs and concurrent, replayed operations remain deterministic.
+const operations = [{ action: 'remove', itemId: 'old-next' }, { action: 'next', itemId: 'tail' }, { action: 'down', itemId: 'existing' }];
+const replay = () => operations.reduce((items, event) => editQueue(items, 'current', event).items, original);
+assert.deepEqual(replay(), replay());
+assert.deepEqual(editQueue(original, 'current', { action: 'remove', itemId: 'missing' }).items, original);
+const capacityQueue = Array.from({ length: MAX_QUEUE_ITEMS }, (_, i) => item(String(i)));
+const atCapacity = insertNext(capacityQueue, [item('new'), item('99')], '0');
+assert.equal(atCapacity.items.length, MAX_QUEUE_ITEMS);
+assert.equal(atCapacity.items[1].id, '99');
+assert.equal(atCapacity.added, 0);
+console.log('[ok] shared queue edits preserve active playback; search results move next, dedupe and respect capacity');
 
 const participants = [{ clientId: 'b' }, { clientId: 'a' }];
 const shortQueue = ['1', '2', '3', '4', '5'].map(item);

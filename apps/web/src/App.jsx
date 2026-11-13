@@ -11,7 +11,7 @@ import {
 } from '@wt/shared';
 import { createCipher } from './crypto.js';
 import { Icon } from './icons.jsx';
-import { autoFeedKey, insertQueue } from './queue.js';
+import { autoFeedKey, editQueue, insertNext, insertQueue } from './queue.js';
 import { roomPositionMs } from './playback-clock.js';
 import { useTheme } from './theme.js';
 import './styles.css';
@@ -527,6 +527,7 @@ function Room({ roomId }) {
   const [duration, setDuration] = useState(0);
   const [queue, setQueue] = useState([]);
   const [queueCursor, setQueueCursor] = useState(-1);
+  const [queueManaging, setQueueManaging] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchBusy, setSearchBusy] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -572,6 +573,9 @@ function Room({ roomId }) {
   const feedCursorRef = useRef('');
   const feedPendingRef = useRef(false);
   const autoFeedAttemptsRef = useRef(new Set());
+  const autoFeedSuppressedItemRef = useRef('');
+  const discoveryRequestsRef = useRef(new Set());
+  const ignoredDiscoveryRef = useRef(new Set());
   const feedRequestIdRef = useRef('');
   const feedTriedRef = useRef(new Set());
   const feedReseedRef = useRef(0);
@@ -971,6 +975,7 @@ function Room({ roomId }) {
   useEffect(() => {
     if (!joined || roomClosed || !agentConnected || playback?.paused !== false
       || !socketRef.current?.connected || feedPendingRef.current || searchPendingRef.current) return;
+    if (autoFeedSuppressedItemRef.current === currentItemRef.current?.id) return;
     const key = autoFeedKey(queue, queueCursor, participants, clientIdRef.current);
     const attempts = autoFeedAttemptsRef.current;
     if (!key || attempts.has(key)) return;
@@ -1033,7 +1038,11 @@ function Room({ roomId }) {
   function randomSearch() {
     const topic = RANDOM_TOPICS[Math.floor(Math.random() * RANDOM_TOPICS.length)];
     setSearchQuery(topic);
-    requestSearch({ query: topic, autoPlay: true });
+    requestSearch({ query: topic, autoPlay: !currentItemRef.current });
+  }
+
+  function manageQueue(action, itemId = '') {
+    sendEvent({ type: MSG.QUEUE_EDIT, action, itemId });
   }
 
   function requestMoreLikeThis() {
@@ -1179,6 +1188,49 @@ function Room({ roomId }) {
       return;
     }
 
+    if (event.type === MSG.FEED_REQUEST || event.type === MSG.SEARCH_REQUEST) {
+      if (event.requestId) discoveryRequestsRef.current.add(event.requestId);
+      return;
+    }
+
+    if (event.type === MSG.QUEUE_EDIT) {
+      const currentId = currentItemRef.current?.id || '';
+      const result = editQueue(queueRef.current, currentId, event);
+      if (event.action === 'clear-pending') {
+        for (const id of discoveryRequestsRef.current) ignoredDiscoveryRef.current.add(id);
+        discoveryRequestsRef.current.clear();
+        feedPendingRef.current = false;
+        feedRequestIdRef.current = '';
+        clearSearchPending();
+      }
+      autoAdvanceRef.current = false;
+      autoFeedSuppressedItemRef.current = currentId;
+      if (!result.items.length) {
+        videoRef.current?.pause();
+        commitQueue([]);
+        queueCursorRef.current = -1;
+        setQueueCursor(-1);
+        currentItemRef.current = null;
+        setCurrentItem(null);
+        playbackRef.current = null;
+        setPlayback(null);
+        setPositionMs(0);
+        setDuration(0);
+      } else if (result.items[result.index]?.id !== currentId) {
+        showItem(result.items, result.index, {
+          paused: Boolean(playbackRef.current?.paused),
+          anchorServerMs: envelope.serverTime,
+          updatedBy: envelope.senderId,
+        });
+      } else {
+        commitQueue(result.items);
+        queueCursorRef.current = result.index;
+        setQueueCursor(result.index);
+      }
+      setStatus('队列已更新，已同步到所有设备');
+      return;
+    }
+
     if (event.type === MSG.QUEUE_NEXT) {
       const items = queueRef.current;
       const index = queueCursorRef.current;
@@ -1227,6 +1279,8 @@ function Room({ roomId }) {
     }
 
     if (event.type === MSG.FEED_ITEMS) {
+      discoveryRequestsRef.current.delete(event.requestId);
+      if (ignoredDiscoveryRef.current.has(event.requestId)) return;
       // Only the client that made this request should try another seed or
       // advance its own cursor; otherwise every phone in the room would
       // replay the same request.
@@ -1327,13 +1381,11 @@ function Room({ roomId }) {
     }
 
     if (event.type === MSG.SEARCH_ITEMS) {
+      discoveryRequestsRef.current.delete(event.requestId);
+      if (ignoredDiscoveryRef.current.has(event.requestId)) return;
       const isOwnRequest = !event.requestId
         || event.requestId === searchRequestIdRef.current;
       if (isOwnRequest) clearSearchPending();
-      const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
-        ? String(event.insertAfterId)
-        : '';
-      const autoPlay = Boolean(event.autoPlay);
       const incoming = sanitizeItems(event.items);
       const query = String(event.query || '').slice(0, MAX_SEARCH_QUERY);
       if (!incoming.length) {
@@ -1344,29 +1396,21 @@ function Room({ roomId }) {
           : `“${query}”的结果里没有可播放的视频`);
         return;
       }
-      const result = insertQueue(queueRef.current, incoming, insertAfterId);
-      commitQueue(result.items);
-      if (result.firstIndex >= 0 && result.firstIndex <= queueCursorRef.current) {
-        queueCursorRef.current += result.added;
+      const currentId = currentItemRef.current?.id || '';
+      const result = insertNext(queueRef.current, incoming, currentId);
+      autoFeedSuppressedItemRef.current = '';
+      if (!currentId && result.firstIndex >= 0) {
+        showItem(result.items, result.firstIndex, {
+          paused: false, anchorServerMs: envelope.serverTime, updatedBy: envelope.senderId,
+        });
+      } else {
+        commitQueue(result.items);
+        queueCursorRef.current = result.items.findIndex(item => item.id === currentId);
         setQueueCursor(queueCursorRef.current);
       }
-      if (isOwnRequest && autoPlay && result.added > 0) {
-        const startIndex = insertAfterId ? result.firstIndex : queueCursorRef.current + 1;
-        const target = result.items[startIndex];
-        if (target) {
-          sendEvent({
-            type: MSG.QUEUE_JUMP,
-            fromItemId: currentItemRef.current?.id || '',
-            toItemId: target.id,
-            index: startIndex,
-            paused: false,
-          });
-          return;
-        }
-      }
-      setStatus(result.added > 0
-        ? `已把 ${result.added} 条“${query}”视频加入队列`
-        : `“${query}”的视频已经在队列里了`);
+      setStatus(result.placed > 0
+        ? (currentId ? `已把 ${result.placed} 条“${query}”视频排到下一条，当前播放不变` : `已载入 ${result.placed} 条“${query}”视频`)
+        : '搜索结果没有可加入的条目，队列可能已满');
       return;
     }
 
@@ -2642,6 +2686,9 @@ function Room({ roomId }) {
                     <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
                   </span>
                   <div className="queue-actions">
+                    <button type="button" className="text-button" onClick={() => setQueueManaging(value => !value)} aria-expanded={queueManaging}>
+                      {queueManaging ? '完成管理' : '管理队列'}
+                    </button>
                     <button
                       type="button"
                       className="text-button"
@@ -2664,6 +2711,31 @@ function Room({ roomId }) {
                     </button>
                   </div>
                 </div>
+                {queueManaging ? (
+                  <div className="queue-manager">
+                    <div className="queue-manager-toolbar">
+                      <span className="meta">修改会同步到房间所有设备</span>
+                      <button type="button" className="text-button" disabled={queueCursor <= 0} onClick={() => manageQueue('clear-played')}>清理已播</button>
+                      <button type="button" className="text-button" disabled={queueCursor >= queue.length - 1} onClick={() => manageQueue('clear-pending')}>清空待播</button>
+                    </div>
+                    <ol className="queue-manager-list">
+                      {queue.map((item, index) => (
+                        <li key={item.id} className={`queue-manager-row${index === queueCursor ? ' active' : ''}`}>
+                          <button type="button" className="queue-manager-title" onClick={() => queueJump(index)} title={item.text || item.id}>
+                            <span className="mono">{index + 1}</span>
+                            <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : item.text || item.id}</small></span>
+                          </button>
+                          <div className="queue-manager-buttons">
+                            <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => manageQueue('next', item.id)}>下一条</button>
+                            <button type="button" className="text-button" disabled={index === 0} onClick={() => manageQueue('up', item.id)} aria-label={`上移第 ${index + 1} 条`}>上移</button>
+                            <button type="button" className="text-button" disabled={index === queue.length - 1} onClick={() => manageQueue('down', item.id)} aria-label={`下移第 ${index + 1} 条`}>下移</button>
+                            <button type="button" className="text-button queue-remove" onClick={() => manageQueue('remove', item.id)} aria-label={`删除第 ${index + 1} 条`}>删除</button>
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : null}
                 {queue.length > 0 ? (
                   <div className="queue-strip">
                     {queue.map((item, index) => (
@@ -2824,7 +2896,7 @@ function Room({ roomId }) {
                 event.preventDefault();
                 requestSearch({
                   query: searchQuery,
-                  autoPlay: true,
+                  autoPlay: !currentItemRef.current,
                   insertAfterId: currentItemRef.current?.id || '',
                 });
               }}
@@ -2864,7 +2936,7 @@ function Room({ roomId }) {
             </form>
             <p className="panel-note">
               搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
-              结果排在当前视频后面，并直接播放第一条。
+              结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。
             </p>
           </section>
 

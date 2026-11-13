@@ -10,6 +10,7 @@ export const MSG = Object.freeze({
   QUEUE_NEXT: 'queue:next',
   QUEUE_PREV: 'queue:prev',
   QUEUE_JUMP: 'queue:jump',
+  QUEUE_EDIT: 'queue:edit',
   FEED_REQUEST: 'feed:request',
   FEED_ITEMS: 'feed:items',
   SEARCH_REQUEST: 'search:request',
