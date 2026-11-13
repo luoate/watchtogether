@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
-import { insertQueue } from '../apps/web/src/queue.js';
+import { autoFeedKey, insertQueue } from '../apps/web/src/queue.js';
 
 const item = (id) => ({ id, handle: id });
 const ids = (list) => list.map((entry) => entry.id);
+
+const participants = [{ clientId: 'b' }, { clientId: 'a' }];
+const shortQueue = ['1', '2', '3', '4', '5'].map(item);
+assert.equal(autoFeedKey(shortQueue, 1, participants, 'a'), '');
+assert.equal(autoFeedKey(shortQueue, 2, participants, 'a'), '3:5:5');
+assert.equal(autoFeedKey(shortQueue, 3, participants, 'a'), '4:5:5');
+assert.equal(autoFeedKey(shortQueue, 4, participants, 'b'), '');
+assert.equal(autoFeedKey(shortQueue, 2, [...participants].reverse(), 'a'), '3:5:5');
+assert.equal(autoFeedKey([], -1, participants, 'a'), '');
+assert.equal(autoFeedKey(shortQueue, 5, participants, 'a'), '');
+assert.equal(autoFeedKey(shortQueue, 4, [], 'a'), '');
+const fullQueue = Array.from({ length: MAX_QUEUE_ITEMS }, (_, i) => item(String(i)));
+assert.equal(autoFeedKey(fullQueue, MAX_QUEUE_ITEMS - 2, participants, 'a'), '');
+console.log('[ok] auto recommendations start at the last three items, elect one client, and stop at queue capacity');
 
 // Append when no anchor is given.
 let result = insertQueue([item('a'), item('b')], [item('c')], '');

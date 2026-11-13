@@ -11,7 +11,7 @@ import {
 } from '@wt/shared';
 import { createCipher } from './crypto.js';
 import { Icon } from './icons.jsx';
-import { insertQueue } from './queue.js';
+import { autoFeedKey, insertQueue } from './queue.js';
 import { useTheme } from './theme.js';
 import './styles.css';
 
@@ -563,6 +563,7 @@ function Room({ roomId }) {
   const feedSeedRef = useRef(null);
   const feedCursorRef = useRef('');
   const feedPendingRef = useRef(false);
+  const autoFeedAttemptsRef = useRef(new Set());
   const feedRequestIdRef = useRef('');
   const feedTriedRef = useRef(new Set());
   const feedReseedRef = useRef(0);
@@ -956,6 +957,17 @@ function Room({ roomId }) {
     searchRequestIdRef.current = '';
     setSearchBusy(false);
   }
+
+  useEffect(() => {
+    if (!joined || roomClosed || !agentConnected || playback?.paused !== false
+      || !socketRef.current?.connected || feedPendingRef.current || searchPendingRef.current) return;
+    const key = autoFeedKey(queue, queueCursor, participants, clientIdRef.current);
+    const attempts = autoFeedAttemptsRef.current;
+    if (!key || attempts.has(key)) return;
+    attempts.add(key);
+    if (attempts.size > 100) attempts.delete(attempts.values().next().value);
+    requestFeed();
+  }, [joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor, participants, searchBusy]);
 
   function requestSearch({
     query,

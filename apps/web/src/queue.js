@@ -5,6 +5,16 @@
 // simply not accepted.
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
 
+// Only one participant refills the shared queue. Include the current item and
+// tail in the key so a failed/empty batch can be tried again on the next video,
+// while renders and playback position updates cannot repeat the same request.
+export function autoFeedKey(items, index, participants, clientId) {
+  if (!items[index] || index < 0 || items.length - index > 3 || items.length >= MAX_QUEUE_ITEMS) return '';
+  const leader = participants.map(person => person.clientId).filter(Boolean).sort()[0];
+  if (!leader || leader !== clientId) return '';
+  return `${items[index].id}:${items.at(-1).id}:${items.length}`;
+}
+
 export function insertQueue(current, incoming, afterId) {
   const seen = new Set(current.map((item) => item.id));
   const fresh = [];
