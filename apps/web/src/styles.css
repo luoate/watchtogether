@@ -2412,3 +2412,12 @@ textarea.input {
     color: var(--text);
   }
 }
+/* Local-only host media preference; the shared playback controls stay active. */
+.local-playback-option { display: flex; align-items: center; gap: 10px; margin: 14px 0; cursor: pointer; }
+.local-playback-option input { flex: none; width: 18px; height: 18px; }
+.local-playback-option span { display: grid; gap: 4px; }
+.local-playback-option small { opacity: .65; font-size: 12px; line-height: 1.5; }
+.local-playback-off { min-height: 240px; width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 28px; text-align: center; color: #d5d8df; }
+.local-playback-off span { font-size: 13px; opacity: .7; }
+.brand { color: inherit; text-decoration: none; }
+.brand:focus-visible { outline: 2px solid currentColor; outline-offset: 5px; border-radius: 4px; }

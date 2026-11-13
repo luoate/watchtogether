@@ -12,6 +12,7 @@ import {
 import { createCipher } from './crypto.js';
 import { Icon } from './icons.jsx';
 import { autoFeedKey, insertQueue } from './queue.js';
+import { roomPositionMs } from './playback-clock.js';
 import { useTheme } from './theme.js';
 import './styles.css';
 
@@ -191,14 +192,17 @@ function extractTweetIds(text) {
   return [...new Set(ids)].slice(0, MAX_FEED_BATCH);
 }
 
-function Brand({ compact = false }) {
+function Brand({ compact = false, onNavigate }) {
   return (
-    <div className={`brand${compact ? ' compact' : ''}`}>
+    <a className={`brand${compact ? ' compact' : ''}`} href="/" aria-label="WatchTogether 主页" title="返回主页"
+      onClick={event => {
+        if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onNavigate?.();
+      }}>
       <span className="brand-mark" aria-hidden="true">
         <Icon name="film" size={compact ? 15 : 18} />
       </span>
       <span className="brand-name">WatchTogether</span>
-    </div>
+    </a>
   );
 }
 
@@ -482,6 +486,10 @@ function Room({ roomId }) {
     return window.matchMedia('(pointer: coarse)').matches ? 'viewer' : 'host';
   });
   const [joined, setJoined] = useState(false);
+  const [hostPlayback, setHostPlayback] = useState(() => localStorage.getItem('wt:hostPlayback') !== 'off');
+  const localPlaybackEnabled = role !== 'host' || hostPlayback;
+  const localPlaybackEnabledRef = useRef(localPlaybackEnabled);
+  localPlaybackEnabledRef.current = localPlaybackEnabled;
   const [participants, setParticipants] = useState([]);
   const [agentConnected, setAgentConnected] = useState(false);
   const [status, setStatusText] = useState('');
@@ -713,6 +721,7 @@ function Room({ roomId }) {
   // refuses to start a video with sound without a user gesture. Muted playback
   // still shows the picture; the player then asks for one tap to enable audio.
   async function playVideo({ userGesture = false } = {}) {
+    if (!localPlaybackEnabledRef.current) return false;
     const video = videoRef.current;
     if (!video) return false;
     if (userGesture) {
@@ -783,6 +792,7 @@ function Room({ roomId }) {
   }
 
   function applyPlayback(next) {
+    if (!localPlaybackEnabledRef.current) return;
     const video = videoRef.current;
     if (!video || !next) return;
     const base = next.paused
@@ -1522,10 +1532,11 @@ function Room({ roomId }) {
   function broadcastPlayback(patch = {}) {
     const video = videoRef.current;
     const current = playbackRef.current;
-    if (!video || !current || !currentItemRef.current) return;
+    if (!current || !currentItemRef.current) return;
     const next = {
       ...current,
-      positionMs: Math.round(video.currentTime * 1000),
+      positionMs: Math.round(video && localPlaybackEnabledRef.current
+        ? video.currentTime * 1000 : roomPositionMs(current, serverNow())),
       anchorServerMs: serverNow(),
       updatedBy: clientIdRef.current,
       ...patch,
@@ -1555,6 +1566,10 @@ function Room({ roomId }) {
   async function togglePlay() {
     if (Date.now() - suppressClickRef.current < 500) return;
     autoAdvanceRef.current = false;
+    if (!localPlaybackEnabledRef.current) {
+      if (playbackRef.current) broadcastPlayback({ paused: !playbackRef.current.paused });
+      return;
+    }
     const video = videoRef.current;
     if (!video || !playbackRef.current) return;
     const nextPaused = !video.paused;
@@ -1980,6 +1995,22 @@ function Room({ roomId }) {
     setStatus(next === 'host' ? '已切换为电脑端' : '已切换为观看端');
   }
 
+  function changeHostPlayback(enabled) {
+    // Release the local media source without emitting a shared playback event.
+    if (!enabled && videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.removeAttribute('src');
+      videoRef.current.load();
+    }
+    localPlaybackEnabledRef.current = enabled;
+    setHostPlayback(enabled);
+    localStorage.setItem('wt:hostPlayback', enabled ? 'on' : 'off');
+    setAutoplayBlocked(false);
+    setSoundPrompt(false);
+    setMediaError('');
+    setStatus(enabled ? '本机播放已开启，将跟随房间进度' : '本机不播放视频，其他设备继续同步');
+  }
+
   function useManualKey(event) {
     event?.preventDefault();
     const next = manualKey.trim();
@@ -1994,6 +2025,10 @@ function Room({ roomId }) {
       const video = videoRef.current;
       const current = playbackRef.current;
       const item = currentItemRef.current;
+      if (!localPlaybackEnabledRef.current) {
+        if (current && item && current.itemId === item.id) setPositionMs(roomPositionMs(current, serverNow()));
+        return;
+      }
       if (!video || !current || !item || current.itemId !== item.id) return;
 
       const target = current.paused
@@ -2037,6 +2072,14 @@ function Room({ roomId }) {
     }, 1000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!localPlaybackEnabled) {
+      setAutoplayBlocked(false);
+      setSoundPrompt(false);
+      setMediaError('');
+    }
+  }, [localPlaybackEnabled]);
 
   useEffect(() => {
     if (!mediaRetry) return;
@@ -2277,7 +2320,7 @@ function Room({ roomId }) {
 
   const variant = currentItem?.variants?.[variantIndex] || null;
   const nextItem = queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
-  const prefetchUrl = nextItem?.variants?.[0]?.url || '';
+  const prefetchUrl = localPlaybackEnabled ? nextItem?.variants?.[0]?.url || '' : '';
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const senderName = (senderId) => {
     if (senderId === 'agent') return '电脑端';
@@ -2307,7 +2350,7 @@ function Room({ roomId }) {
     <div className="app">
       <header className="topbar">
         <div className="topbar-left">
-          <Brand compact />
+          <Brand compact onNavigate={() => socketRef.current?.disconnect()} />
           <span className="room-code" title="房间号">{roomId}</span>
           {isPublicRoom ? (
             <span className="room-badge" title={roomInfo?.name || '公开房间'}>
@@ -2353,7 +2396,7 @@ function Room({ roomId }) {
                   style={{ '--aspect': videoAspect || 16 / 9 }}
                   onTouchStart={onTouchStart}
                 >
-                  <video
+                  {localPlaybackEnabled ? <video
                     ref={videoRef}
                     src={variant?.url || ''}
                     poster={currentItem.poster || undefined}
@@ -2382,6 +2425,7 @@ function Room({ roomId }) {
                     }}
                     onLoadedMetadata={onLoadedMetadata}
                     onEnded={() => {
+                      if (!localPlaybackEnabledRef.current) return;
                       if (seekingRef.current) return;
                       const current = playbackRef.current;
                       const video = videoRef.current;
@@ -2404,7 +2448,16 @@ function Room({ roomId }) {
                       setPositionMs(event.currentTarget.currentTime * 1000);
                     }}
                     onError={onVideoError}
-                  />
+                  /> : (
+                    <div className="local-playback-off" role="status">
+                      <Icon name="monitor" size={32} />
+                      <strong>本机不播放视频</strong>
+                      <span>解析与同步保持在线，其他设备继续播放</span>
+                      <button type="button" className="btn secondary" onClick={() => changeHostPlayback(true)}>
+                        开启本机播放
+                      </button>
+                    </div>
+                  )}
 
                   {soundPrompt && !autoplayBlocked && !mediaError ? (
                     <button
@@ -2571,6 +2624,7 @@ function Room({ roomId }) {
                         type="button"
                         className="icon-button"
                         onClick={toggleMute}
+                        disabled={!localPlaybackEnabled}
                         title={isMuted ? '开启声音' : '静音'}
                         aria-label={isMuted ? '开启声音' : '静音'}
                       >
@@ -2681,6 +2735,10 @@ function Room({ roomId }) {
 
             {role === 'host' ? (
               <>
+                <label className="local-playback-option">
+                  <input type="checkbox" checked={hostPlayback} onChange={event => changeHostPlayback(event.target.checked)} />
+                  <span><strong>本机播放视频</strong><small>关闭后仅解析和同步，不影响其他设备</small></span>
+                </label>
                 {agentConnected ? (
                   <div className="status-row">
                     <span className="status-dot on" />
