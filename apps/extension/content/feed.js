@@ -3,8 +3,17 @@
 // so XRF_API is visible here.
 
 (() => {
-  if (globalThis.__wtFeedBridgeInstalled) return;
+  // Re-injection must replace the previous listener instead of being skipped.
+  // After an extension update the service worker re-injects this file into
+  // tabs that were already open, and those tabs may still hold the previous
+  // listener and its guard flag in the same isolated world.
+  try {
+    globalThis.__wtFeedBridgeRemove?.();
+  } catch {
+    // The old context may be gone; there is nothing to remove then.
+  }
   globalThis.__wtFeedBridgeInstalled = true;
+  globalThis.__wtFeedBridgeVersion = 2;
 
   function sendResponseSafe(sendResponse, payload) {
     try {
@@ -26,7 +35,22 @@
     return api;
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  function onMessage(message, _sender, sendResponse) {
+    // Cheap handshake before a real request. The service worker uses it to
+    // tell a live tab from one whose content script predates this version.
+    if (message?.type === 'wt-ping') {
+      const api = globalThis.XRF_API;
+      sendResponseSafe(sendResponse, {
+        ok: true,
+        pong: true,
+        bridgeVersion: globalThis.__wtFeedBridgeVersion,
+        hasSearch: Boolean(api?.searchVideos),
+        hasFeed: Boolean(api?.relatedVideos),
+        hasTweet: Boolean(api?.tweet),
+      });
+      return false;
+    }
+
     if (message?.type === 'wt-tweet') {
       const api = apiOrError(sendResponse);
       if (!api?.tweet) return false;
@@ -119,5 +143,15 @@
         });
       });
     return true;
-  });
+  }
+
+  chrome.runtime.onMessage.addListener(onMessage);
+  globalThis.__wtFeedBridgeRemove = () => {
+    try {
+      chrome.runtime.onMessage.removeListener(onMessage);
+    } catch {
+      // The extension context may have been invalidated.
+    }
+    delete globalThis.__wtFeedBridgeRemove;
+  };
 })();

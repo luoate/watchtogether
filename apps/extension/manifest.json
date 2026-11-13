@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "WatchTogether Agent",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Resolves X videos and the related-video feed for a WatchTogether room.",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "https://cdn.syndication.twimg.com/*",

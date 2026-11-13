@@ -73,7 +73,7 @@ npm run dev:web
    - “加载已解压的扩展程序”，选择
      `C:\Users\admin\Desktop\videotogether\watchtogether\apps\extension`
    - 复制扩展卡片上的 **ID**（32 位字母）
-   - 如果之前已经加载过旧版扩展，点“重新加载”，并**刷新所有打开着的 x.com 标签页**；新版 content script 只会在刷新后注入。确认卡片上的版本是 **0.2.4**。
+   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.4.1**。
 4. 在电脑的 Chrome 里打开 <https://x.com/home> 并登录，保留这个标签页。相关视频流（`ImmersiveMedia`）由这个标签页用你自己的登录态请求；服务器和手机都不会直接访问 x.com。
 5. 加入房间时先把设备角色选成**电脑端**。只有电脑端会显示“电脑端扩展”一栏；观看端不显示扩展控件，但仍保留“解析并载入”。把扩展 ID 填进这一栏，点“连接扩展”。页面会先向服务器要一个 agent token，再通过 `chrome.runtime.sendMessage` 把
    `{serverUrl, agentUrl, roomId, roomToken, roomKey}` 交给扩展。房间密钥只用于扩展本地加密，不进入 WebSocket 握手。角色只存在本地 `localStorage`，不会发给服务器。
@@ -110,6 +110,7 @@ npm run dev:web
 
 ### 关键词搜索与随机推荐
 
+- 请求前会先向 x.com 标签页发一个轻量 `wt-ping`（2 秒超时），确认 content script 还活着并返回能力列表。没有响应、版本过旧或缺少 `searchVideos` 时，扩展用 `chrome.scripting.executeScript` 补注入 `content/xapi.js` / `content/feed.js`，然后重试一次；不刷新页面，也不丢当前滚动位置。多个 x.com 标签页会并行探测，优先用活跃标签页；一个失效标签页不会拖住整个请求。补注入仍失败时，错误信息会明确提示刷新该标签页。
 - “发现”面板只在解析端（电脑扩展）在线时可用。关键词最多 120 字，去掉控制字符并 trim 后，以 `search:request` 密文信封发出。
 - 扩展用已登录的 x.com 标签页调用动态 queryId 的 `SearchTimeline`，产品选 `Top`，固定加 `filter:videos`，把结果清洗成和推荐流相同的条目格式，再以 `search:items` 加密回房间。
 - “随便看看”从内置话题列表里随机抽一个词，等同于搜索；它不需要额外接口。
@@ -289,6 +290,16 @@ npm run crypto:check
 
 已用 headless Edge + `--load-extension=apps/extension` 实测通过：网页 `chrome.runtime.sendMessage` → 扩展背景页 → `ws://localhost:8081/agent` → 房间；真实扩展解析 `2120867174654918703`，页面拿到 3 档变体并直接播放 CDN。扩展 ID 由当前加载路径决定，以 `chrome://extensions` 显示为准。
 
+### 9. x.com 标签页桥（单元）
+
+不需要服务器：
+
+```bash
+npm run bridge:check
+```
+
+用 mock 的 `chrome.tabs` / `chrome.scripting` 直接加载 `apps/extension/src/feed.js`，覆盖：活跃标签页优先、死标签页不阻塞后台健康标签页、旧版桥（能回 ping 但没有 `searchVideos`）自动补注入、完全无监听者的标签页自动补注入、补注入失败时的回退错误、以及 GraphQL 错误（429）不会触发无意义的重复注入。
+
 ## 实测结果（2026-11-13）
 
 M0 基线：
@@ -336,6 +347,13 @@ M2 新增：
 - 全屏、手机单击误触、公开房间列表与“发现”面板：用 Chrome headless + CDP 在 390×844 触屏模拟和 1440×1000 桌面上回归。首页 `scrollWidth` 等于 `innerWidth`（390），公开房间列表正常显示；加入种子房间后，触摸单击播放中的视频前后 `paused=false`、`currentTime` 继续前进；原生全屏下传输条可见，点“下一条”从 2/3 走到 3/3。真实手机和 iOS `.theater` 回退仍建议再点一遍。
 - 桌面端和房间页截图均无横向溢出；发现面板在解析端离线时按钮禁用并保留说明。
 - 公开房间直达验证：新开浏览器打开 `/r/L2AZAC`（无 `#k=`、无本地密钥），页面从 `GET /api/rooms/L2AZAC` 读到公开可见性后本地派生密钥，直接显示“公开房间 · 周五 夜场 · 不需要密码”的加入页，没有出现房间密钥输入框。
+
+本轮新增功能（2026-11-14）：
+
+- x.com 桥自修复：搜索/相关视频/登录态解析前先发 `wt-ping`（2 秒超时）；多个 x.com 标签页并行探测，优先使用活跃标签页，死标签页不再占用完整的 20 秒请求超时。
+- 旧标签页补注入：扩展更新后，已打开的 x.com 标签页不再需要手动刷新。没有响应、`bridgeVersion` 过旧或缺少所需能力时，service worker 用 `chrome.scripting.executeScript` 重新注入 `content/xapi.js` / `content/feed.js`，然后重试一次；失败才提示刷新。`manifest.json` 因此新增 `"scripting"` 权限，版本升到 **0.4.1**。
+- 只在桥层失败时修复：429/401/GraphQL 报错不会触发重复注入，避免把一次限流变成两次请求。
+- 新测试 `npm run bridge:check`：7 组断言覆盖活跃标签页优先、健康后台标签页兜底、旧版桥补注入、无监听者补注入、注入失败回退和限流不重注入。
 
 ## 配置
 
@@ -388,6 +406,7 @@ PORT=8080 AGENT_PORT=8081 npm run start
 - 切条事件带 `fromItemId`（发送者认为的当前条目）；只有它仍匹配本地当前条目时才生效，避免两端同时触发“下一条”时跳过两条。
 - `feed:request` 由网页发出，包含 `seedId` / `seedHandle` / `cursor`；扩展通过 x.com content script 调用 `ImmersiveMedia`，把结果压成 `feed:items`（最多 12 条，带下一个 `cursor`）。
 - `search:request` 包含 `requestId` / `query` / `insertAfterId` / `autoPlay`；扩展调用 `SearchTimeline`（`product: 'Top'`，附加 `filter:videos`），结果压成 `search:items`，最多 12 条。
+- x.com 桥的存活检查：service worker 在搜索、相关视频和登录态解析前发送 `{type:'wt-ping'}`（2 秒超时，多个标签页并行），content script 回 `{pong, bridgeVersion, hasSearch, hasFeed, hasTweet}`。没有响应、版本过旧或缺少所需能力时，用 `chrome.scripting.executeScript` 把 `content/xapi.js` / `content/feed.js` 补注入该标签页后重试，不刷新页面。
 - `agent:fetch`（单条解析）先走公开 syndication；失败后由同一 x.com content script 用登录态调用 `TweetResultByRestId`，服务端仍然只转发加密后的 `item`。
 - 服务器端**没有** X 解析、没有 `/api/tweet/:id`、不访问 `x.com`。解析失败时客户端会提示重新点解析。
 
@@ -396,7 +415,7 @@ PORT=8080 AGENT_PORT=8081 npm run start
 - 相关视频依赖 X 的私有 GraphQL `ImmersiveMedia`、动态 queryId 和 `x-client-transaction-id` 签名；X 改动后可能暂时失效。失败时队列内已有条目仍可播放。若扩展弹窗显示原始 0 条，先检查 X 的“设置 → 隐私与安全 → 你看到的内容 → 显示可能包含敏感内容的媒体”是否开启，并刷新 x.com；若是 404/429/401，按弹窗错误稍后重试或重新登录。
 - 关键词搜索依赖 X 的 `SearchTimeline` 动态 queryId 和登录态；X 改接口后同样可能暂时失效。搜索是按“视频”过滤的，不保证结果与关键词语义完全相关。
 - 公开房间没有保密性：房间号就是密钥，任何人看到列表都能解密房间内容。列表只暴露房间号、名称、人数和解析端在线状态，不暴露视频内容；需要私密请用私人房间。服务器仍然看不到明文，但这不能阻止拿到房间号的人加入。
-- 相关视频和搜索都必须有一台电脑运行扩展，并保持一个**已登录 x.com 的标签页**；扩展更新/重载后必须刷新该标签页。单条解析遇到 `TweetTombstone` 时也依赖同一个标签页；标签页不在线时，公开接口能解析的推文仍可播放。
+- 相关视频和搜索都必须有一台电脑运行扩展，并保持一个**已登录 x.com 的标签页**；扩展更新/重载后，下一次请求会自动探测并补注入 content script，补注入失败时仍需手动刷新该标签页。单条解析遇到 `TweetTombstone` 时也依赖同一个标签页；标签页不在线时，公开接口能解析的推文仍可播放。
 - 自动连播时，两端可能同时请求下一批 feed；服务端与队列会按 ID 去重，但会增加一次 X 请求。X 限流时会提示，稍后再试。
 - 队列上限 100 条；手机端和电脑端各自维护同一份重放状态，队列没有服务端持久化。
 - 没有服务端成员鉴权、房间密码、限流和滥用防护；任何人都能创建房间。房间改名/销毁有 owner token 鉴权，agent token 在房间生命周期内可重复使用。

@@ -94,9 +94,20 @@ globalThis.chrome = {
   },
   tabs: {
     async query() {
-      return [{ id: 7, url: 'https://x.com/home' }];
+      return [{ id: 7, url: 'https://x.com/home', active: true, index: 0 }];
     },
     sendMessage(_tabId, message, callback) {
+      if (message?.type === 'wt-ping') {
+        callback({
+          ok: true,
+          pong: true,
+          bridgeVersion: 2,
+          hasSearch: true,
+          hasFeed: true,
+          hasTweet: true,
+        });
+        return;
+      }
       if (message?.type === 'wt-tweet') {
         callback({ ok: true, tweet: rawTweet });
         return;
