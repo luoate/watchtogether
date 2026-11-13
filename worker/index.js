@@ -1,0 +1,202 @@
+import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES, cleanName, isValidClientId } from '../packages/shared/src/protocol.js';
+
+const LEASE_MS = 90_000;
+const ROOM_IDLE_MS = 10 * 60_000;
+const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
+const fail = (error, status = 400) => { throw Object.assign(new Error(error), { status }); };
+const random = (size = 32) => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(size)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function hash(value) {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))), b => b.toString(16).padStart(2, '0')).join('');
+}
+const cleanRoomName = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+const statement = (db, sql, ...args) => db.prepare(sql).bind(...args);
+const rows = async (db, sql, ...args) => (await statement(db, sql, ...args).all()).results;
+const first = (db, sql, ...args) => statement(db, sql, ...args).first();
+const run = (db, sql, ...args) => statement(db, sql, ...args).run();
+
+async function body(request) {
+  if (Number(request.headers.get('content-length')) > 128 * 1024) fail('body_too_large', 413);
+  // Bound streamed bodies as well as requests with Content-Length.
+  let length = 0;
+  const chunks = [];
+  if (request.body) {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.length;
+      if (length > 128 * 1024) { await reader.cancel(); fail('body_too_large', 413); }
+      chunks.push(value);
+    }
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  try { return JSON.parse(new TextDecoder().decode(bytes) || '{}'); } catch { fail('invalid_json'); }
+}
+
+export function validateEnvelope(input, roomId, senderId) {
+  if (!input || input.v !== 1 || input.roomId !== roomId || input.senderId !== senderId || !isValidClientId(senderId)
+    || !Number.isSafeInteger(input.clientSeq) || input.clientSeq < 0
+    || typeof input.nonce !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(input.nonce)
+    || typeof input.ciphertext !== 'string' || input.ciphertext.length < 16
+    || input.ciphertext.length > Math.ceil(MAX_ENVELOPE_BYTES * 1.4) + 128
+    || !/^[A-Za-z0-9_-]+$/.test(input.ciphertext)) fail('bad_envelope');
+  return input;
+}
+
+async function roomFor(db, id) {
+  const room = await first(db, 'SELECT * FROM rooms WHERE id = ? AND last_active > ?', id, Date.now() - ROOM_IDLE_MS);
+  if (!room) fail('room_not_found', 404);
+  return room;
+}
+
+async function sessionFor(db, request, roomId) {
+  const token = (request.headers.get('authorization') || '').replace(/^Bearer /, '');
+  if (!token || token.length > 100) fail('unauthorized', 401);
+  const session = await first(db, 'SELECT * FROM sessions WHERE token_hash = ? AND room_id = ? AND last_seen > ?', await hash(token), roomId, Date.now() - LEASE_MS);
+  if (!session) fail('session_expired', 401);
+  return session;
+}
+
+async function state(db, room, after = 0) {
+  const cutoff = Date.now() - LEASE_MS;
+  const [people, agents, envelopes] = await db.batch([
+    statement(db, "SELECT client_id AS clientId, session_id AS sessionId, name, joined_at AS joinedAt FROM sessions WHERE room_id = ? AND kind = 'web' AND last_seen > ? ORDER BY joined_at", room.id, cutoff),
+    statement(db, "SELECT COUNT(*) AS count FROM sessions WHERE room_id = ? AND kind = 'agent' AND last_seen > ?", room.id, cutoff),
+    statement(db, 'SELECT seq, sender_id AS senderId, client_seq AS clientSeq, nonce, ciphertext, server_time AS serverTime FROM (SELECT * FROM envelopes WHERE room_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq', room.id, after, ENVELOPE_LOG_LIMIT),
+  ]);
+  return {
+    roomId: room.id, participants: people.results, capacity: ROOM_CAPACITY,
+    agentConnected: agents.results[0].count > 0, serverTime: Date.now(),
+    envelopes: envelopes.results.map(e => ({ v: 1, roomId: room.id, ...e })),
+  };
+}
+
+export async function api(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
+  if (path === '/api/time') return json({ serverTime: Date.now() });
+  if (path === '/api/health') return json({ ok: true, transport: 'https-polling' });
+  if (path === '/api/config') return json({ capacity: ROOM_CAPACITY, maxEnvelopeBytes: MAX_ENVELOPE_BYTES, envelopeLogLimit: ENVELOPE_LOG_LIMIT, transport: 'https-polling' });
+  const db = env.DB;
+  if (!db) fail('database_unavailable', 503);
+
+  if (path === '/api/rooms' && request.method === 'POST') {
+    const input = await body(request);
+    const visibility = input.visibility === 'public' ? 'public' : 'private';
+    const name = visibility === 'public' ? cleanRoomName(input.name) || '未命名放映室' : '';
+    const ownerToken = random();
+    const ownerHash = await hash(ownerToken);
+    const now = Date.now();
+    // Lazy cleanup runs on creation, never on every polling request.
+    await run(db, 'DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE last_active < ? LIMIT 50)', now - ROOM_IDLE_MS);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => ROOM_ID_ALPHABET[b % ROOM_ID_ALPHABET.length]).join('');
+      const result = await run(db, 'INSERT OR IGNORE INTO rooms (id, owner_hash, visibility, name, created_at, last_active) VALUES (?, ?, ?, ?, ?, ?)', id, ownerHash, visibility, name, now, now);
+      if (result.meta.changes) return json({ roomId: id, ownerToken, capacity: ROOM_CAPACITY, visibility, name }, 201);
+    }
+    fail('room_creation_failed', 503);
+  }
+  if (path === '/api/rooms/public' && request.method === 'GET') {
+    const now = Date.now();
+    const rooms = await rows(db, `SELECT r.id AS roomId, r.name, r.created_at AS createdAt, r.last_active AS lastActive,
+      (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.last_seen > ?) AS participants,
+      EXISTS(SELECT 1 FROM sessions s WHERE s.room_id = r.id AND s.kind = 'agent' AND s.last_seen > ?) AS agentConnected,
+      ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
+    return json({ rooms: rooms.map(room => ({ ...room, agentConnected: Boolean(room.agentConnected) })) });
+  }
+  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|agent-token|leave))?$/.exec(path);
+  if (!match) fail('not_found', 404);
+  const [, id, action] = match;
+  const room = await roomFor(db, id);
+  if (!action) {
+    if (request.method === 'GET') return json({ ...(await state(db, room)), envelopes: undefined, createdAt: room.created_at, visibility: room.visibility, name: room.name });
+    if (request.method === 'PATCH' || request.method === 'DELETE') {
+      if (await hash(request.headers.get('x-owner-token') || '') !== room.owner_hash) fail('forbidden', 403);
+      if (request.method === 'DELETE') {
+        await run(db, 'DELETE FROM rooms WHERE id = ?', id);
+        return json({ ok: true, roomId: id });
+      }
+      if (room.visibility !== 'public') fail('name_only_for_public');
+      const name = cleanRoomName((await body(request)).name);
+      if (!name) fail('empty_name');
+      await run(db, 'UPDATE rooms SET name = ?, last_active = ? WHERE id = ?', name, Date.now(), id);
+      return json({ roomId: id, name, visibility: room.visibility });
+    }
+    fail('method_not_allowed', 405);
+  }
+  if (action === 'join' && request.method === 'POST') {
+    const input = await body(request);
+    if (!isValidClientId(input.clientId)) fail('bad_client');
+    const kind = input.kind === 'agent' ? 'agent' : 'web';
+    if (kind === 'agent') {
+      const grant = await first(db, 'SELECT token_hash FROM agent_tokens WHERE token_hash = ? AND room_id = ? AND expires_at > ?', await hash(String(input.roomToken || '')), id, Date.now());
+      if (!grant) fail('bad_token', 403);
+    }
+    const token = random();
+    const tokenHash = await hash(token);
+    const now = Date.now();
+    await run(db, 'DELETE FROM sessions WHERE room_id = ? AND last_seen < ?', id, now - LEASE_MS);
+    // Capacity and takeover are checked inside the INSERT, avoiding read/write races.
+    const result = await run(db, `INSERT INTO sessions (token_hash, room_id, client_id, session_id, name, kind, joined_at, last_seen)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM rooms WHERE id = ?)
+      AND ((SELECT COUNT(*) FROM sessions WHERE room_id = ? AND kind = ? AND last_seen > ?) < ?
+      OR EXISTS(SELECT 1 FROM sessions WHERE room_id = ? AND client_id = ? AND kind = ?))
+      ON CONFLICT(room_id, client_id, kind) DO UPDATE SET token_hash = excluded.token_hash, session_id = excluded.session_id, name = excluded.name, last_seen = excluded.last_seen`,
+      tokenHash, id, input.clientId, String(input.sessionId || '').slice(0, 64), cleanName(input.name) || '匿名', kind, now, now, id, id, kind, now - LEASE_MS, kind === 'web' ? ROOM_CAPACITY : 3, id, input.clientId, kind);
+    if (!result.meta.changes) fail(kind === 'web' ? 'room_full' : 'agent_limit', 409);
+    await run(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id);
+    // Agent replay begins at the current cursor; old fetch requests must not run again.
+    const snapshot = await state(db, room);
+    return json({ ok: true, token, ...snapshot });
+  }
+  const session = await sessionFor(db, request, id);
+  if (action === 'poll' && request.method === 'GET') {
+    const after = Number(url.searchParams.get('after') || 0);
+    if (!Number.isSafeInteger(after) || after < 0) fail('bad_cursor');
+    const now = Date.now();
+    // Refresh leases every 20 seconds, instead of writing on every poll.
+    if (session.last_seen < now - 20_000) await db.batch([
+      statement(db, 'UPDATE sessions SET last_seen = ? WHERE token_hash = ?', now, session.token_hash),
+      statement(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id),
+    ]);
+    return json(await state(db, room, after));
+  }
+  if (action === 'messages' && request.method === 'POST') {
+    const e = validateEnvelope(await body(request), id, session.client_id);
+    const now = Date.now();
+    await db.batch([
+      statement(db, `INSERT OR IGNORE INTO envelopes (room_id, sender_id, client_seq, nonce, ciphertext, server_time)
+        SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM rooms WHERE id = ?)`, id, e.senderId, e.clientSeq, e.nonce, e.ciphertext, now, id),
+      statement(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id),
+      statement(db, 'DELETE FROM envelopes WHERE room_id = ? AND seq < COALESCE((SELECT seq FROM envelopes WHERE room_id = ? ORDER BY seq DESC LIMIT 1 OFFSET ?), 0)', id, id, ENVELOPE_LOG_LIMIT - 1),
+    ]);
+    return json({ ok: true });
+  }
+  if (action === 'agent-token' && request.method === 'POST') {
+    if (session.kind !== 'web') fail('forbidden', 403);
+    const token = random(24);
+    await db.batch([
+      statement(db, 'DELETE FROM agent_tokens WHERE room_id = ? AND (expires_at < ? OR token_hash NOT IN (SELECT token_hash FROM agent_tokens WHERE room_id = ? ORDER BY expires_at DESC LIMIT 19))', id, Date.now(), id),
+      statement(db, 'INSERT INTO agent_tokens (token_hash, room_id, expires_at) VALUES (?, ?, ?)', await hash(token), id, Date.now() + 24 * 60 * 60_000),
+    ]);
+    return json({ ok: true, token });
+  }
+  if (action === 'leave' && request.method === 'POST') {
+    await run(db, 'DELETE FROM sessions WHERE token_hash = ?', session.token_hash);
+    return json({ ok: true });
+  }
+  fail('method_not_allowed', 405);
+}
+
+export default {
+  async fetch(request, env) {
+    try { return await api(request, env); }
+    catch (error) {
+      if (!error.status) console.error('WatchTogether API failure', error.message);
+      return json({ error: error.status ? error.message : 'internal_error' }, error.status || 500);
+    }
+  },
+};

@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const source = path.join(root, 'packages/shared/src/crypto.js');
+const target = path.join(root, 'apps/extension/src/crypto.js');
+
+fs.copyFileSync(source, target);
+fs.copyFileSync(path.join(root, 'packages/shared/src/polling.js'), path.join(root, 'apps/extension/src/polling.js'));
+console.log(`[sync] ${path.relative(root, source)} -> ${path.relative(root, target)}`);
