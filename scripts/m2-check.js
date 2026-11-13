@@ -109,7 +109,7 @@ globalThis.chrome = {
         // The duplicate alice item proves search replies are deduped.
         callback({
           ok: true,
-          items: [...rawFeed.items, rawFeed.items[1]],
+          items: [...rawFeed.items, rawFeed.items[1], { ...rawTweet, id: '2111111111111111114' }],
           cursor: 'SEARCH-1',
         });
         return;
@@ -331,7 +331,8 @@ async function main() {
   assert(feedEvent.items.length === 2, `expected 2 usable items, got ${feedEvent.items.length}`);
   assert(feedEvent.rawCount === rawFeed.items.length, 'rawCount mismatch');
 
-  const [alice, bob] = feedEvent.items;
+  const alice = feedEvent.items.find(item => item.handle === 'alice');
+  const bob = feedEvent.items.find(item => item.handle === 'bob');
   assert(alice.id === '2111111111111111111', 'alice item order/id wrong');
   assert(alice.handle === 'alice', 'handle sanitization failed');
   assert(alice.variants.length === 2, 'non-twimg variant was not filtered');
@@ -368,14 +369,15 @@ async function main() {
   assert(searchEvent.query === 'cats', 'search query was not trimmed');
   assert(searchEvent.insertAfterId === alice.id, 'search anchor mismatch');
   assert(searchEvent.autoPlay === true, 'search autoplay flag mismatch');
-  assert(searchEvent.items.length === 3, `expected 3 deduped search items, got ${searchEvent.items.length}`);
-  assert(searchEvent.rawCount === rawFeed.items.length + 1, 'search rawCount mismatch');
+  assert(searchEvent.items.length === 1, `expected only 1 unseen search item, got ${searchEvent.items.length}`);
+  assert(searchEvent.items[0].id === '2111111111111111114', 'search repeated a previously recommended item');
+  assert(searchEvent.rawCount === rawFeed.items.length + 2, 'search rawCount mismatch');
   assert(searchEvent.cursor === 'SEARCH-1', 'search cursor mismatch');
 
   await new Promise((resolve) => setTimeout(resolve, 50));
   const searchStatus = store.get('wtAgentStatus');
   assert(searchStatus?.lastSearchQuery === 'cats', 'search status query missing');
-  assert(searchStatus?.lastSearchCount === 3, 'search status count missing');
+  assert(searchStatus?.lastSearchCount === 1, 'search status count missing');
   assert(searchStatus?.lastSearchError === '', 'successful search should clear lastSearchError');
   console.log('[ok] keyword search sanitized, deduped, and relayed with placement');
 

@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
-import { autoFeedKey, editQueue, insertNext, insertQueue } from '../apps/web/src/queue.js';
+import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from '../apps/web/src/queue.js';
 
 const item = (id) => ({ id, handle: id });
 const ids = (list) => list.map((entry) => entry.id);
+const advanced = selectQueueItem(['old', 'next', 'later'].map(item), 1, 'old');
+assert.deepEqual(ids(advanced.items), ['next', 'later']);
+assert.equal(advanced.index, 0);
+const jumped = selectQueueItem(['old', 'skipped', 'target'].map(item), 2, 'old');
+assert.deepEqual(ids(jumped.items), ['skipped', 'target']);
+assert.equal(jumped.index, 1);
+assert.deepEqual(ids(selectQueueItem(['current', 'next'].map(item), 0, 'current').items), ['current', 'next']);
+console.log('[ok] advancing removes the played item while preserving skipped, unplayed items');
 
 const original = ['played', 'current', 'old-next', 'existing', 'tail'].map(item);
 const priority = insertNext(original, ['existing', 'new', 'current', 'new'].map(item), 'current');

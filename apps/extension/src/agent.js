@@ -1,5 +1,6 @@
 import { createCipher, randomId } from './crypto.js';
 import { PollingAgent } from './polling.js';
+import { discover } from './discovery.js';
 import { resolveTweet } from './syndication.js';
 import { fetchRelatedFromTab, fetchTweetFromTab, searchVideosFromTab } from './feed.js';
 
@@ -8,7 +9,6 @@ const SEQ_KEY = 'wtAgentSeq';
 const SENDER_KEY = 'wtAgentSenderId';
 const STATUS_KEY = 'wtAgentStatus';
 const FATAL_CODES = new Set([4003, 4004, 4005]);
-const MAX_FEED_ITEMS = 12;
 
 let cfg = null;
 let ws = null;
@@ -17,6 +17,22 @@ let clientSeq = 0;
 let senderId = '';
 let reconnectTimer = null;
 let pingTimer = null;
+let discoveryChain = Promise.resolve();
+
+async function discoverForRoom(event, stream, fetchPage, seedId = '') {
+  const key = `wtDiscovery:${cfg.roomId}`;
+  const stored = await chrome.storage.session.get(key);
+  const state = stored[key] || {};
+  const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
+    .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id)).slice(-1500);
+  const explicitCursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
+  const result = await discover({ fetchPage, convert: toFeedItem, history: state,
+    excludeIds, seedId, cursor: explicitCursor || state.cursors?.[stream] || '' });
+  const cursors = { ...state.cursors, [stream]: result.cursor };
+  const boundedCursors = Object.fromEntries(Object.entries(cursors).slice(-50));
+  await chrome.storage.session.set({ [key]: { ...result.history, cursors: boundedCursors } });
+  return result;
+}
 
 function deriveAgentUrl(serverUrl) {
   const url = new URL(serverUrl);
@@ -308,7 +324,6 @@ async function handleFeed(event) {
   const seedHandle = String(event.seedHandle || '')
     .replace(/[^A-Za-z0-9_]/g, '')
     .slice(0, 30);
-  const cursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
   // Queue placement travels with the result so every client inserts the same
   // way. It is a tweet id, never free text.
   const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
@@ -317,16 +332,9 @@ async function handleFeed(event) {
   const autoPlay = Boolean(event.autoPlay);
 
   try {
-    const result = await fetchRelatedFromTab({ seedId, seedHandle, cursor });
-    const seen = new Set();
-    const items = [];
-    for (const raw of result.items) {
-      const item = toFeedItem(raw);
-      if (!item || seen.has(item.id) || item.id === seedId) continue;
-      seen.add(item.id);
-      items.push(item);
-      if (items.length >= MAX_FEED_ITEMS) break;
-    }
+    const result = await discoverForRoom(event, `feed:${seedId}`,
+      cursor => fetchRelatedFromTab({ seedId, seedHandle, cursor }), seedId);
+    const items = result.items;
 
     await reply({
       type: 'feed:items',
@@ -334,7 +342,7 @@ async function handleFeed(event) {
       seedId,
       seedHandle,
       items,
-      rawCount: result.items.length,
+      rawCount: result.rawCount,
       cursor: result.cursor || '',
       insertAfterId,
       autoPlay,
@@ -346,7 +354,7 @@ async function handleFeed(event) {
       lastFeedAt: Date.now(),
       lastFeedSeedId: seedId,
       lastFeedSeedHandle: seedHandle,
-      lastFeedRawCount: result.items.length,
+      lastFeedRawCount: result.rawCount,
       lastFeedCount: items.length,
       lastFeedHasCursor: Boolean(result.cursor),
       lastFeedError: '',
@@ -376,30 +384,22 @@ async function handleSearch(event) {
     return;
   }
 
-  const cursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
   const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
     ? String(event.insertAfterId)
     : '';
   const autoPlay = Boolean(event.autoPlay);
 
   try {
-    const result = await searchVideosFromTab({ query, cursor });
-    const seen = new Set();
-    const items = [];
-    for (const raw of result.items) {
-      const item = toFeedItem(raw);
-      if (!item || seen.has(item.id)) continue;
-      seen.add(item.id);
-      items.push(item);
-      if (items.length >= MAX_FEED_ITEMS) break;
-    }
+    const result = await discoverForRoom(event, `search:${query.toLowerCase()}`,
+      cursor => searchVideosFromTab({ query, cursor }));
+    const items = result.items;
 
     await reply({
       type: 'search:items',
       requestId,
       query,
       items,
-      rawCount: result.items.length,
+      rawCount: result.rawCount,
       cursor: result.cursor || '',
       insertAfterId,
       autoPlay,
@@ -410,7 +410,7 @@ async function handleSearch(event) {
       at: Date.now(),
       lastSearchAt: Date.now(),
       lastSearchQuery: query,
-      lastSearchRawCount: result.items.length,
+      lastSearchRawCount: result.rawCount,
       lastSearchCount: items.length,
       lastSearchError: '',
     });
@@ -445,11 +445,13 @@ async function onEnvelope(envelope) {
   // The web app emits `feed:request`; `agent:feed` is the older spelling and
   // remains accepted so previously paired pages keep working.
   if (event?.type === 'feed:request' || event?.type === 'agent:feed') {
-    await handleFeed(event);
+    discoveryChain = discoveryChain.then(() => handleFeed(event)).catch(() => {});
+    await discoveryChain;
     return;
   }
   if (event?.type === 'search:request') {
-    await handleSearch(event);
+    discoveryChain = discoveryChain.then(() => handleSearch(event)).catch(() => {});
+    await discoveryChain;
   }
 }
 

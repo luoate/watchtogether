@@ -5,6 +5,13 @@
 // simply not accepted.
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
 
+export function selectQueueItem(items, index, previousId) {
+  const item = items[index];
+  if (!item) return { items, index };
+  const next = previousId && previousId !== item.id ? items.filter(entry => entry.id !== previousId) : items;
+  return { items: next, index: next.findIndex(entry => entry.id === item.id) };
+}
+
 // Only one participant refills the shared queue. Include the current item and
 // tail in the key so a failed/empty batch can be tried again on the next video,
 // while renders and playback position updates cannot repeat the same request.

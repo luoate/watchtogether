@@ -11,7 +11,7 @@ import {
 } from '@wt/shared';
 import { createCipher } from './crypto.js';
 import { Icon } from './icons.jsx';
-import { autoFeedKey, editQueue, insertNext, insertQueue } from './queue.js';
+import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
 import { roomPositionMs } from './playback-clock.js';
 import { useTheme } from './theme.js';
 import './styles.css';
@@ -576,6 +576,7 @@ function Room({ roomId }) {
   const autoFeedSuppressedItemRef = useRef('');
   const discoveryRequestsRef = useRef(new Set());
   const ignoredDiscoveryRef = useRef(new Set());
+  const discoverySeenRef = useRef(new Set());
   const feedRequestIdRef = useRef('');
   const feedTriedRef = useRef(new Set());
   const feedReseedRef = useRef(0);
@@ -851,6 +852,7 @@ function Room({ roomId }) {
   }
 
   function showItem(items, index, options = {}) {
+    ({ items, index } = selectQueueItem(items, index, currentItemRef.current?.id));
     const item = items[index];
     if (!item) return;
     clearSeekTimers();
@@ -889,6 +891,7 @@ function Room({ roomId }) {
       paused: true,
       positionMs: Math.round((video.duration || video.currentTime || 0) * 1000),
     });
+    sendEvent({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: currentItemRef.current?.id || '' });
   }
 
   function takeNextFeedSeed() {
@@ -927,8 +930,10 @@ function Room({ roomId }) {
     if (seedItem) {
       feedSeedRef.current = { id: seedItem.id, handle: seedItem.handle || '' };
       feedCursorRef.current = '';
-    } else if (reset || !feedSeedRef.current) {
-      feedSeedRef.current = { id: current.id, handle: current.handle || '' };
+    } else if (reset || !feedSeedRef.current || !insertAfterId) {
+      const pool = queueRef.current.filter(item => !feedTriedRef.current.has(item.id));
+      const chosen = pool.length ? pool[Math.floor(Math.random() * pool.length)] : current;
+      feedSeedRef.current = { id: chosen.id, handle: chosen.handle || '' };
       feedCursorRef.current = '';
     }
     feedInsertAfterRef.current = String(insertAfterId || '');
@@ -943,6 +948,7 @@ function Room({ roomId }) {
       seedId: feedSeedRef.current.id,
       seedHandle: feedSeedRef.current.handle || '',
       cursor: feedCursorRef.current || '',
+      excludeIds: [...new Set([...discoverySeenRef.current, ...queueRef.current.map(item => item.id)])].slice(-1500),
       insertAfterId: feedInsertAfterRef.current,
       autoPlay: feedAutoPlayRef.current,
     });
@@ -955,11 +961,15 @@ function Room({ roomId }) {
       if (feedRequestIdRef.current !== requestId) return;
       feedRequestIdRef.current = '';
       feedPendingRef.current = false;
+      if (autoAdvanceRef.current) {
+        autoAdvanceRef.current = false;
+        stopAtEnd();
+      }
       setStatus(
-        '电脑端 20 秒内没有返回相关视频。请查看扩展弹窗的“相关视频/最近错误”，'
+        '电脑端 45 秒内没有返回相关视频。请查看扩展弹窗的“相关视频/最近错误”，'
         + '确认已登录 x.com 并刷新过该标签页，然后重试。',
       );
-    }, 20_000);
+    }, 45_000);
   }
 
   function clearSearchPending() {
@@ -1017,6 +1027,7 @@ function Room({ roomId }) {
       type: MSG.SEARCH_REQUEST,
       requestId,
       query: text,
+      excludeIds: [...new Set([...discoverySeenRef.current, ...queueRef.current.map(item => item.id)])].slice(-1500),
       insertAfterId: anchorId,
       autoPlay: Boolean(autoPlay),
     });
@@ -1029,10 +1040,10 @@ function Room({ roomId }) {
       searchRequestIdRef.current = '';
       setSearchBusy(false);
       setStatus(
-        '电脑端 20 秒内没有返回搜索结果。请确认 Chrome 里已登录 x.com，'
+        '电脑端 45 秒内没有返回搜索结果。请确认 Chrome 里已登录 x.com，'
         + '刷新该标签页后再试；扩展弹窗里有最近搜索错误。',
       );
-    }, 20_000);
+    }, 45_000);
   }
 
   function randomSearch() {
@@ -1124,6 +1135,16 @@ function Room({ roomId }) {
     } catch {
       setDecryptFailures((count) => count + 1);
       return;
+    }
+
+    if ([MSG.ITEM, MSG.QUEUE_ADD, MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) {
+      let stored = [];
+      try { stored = JSON.parse(sessionStorage.getItem(`wt:discovery:${roomId}`) || '[]'); } catch { /* Ignore damaged local history. */ }
+      const incoming = event.type === MSG.ITEM ? [event.item] : (Array.isArray(event.items) ? event.items : []);
+      const ids = new Set([...discoverySeenRef.current, ...(Array.isArray(stored) ? stored : [])]);
+      for (const item of incoming) if (/^\d{5,25}$/.test(String(item?.id || ''))) ids.add(item.id);
+      discoverySeenRef.current = new Set([...ids].slice(-1500));
+      try { sessionStorage.setItem(`wt:discovery:${roomId}`, JSON.stringify([...discoverySeenRef.current])); } catch { /* In-memory history remains available. */ }
     }
 
     if (event.type === MSG.CHAT) {
@@ -1318,7 +1339,7 @@ function Room({ roomId }) {
         const rawCount = Number(event.rawCount);
         const detail = rawCount === 0
           ? 'X 返回 0 条相关视频'
-          : 'X 返回的相关视频都不可播放';
+          : '这批相关视频没有新内容，可能已在本房间出现或不可播放';
         setStatus(
           `${detail}。可能已到末尾、X 的“显示敏感媒体”未开启，或遇到限流；`
           + '可点扩展图标查看“最近错误”。',
@@ -1393,7 +1414,7 @@ function Room({ roomId }) {
         const rawCount = Number(event.rawCount);
         setStatus(rawCount === 0
           ? `没有搜到“${query}”的视频。换个关键词，或确认 x.com 已登录`
-          : `“${query}”的结果里没有可播放的视频`);
+          : `“${query}”这批没有新视频，已过滤本房间出现过的内容；可换个关键词再试`);
         return;
       }
       const currentId = currentItemRef.current?.id || '';
@@ -2485,6 +2506,7 @@ function Room({ roomId }) {
                           paused: true,
                           positionMs: Math.round((video.duration || 0) * 1000),
                         });
+                        sendEvent({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: currentItemRef.current?.id || '' });
                       }
                     }}
                     onTimeUpdate={(event) => {
