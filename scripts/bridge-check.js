@@ -1,6 +1,8 @@
 // Verifies the service-worker side of the x.com bridge without a real browser:
 // tab ranking, the ping handshake, and content-script re-injection after an
 // extension update. Uses the real apps/extension/src/feed.js.
+import fs from 'node:fs';
+import vm from 'node:vm';
 
 const state = {
   tabs: [],
@@ -189,6 +191,58 @@ state.actions.set(9, { ok: false, error: 'X rate limit reached. Wait a few minut
 {
   await expectError(() => searchVideosFromTab({ query: 'cats' }), /rate limit/);
   assert(state.injected.length === 0, 'GraphQL errors are not treated as bridge failures');
+}
+
+// 8. A tab can die after answering the ping. Try another known healthy tab.
+reset();
+state.tabs = [{ id: 10, active: true }, { id: 11 }];
+healthy(10);
+healthy(11);
+state.injectFails = true;
+state.actions.set(11, { ok: true, items: [{ id: 'fallback' }], cursor: '' });
+{
+  const result = await searchVideosFromTab({ query: 'cats' });
+  assert(result.items[0].id === 'fallback', 'another healthy tab handles a dead action channel');
+}
+
+// 9. A pong after injection is insufficient when search is still missing.
+reset();
+state.tabs = [{ id: 12, active: true }, { id: 13 }];
+state.onInject = tabId => {
+  healthy(tabId, { search: tabId === 13 });
+  if (tabId === 13) state.actions.set(tabId, { ok: true, items: [{ id: 'capable' }], cursor: '' });
+};
+{
+  const result = await searchVideosFromTab({ query: 'cats' });
+  assert(result.items[0].id === 'capable', 'post-injection capability is checked');
+  assert(state.injected.join(',') === '12,13', 'repair continues to the second candidate');
+}
+
+// Exercise the real content script, rather than mocking its injection result.
+{
+  const listeners = new Set();
+  const apiCalls = [];
+  const context = vm.createContext({ chrome: { runtime: { onMessage: {
+    addListener: listener => listeners.add(listener),
+    removeListener: listener => listeners.delete(listener),
+  } } }, XRF_API: {
+    async searchVideos(query, cursor) { apiCalls.push([query, cursor]); return { items: [{ id: 'video' }], cursor: 'next' }; },
+    async relatedVideos() { return { items: [], cursor: '' }; },
+    async tweet() { return {}; },
+  } });
+  const source = fs.readFileSync('apps/extension/content/feed.js', 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext(source, context);
+  assert(listeners.size === 1, 'real re-injection removes the previous listener');
+  const send = message => new Promise(resolve => [...listeners][0](message, {}, resolve));
+  const pong = await send({ type: 'wt-ping' });
+  assert(pong.bridgeVersion === 2 && pong.hasSearch, 'real content script advertises search');
+  const result = await send({ type: 'wt-search', query: '  cats\n videos  ', cursor: 'page2' });
+  assert(result.ok && result.items[0].id === 'video', 'real search handler returns results');
+  assert(apiCalls[0][0] === 'cats  videos' && apiCalls[0][1] === 'page2', 'real bridge sanitizes and forwards query/cursor');
+  delete context.XRF_API.searchVideos;
+  const missing = await send({ type: 'wt-search', query: 'cats' });
+  assert(!missing.ok && /所需能力/.test(missing.error), 'missing capability returns an actionable response');
 }
 
 console.log(`bridge-check: ${passed} assertions passed`);

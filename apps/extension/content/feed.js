@@ -23,13 +23,17 @@
     }
   }
 
-  function apiOrError(sendResponse) {
+  function apiOrError(sendResponse, method) {
     const api = globalThis.XRF_API;
     if (!api) {
       sendResponseSafe(sendResponse, {
         ok: false,
         error: 'x.com 页面脚本尚未加载，请刷新这个 x.com 标签页后再试',
       });
+      return null;
+    }
+    if (typeof api[method] !== 'function') {
+      sendResponseSafe(sendResponse, { ok: false, error: 'x.com 页面脚本尚未加载所需能力，请重新注入或刷新标签页' });
       return null;
     }
     return api;
@@ -52,7 +56,7 @@
     }
 
     if (message?.type === 'wt-tweet') {
-      const api = apiOrError(sendResponse);
+      const api = apiOrError(sendResponse, 'tweet');
       if (!api?.tweet) return false;
 
       const tweetId = String(message.tweetId || '');
@@ -82,7 +86,7 @@
     }
 
     if (message?.type === 'wt-search') {
-      const api = apiOrError(sendResponse);
+      const api = apiOrError(sendResponse, 'searchVideos');
       if (!api?.searchVideos) return false;
 
       const query = String(message.query || '')
@@ -114,7 +118,7 @@
 
     if (message?.type !== 'wt-feed') return false;
 
-    const api = apiOrError(sendResponse);
+    const api = apiOrError(sendResponse, 'relatedVideos');
     if (!api?.relatedVideos) return false;
 
     const seedId = String(message.seedId || '');
