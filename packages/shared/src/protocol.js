@@ -40,6 +40,41 @@ export function cleanName(value) {
   return String(value || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32);
 }
 
+// ---------------------------------------------------------------------------
+// Accounts
+//
+// There are no passwords: a username identifies a seat and a display name, not
+// a security boundary. Anyone can sign in as any username. Private room
+// messages stay protected by the room key in the URL fragment, which the
+// server never sees. The preset computer account is the only account allowed
+// to pair the Chrome extension and act as a room's resolver.
+// ---------------------------------------------------------------------------
+export const COMPUTER_USERNAME = 'computer';
+export const COMPUTER_DISPLAY_NAME = '电脑';
+export const COMPUTER_USER_ID = 'u-computer';
+
+export function cleanUsername(value) {
+  return String(value || '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 20);
+}
+
+const USERNAME_PATTERN = /^[\p{L}\p{N}_-]{1,20}$/u;
+
+export function isValidUsername(value) {
+  return typeof value === 'string' && USERNAME_PATTERN.test(value);
+}
+
+// The preset account answers to both its login name and its display name, so
+// typing 电脑 on the computer also signs in to the same account.
+export function isComputerUsername(value) {
+  const name = cleanUsername(value).toLowerCase();
+  return name === COMPUTER_USERNAME || name === COMPUTER_DISPLAY_NAME.toLowerCase();
+}
+
+
 // Public rooms have no secret: the key is derived from the room ID so anyone
 // who knows the room number can decode the room. This is intentional (the
 // room is listed on the home page). It still goes through the same AEAD path,

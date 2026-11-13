@@ -205,14 +205,32 @@ function waitForDecrypted(socket, cipher, predicate, timeoutMs = 25_000) {
 }
 
 async function main() {
+  const account = async (username) => {
+    const response = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username }),
+    });
+    assert(response.ok, `login ${username} returned ${response.status}`);
+    return response.json();
+  };
+  const owner = await account('m2-owner');
+  const viewer = await account('m2-viewer');
+  const computer = await account('computer');
+  assert(computer.user.isComputer, 'computer account flag missing');
+
+  const anonymousCreate = await fetch(`${BASE}/api/rooms`, { method: 'POST' });
+  assert(anonymousCreate.status === 401, `anonymous create returned ${anonymousCreate.status}`);
+
   // Public rooms: metadata is listed, content stays opaque, and the key is
   // derived from the room id so no secret link is needed.
   const publicCreated = await (await fetch(`${BASE}/api/rooms`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ visibility: 'public', name: '  周五\n夜场  ' }),
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+    body: JSON.stringify({ mode: 'public', name: '  周五\n夜场  ' }),
   })).json();
   assert(publicCreated.visibility === 'public', 'public room visibility not stored');
+  assert(publicCreated.mode === 'public', 'public room mode not stored');
   assert(publicCreated.name === '周五 夜场', `public room name not cleaned: ${publicCreated.name}`);
   const publicKey = publicRoomKey(publicCreated.roomId);
   assert(publicKey.length === 43, `public room key length ${publicKey.length}`);
@@ -273,8 +291,12 @@ async function main() {
   );
   console.log('[ok] owner can rename and destroy a room; other tokens are refused');
 
-  const created = await (await fetch(`${BASE}/api/rooms`, { method: 'POST' })).json();
+  const created = await (await fetch(`${BASE}/api/rooms`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${owner.token}` },
+  })).json();
   assert(created.visibility === 'private', 'default room should be private');
+  assert(created.mode === 'shared', 'default room should be shared');
   const afterPrivate = await (await fetch(`${BASE}/api/rooms/public`)).json();
   assert(
     !afterPrivate.rooms.some((room) => room.roomId === created.roomId),
@@ -295,7 +317,8 @@ async function main() {
     roomId: created.roomId,
     clientId,
     sessionId: randomId('s-'),
-    name: 'm2-feed-test',
+    name: computer.user.displayName,
+    sessionToken: computer.token,
   });
   await snapshot;
   assert(joined.ok, 'join failed');
@@ -470,6 +493,47 @@ async function main() {
     assert(envelope.seq > 0, 'server did not assign seq');
   }
   console.log('[ok] queue control envelopes relayed with server seq');
+
+  // A solo room is one viewer account plus the resolver. No second person can
+  // join even with the room id and key.
+  const soloCreated = await (await fetch(`${BASE}/api/rooms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+    body: JSON.stringify({ mode: 'solo' }),
+  })).json();
+  assert(soloCreated.mode === 'solo', 'solo mode not stored');
+  assert(soloCreated.visibility === 'private', 'solo room should not be public');
+  const soloInfo = await (await fetch(`${BASE}/api/rooms/${soloCreated.roomId}`)).json();
+  assert(soloInfo.mode === 'solo', 'solo room info lost mode');
+
+  const openClient = () => (process.env.SITES_MODE === '1'
+    ? pollingRoom(BASE)
+    : io(BASE, { transports: ['websocket'], reconnection: false }));
+  const soloSockets = [];
+  const joinSolo = async (user) => {
+    const soloSocket = openClient();
+    soloSockets.push(soloSocket);
+    await once(soloSocket, 'connect');
+    return emitAck(soloSocket, 'room:join', {
+      roomId: soloCreated.roomId,
+      clientId: randomId('solo-'),
+      sessionId: randomId('s-'),
+      name: user.user.displayName,
+      sessionToken: user.token,
+    });
+  };
+  const soloOwnerJoin = await joinSolo(owner);
+  assert(soloOwnerJoin.ok, `solo owner join: ${soloOwnerJoin.error}`);
+  const soloOtherJoin = await joinSolo(viewer);
+  assert(!soloOtherJoin.ok && soloOtherJoin.error === 'room_private',
+    `solo other join: ${soloOtherJoin.error}`);
+  const soloComputerJoin = await joinSolo(computer);
+  assert(soloComputerJoin.ok, `solo computer join: ${soloComputerJoin.error}`);
+  const soloState = await (await fetch(`${BASE}/api/rooms/${soloCreated.roomId}`)).json();
+  assert(soloState.participants.length === 2, 'solo room should hold the owner and the resolver');
+  assert(soloState.participants.filter(p => !p.isComputer).length === 1, 'solo room must have one viewer');
+  for (const soloSocket of soloSockets) soloSocket.disconnect();
+  console.log('[ok] solo room admits the owner and the resolver only');
 
   // Destroying a live room must notify its clients and remove the room record.
   const closedNotice = once(

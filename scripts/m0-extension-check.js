@@ -76,7 +76,19 @@ function emitAck(socket, event, payload, timeoutMs = 5000) {
 }
 
 async function main() {
-  const created = await (await fetch(`${BASE}/api/rooms`, { method: 'POST' })).json();
+  const loginResponse = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'computer' }),
+  });
+  assert(loginResponse.ok, `computer login HTTP ${loginResponse.status}`);
+  const computer = await loginResponse.json();
+  assert(computer.user.isComputer, 'computer account flag missing');
+
+  const created = await (await fetch(`${BASE}/api/rooms`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${computer.token}` },
+  })).json();
   const roomKey = generateRoomKey();
   const clientId = randomId('c-');
   const cipher = await createCipher(roomKey, created.roomId);
@@ -88,7 +100,8 @@ async function main() {
     roomId: created.roomId,
     clientId,
     sessionId: randomId('s-'),
-    name: 'extension-test',
+    name: computer.user.displayName,
+    sessionToken: computer.token,
   });
   await snapshot;
   assert(joinResult.ok, 'join failed');

@@ -1,0 +1,1 @@
+ALTER TABLE rooms ADD COLUMN mode TEXT NOT NULL DEFAULT 'shared';

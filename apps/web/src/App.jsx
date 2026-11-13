@@ -10,6 +10,7 @@ import {
   randomId,
 } from '@wt/shared';
 import { createCipher } from './crypto.js';
+import { clearAccount, currentAccount, login, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
 import { roomPositionMs } from './playback-clock.js';
@@ -221,17 +222,98 @@ function ThemeToggle({ theme, onToggle }) {
   );
 }
 
-function Home() {
+function LoginScreen({ onLogin }) {
+  const [username, setUsername] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [theme, toggleTheme] = useTheme();
+
+  async function submit(event, value) {
+    event?.preventDefault();
+    const name = String(value ?? username).trim();
+    if (!name) {
+      setError('请输入用户名');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const account = await login(SERVER_URL, name);
+      if (!account) throw new Error('登录失败');
+      onLogin(account);
+    } catch (err) {
+      setError(`登录失败：${err.message}`);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="gate">
+      <header className="entry-top">
+        <Brand />
+        <ThemeToggle theme={theme} onToggle={toggleTheme} />
+      </header>
+      <main className="gate-main">
+        <section className="gate-card" aria-labelledby="login-title">
+          <div>
+            <p className="eyebrow">WatchTogether</p>
+            <h1 id="login-title">输入用户名</h1>
+            <p className="panel-note">
+              不用密码。用户名用来标记房间和成员。
+              电脑端请用预设账号 <code>电脑</code> 登录，它负责解析 X 视频。
+            </p>
+          </div>
+          <form className="form-stack" onSubmit={submit}>
+            <label className="field">
+              <span>用户名</span>
+              <input
+                className="input"
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                placeholder="例如 小明"
+                maxLength={20}
+                autoComplete="username"
+                autoFocus
+              />
+            </label>
+            <button className="btn primary block" type="submit" disabled={busy}>
+              {busy ? '正在进入' : '进入'}
+              {busy ? null : <Icon name="arrow-right" size={17} />}
+            </button>
+          </form>
+          <button
+            type="button"
+            className="text-button login-alt"
+            disabled={busy}
+            onClick={(event) => submit(event, 'computer')}
+          >
+            <Icon name="monitor" size={15} />
+            这台设备是电脑端
+          </button>
+          {error ? <p className="error" role="alert">{error}</p> : null}
+          <p className="entry-note">
+            <Icon name="lock" size={14} />
+            用户名不设密码，任何人都能用同一个名字登录。房间内容仍由链接里的密钥保护。
+          </p>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+function Home({ account, onLogout }) {
   const [roomId, setRoomId] = useState('');
   const [roomKey, setRoomKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [isPublic, setIsPublic] = useState(false);
+  const [mode, setMode] = useState('shared');
   const [publicName, setPublicName] = useState('');
   const [publicRooms, setPublicRooms] = useState([]);
   const [publicError, setPublicError] = useState('');
   const [listVersion, setListVersion] = useState(0);
   const [theme, toggleTheme] = useTheme();
+  const isPublic = mode === 'public';
+  const user = account.user;
 
   useEffect(() => {
     let alive = true;
@@ -261,14 +343,18 @@ function Home() {
     try {
       const response = await fetch(`${SERVER_URL}/api/rooms`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          isPublic
-            ? { visibility: 'public', name: publicName.trim() }
-            : { visibility: 'private' },
-        ),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${account.token}`,
+        },
+        body: JSON.stringify({
+          mode,
+          ...(isPublic ? { name: publicName.trim() } : {}),
+        }),
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) {
+        throw new Error(response.status === 401 ? '登录已失效，请重新登录' : `HTTP ${response.status}`);
+      }
       const data = await response.json();
       // The owner token is the only proof of ownership. Keep it in this
       // browser so the room can be renamed or destroyed after a reload.
@@ -277,6 +363,9 @@ function Home() {
       }
       const key = isPublic ? publicRoomKey(data.roomId) : generateRoomKey();
       sessionStorage.setItem(`wt:key:${data.roomId}`, key);
+      // A solo room is reopened on the owner's own devices. Keeping the key in
+      // this browser avoids losing the room when a tab closes.
+      if (mode === 'solo') localStorage.setItem(`wt:solo-key:${data.roomId}`, key);
       location.href = isPublic
         ? `/r/${data.roomId}`
         : `/r/${data.roomId}#k=${key}`;
@@ -310,7 +399,16 @@ function Home() {
     <div className="entry">
       <header className="entry-top">
         <Brand />
-        <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        <div className="entry-account">
+          <span className="account-chip" title="当前账号">
+            {user.displayName}
+            {user.isComputer ? <small>电脑端</small> : null}
+          </span>
+          <button type="button" className="icon-button" onClick={onLogout} title="退出登录" aria-label="退出登录">
+            <Icon name="x" size={16} />
+          </button>
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </div>
       </header>
 
       <main className="entry-main">
@@ -322,29 +420,52 @@ function Home() {
             <span className="term">端到端加密</span>，视频直连 X CDN，不经过服务器。
           </p>
           <ol className="steps">
-            <li>创建房间，把邀请链接发给对方；公开房间不用密钥</li>
-            <li>电脑端连接扩展，粘贴链接，或用关键词、随机推荐找视频</li>
-            <li>手机打开链接加入，播放与进度保持同步</li>
+            <li>创建房间：私人房间只有你，电脑端负责视频队列</li>
+            <li>电脑端用预设账号登录，连接扩展，粘贴链接或搜索视频</li>
+            <li>一起看时把链接发给对方，播放与进度保持同步</li>
           </ol>
         </section>
 
         <section className="entry-card" aria-labelledby="entry-card-title">
           <div className="entry-card-head">
             <h2 id="entry-card-title">进入放映</h2>
-            <span className="meta">{isPublic ? '公开房间' : '端到端加密'}</span>
+            <span className="meta">
+              {isPublic ? '公开房间' : mode === 'solo' ? '单人 · 不同步' : '端到端加密'}
+            </span>
           </div>
 
-          <label className="check-row">
-            <input
-              type="checkbox"
-              checked={isPublic}
-              onChange={(event) => setIsPublic(event.target.checked)}
-            />
-            <span className="check-copy">
+          <div className="mode-picker" role="radiogroup" aria-label="房间类型">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === 'solo'}
+              className={`mode-option ${mode === 'solo' ? 'selected' : ''}`}
+              onClick={() => setMode('solo')}
+            >
+              <strong>私人房间</strong>
+              <small>只有你，不同步；电脑端提供视频队列</small>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === 'shared'}
+              className={`mode-option ${mode === 'shared' ? 'selected' : ''}`}
+              onClick={() => setMode('shared')}
+            >
+              <strong>一起看</strong>
+              <small>凭邀请链接加入，最多 {ROOM_CAPACITY} 人同步</small>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={isPublic}
+              className={`mode-option ${isPublic ? 'selected' : ''}`}
+              onClick={() => setMode('public')}
+            >
               <strong>公开房间</strong>
-              <small>列在主页，凭房间号加入，不用密钥 · 内容不保密</small>
-            </span>
-          </label>
+              <small>列在主页，凭房间号加入 · 内容不保密</small>
+            </button>
+          </div>
 
           {isPublic ? (
             <label className="field">
@@ -359,8 +480,15 @@ function Home() {
             </label>
           ) : null}
 
+          {mode === 'solo' ? (
+            <p className="entry-note">
+              <Icon name="monitor" size={14} />
+              创建后把房间链接在电脑上用「电脑」账号打开，电脑端就会接管视频队列。
+            </p>
+          ) : null}
+
           <button className="btn primary block" onClick={createRoom} disabled={busy}>
-            {busy ? '正在创建' : isPublic ? '创建公开房间' : '创建私人房间'}
+            {busy ? '正在创建' : isPublic ? '创建公开房间' : mode === 'solo' ? '创建私人房间' : '创建房间'}
             {busy ? null : <Icon name="arrow-right" size={17} />}
           </button>
 
@@ -466,11 +594,18 @@ function Home() {
   );
 }
 
-function Room({ roomId }) {
+function Room({ roomId, account, onLogout }) {
+  const user = account.user;
+  // The preset computer account is the resolver; every other account watches.
+  const role = user.isComputer ? 'host' : 'viewer';
+  const name = user.displayName;
   const [roomKey, setRoomKey] = useState(() => {
     const fromHash = keyFromHash();
     if (fromHash) sessionStorage.setItem(`wt:key:${roomId}`, fromHash);
-    return fromHash || sessionStorage.getItem(`wt:key:${roomId}`) || '';
+    return fromHash
+      || sessionStorage.getItem(`wt:key:${roomId}`)
+      || localStorage.getItem(`wt:solo-key:${roomId}`)
+      || '';
   });
   const [manualKey, setManualKey] = useState('');
   const [keyReady, setKeyReady] = useState(false);
@@ -479,12 +614,6 @@ function Room({ roomId }) {
   const [roomInfoState, setRoomInfoState] = useState('loading');
   const [roomInfoRetry, setRoomInfoRetry] = useState(0);
 
-  const [name, setName] = useState(() => sessionStorage.getItem('wt:name') || '');
-  const [role, setRole] = useState(() => {
-    const stored = localStorage.getItem('wt:role');
-    if (stored === 'host' || stored === 'viewer') return stored;
-    return window.matchMedia('(pointer: coarse)').matches ? 'viewer' : 'host';
-  });
   const [joined, setJoined] = useState(false);
   const [hostPlayback, setHostPlayback] = useState(() => localStorage.getItem('wt:hostPlayback') !== 'off');
   const localPlaybackEnabled = role !== 'host' || hostPlayback;
@@ -533,6 +662,16 @@ function Room({ roomId }) {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [theater, setTheater] = useState(false);
   const isPublicRoom = roomInfo?.visibility === 'public';
+  const isSoloRoom = roomInfo?.mode === 'solo';
+  // The resolver is a participant on the wire but not a person in the room.
+  // Deduplicate the owner's own devices by account, not by tab.
+  const viewers = new Map();
+  for (const participant of participants) {
+    if (participant.isComputer) continue;
+    viewers.set(participant.userId || participant.clientId, participant);
+  }
+  const people = [...viewers.values()];
+  const capacity = isSoloRoom ? 1 : ROOM_CAPACITY;
 
   const [ownerToken, setOwnerToken] = useState(
     () => localStorage.getItem(`wt:owner:${roomId}`) || '',
@@ -1480,17 +1619,10 @@ function Room({ roomId }) {
   }
 
   function joinRoom() {
-    const clean = name.trim().slice(0, 32);
-    if (!clean) {
-      setStatus('请输入昵称');
-      return;
-    }
     if (!cipherRef.current) {
       setStatus('房间密钥尚未准备好');
       return;
     }
-    sessionStorage.setItem('wt:name', clean);
-    localStorage.setItem('wt:role', role);
 
     socketRef.current?.disconnect();
     const socket = roomConnection(SERVER_URL, {
@@ -1508,11 +1640,17 @@ function Room({ roomId }) {
           roomId,
           clientId: clientIdRef.current,
           sessionId: sessionIdRef.current,
-          name: clean,
+          name,
+          sessionToken: account.token,
         },
         (response) => {
           if (!response?.ok) {
-            setStatus(`加入失败：${response?.error || 'unknown'}`);
+            const messages = {
+              auth_required: '登录已失效，请重新登录',
+              room_private: '这是单人房间，只有创建者可以进入',
+              room_full: '房间已满',
+            };
+            setStatus(`加入失败：${messages[response?.error] || response?.error || 'unknown'}`);
             socket.disconnect();
           }
         },
@@ -2033,10 +2171,10 @@ function Room({ roomId }) {
       try {
         await navigator.share({
           title: 'WatchTogether',
-          text: isPublicRoom ? '一起看 X 视频（公开房间）' : '一起看 X 视频',
+          text: isPublicRoom ? '一起看 X 视频（公开房间）' : isSoloRoom ? 'WatchTogether 私人房间' : '一起看 X 视频',
           url,
         });
-        setStatus('邀请已分享');
+        setStatus('链接已分享');
         return;
       } catch (err) {
         if (err?.name === 'AbortError') return;
@@ -2046,18 +2184,12 @@ function Room({ roomId }) {
       await navigator.clipboard.writeText(url);
       setStatus(isPublicRoom
         ? '公开房间链接已复制，任何拿到链接的人都能加入。'
-        : '邀请链接已复制。链接里包含房间密钥，只发给一起看的人。');
+        : isSoloRoom
+          ? '房间链接已复制。在电脑上用「电脑」账号打开，解析端就能接入这个房间。'
+          : '邀请链接已复制。链接里包含房间密钥，只发给一起看的人。');
     } catch {
       setStatus(`复制失败，请手动复制：${url}`);
     }
-  }
-
-  function changeRole() {
-    const next = role === 'host' ? 'viewer' : 'host';
-    setRole(next);
-    roleRef.current = next;
-    localStorage.setItem('wt:role', next);
-    setStatus(next === 'host' ? '已切换为电脑端' : '已切换为观看端');
   }
 
   function changeHostPlayback(enabled) {
@@ -2275,7 +2407,7 @@ function Room({ roomId }) {
           <section className="gate-card" aria-labelledby="join-title">
             <div>
               <p className="eyebrow">
-                {isPublicRoom ? '公开房间' : '房间'} {roomId}
+                {isPublicRoom ? '公开房间' : isSoloRoom ? '单人房间' : '房间'} {roomId}
               </p>
               <h1 id="join-title">
                 {isPublicRoom && roomInfo?.name ? roomInfo.name : '加入放映'}
@@ -2283,8 +2415,18 @@ function Room({ roomId }) {
               <p className="panel-note">
                 {isPublicRoom
                   ? '不需要密码。密钥由房间号推导，任何拿到房间号的人都能解码。'
-                  : `${ROOM_CAPACITY} 人以内 · 端到端加密 · 视频直连 X CDN`}
+                  : isSoloRoom
+                    ? '只有你能进入。电脑端负责解析视频和队列，不参与人数。'
+                    : `${ROOM_CAPACITY} 人以内 · 端到端加密 · 视频直连 X CDN`}
               </p>
+            </div>
+
+            <div className="gate-account">
+              <span className="account-chip">
+                {user.displayName}
+                {user.isComputer ? <small>电脑端</small> : null}
+              </span>
+              <button type="button" className="text-button" onClick={onLogout}>换个账号</button>
             </div>
 
             {keyError ? <p className="error" role="alert">{keyError}</p> : null}
@@ -2296,49 +2438,6 @@ function Room({ roomId }) {
                 joinRoom();
               }}
             >
-              <label className="field">
-                <span>昵称</span>
-                <input
-                  className="input"
-                  value={name}
-                  onChange={(event) => setName(event.target.value)}
-                  placeholder="例如 小明"
-                  maxLength={32}
-                />
-              </label>
-
-              <fieldset className="role-picker">
-                <legend>这台设备做什么</legend>
-                <label className={`role-option ${role === 'host' ? 'selected' : ''}`}>
-                  <input
-                    type="radio"
-                    name="role"
-                    value="host"
-                    checked={role === 'host'}
-                    onChange={() => setRole('host')}
-                  />
-                  <span className="role-icon"><Icon name="monitor" size={18} /></span>
-                  <span className="role-copy">
-                    <strong>电脑端</strong>
-                    <small>连接 Chrome 扩展，负责解析 X 视频和推荐流</small>
-                  </span>
-                </label>
-                <label className={`role-option ${role === 'viewer' ? 'selected' : ''}`}>
-                  <input
-                    type="radio"
-                    name="role"
-                    value="viewer"
-                    checked={role === 'viewer'}
-                    onChange={() => setRole('viewer')}
-                  />
-                  <span className="role-icon"><Icon name="smartphone" size={18} /></span>
-                  <span className="role-copy">
-                    <strong>观看端</strong>
-                    <small>不用安装扩展；可以粘贴链接交给电脑端解析</small>
-                  </span>
-                </label>
-              </fieldset>
-
               <button className="btn primary block" type="submit" disabled={!keyReady}>
                 {keyReady ? '加入房间' : '正在准备密钥'}
               </button>
@@ -2422,9 +2521,12 @@ function Room({ roomId }) {
               公开
             </span>
           ) : null}
-          <span className="presence" title={`${participants.length} / ${ROOM_CAPACITY} 人`}>
+          {isSoloRoom ? (
+            <span className="room-badge" title="单人房间，只有创建者能进入">单人</span>
+          ) : null}
+          <span className="presence" title={`${people.length} / ${capacity} 人`}>
             <Icon name="users" size={14} />
-            <span>{participants.length}/{ROOM_CAPACITY}</span>
+            <span>{people.length}/{capacity}</span>
           </span>
         </div>
         <div className="topbar-right">
@@ -2440,9 +2542,23 @@ function Room({ roomId }) {
             type="button"
             className="btn secondary invite-button"
             onClick={copyInvite}
+            title={isSoloRoom ? '复制链接，在电脑上用「电脑」账号打开' : '复制邀请链接'}
           >
             <Icon name="link" size={16} />
-            <span>邀请</span>
+            <span>{isSoloRoom ? '电脑端链接' : '邀请'}</span>
+          </button>
+          <span className="account-chip topbar-account" title="当前账号">
+            {user.displayName}
+            {user.isComputer ? <small>电脑端</small> : null}
+          </span>
+          <button
+            type="button"
+            className="icon-button"
+            onClick={onLogout}
+            title="退出登录"
+            aria-label="退出登录"
+          >
+            <Icon name="x" size={16} />
           </button>
           <ThemeToggle theme={theme} onToggle={toggleTheme} />
         </div>
@@ -2900,11 +3016,6 @@ function Room({ roomId }) {
                 </button>
               </div>
             </details>
-
-            <button type="button" className="text-button role-switch" onClick={changeRole}>
-              <Icon name={role === 'host' ? 'smartphone' : 'monitor'} size={15} />
-              {role === 'host' ? '切换为观看端' : '切换为电脑端'}
-            </button>
           </section>
 
           <section className="panel" aria-labelledby="discover-title">
@@ -3119,7 +3230,46 @@ function Room({ roomId }) {
 }
 
 export default function App() {
+  const [account, setAccount] = useState(() => currentAccount());
+  const [checking, setChecking] = useState(() => Boolean(currentAccount()?.token));
+
+  useEffect(() => {
+    const stored = currentAccount();
+    if (!stored) return undefined;
+    let alive = true;
+    verifyAccount(SERVER_URL, stored.token).then((verified) => {
+      if (!alive) return;
+      if (verified === null) {
+        clearAccount();
+        setAccount(null);
+      } else if (verified) {
+        saveAccount(verified);
+        setAccount(verified);
+      }
+      setChecking(false);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  function logout() {
+    clearAccount();
+    setAccount(null);
+  }
+
+  if (checking) {
+    return (
+      <div className="gate">
+        <main className="gate-main">
+          <p className="panel-note">正在恢复登录…</p>
+        </main>
+      </div>
+    );
+  }
+  if (!account) return <LoginScreen onLogin={setAccount} />;
+
   const roomId = roomIdFromPath();
-  if (!roomId) return <Home />;
-  return <Room roomId={roomId} />;
+  if (!roomId) return <Home account={account} onLogout={logout} />;
+  return <Room roomId={roomId} account={account} onLogout={logout} />;
 }

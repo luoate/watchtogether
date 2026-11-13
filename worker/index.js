@@ -1,4 +1,6 @@
-import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES, cleanName, isValidClientId } from '../packages/shared/src/protocol.js';
+import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES, cleanName, isValidClientId,
+  COMPUTER_DISPLAY_NAME, COMPUTER_USER_ID, COMPUTER_USERNAME, cleanUsername, isComputerUsername, isValidUsername,
+} from '../packages/shared/src/protocol.js';
 
 const LEASE_MS = 90_000;
 const ROOM_IDLE_MS = 10 * 60_000;
@@ -59,15 +61,50 @@ async function sessionFor(db, request, roomId) {
   return session;
 }
 
+// Username-only accounts. The token is a bearer credential issued by
+// /api/auth/login; no password exists by design.
+const ACCOUNT_COLUMNS = 'u.id, u.username, u.display_name AS displayName, u.is_computer AS isComputer';
+const accountJson = row => ({
+  id: row.id,
+  username: row.username,
+  displayName: row.displayName,
+  isComputer: Boolean(row.isComputer),
+});
+
+async function userForAccountToken(db, value) {
+  const token = String(value || '');
+  if (!token || token.length > 100) return null;
+  return first(db,
+    `SELECT ${ACCOUNT_COLUMNS} FROM account_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?`,
+    await hash(token));
+}
+
+async function accountFor(db, request) {
+  const header = (request.headers.get('authorization') || '').replace(/^Bearer /, '');
+  return userForAccountToken(db, header);
+}
+
+async function requireAccount(db, request) {
+  const user = await accountFor(db, request);
+  if (!user) fail('auth_required', 401);
+  return user;
+}
+
+async function ensureComputerUser(db, now) {
+  await run(db, 'INSERT OR IGNORE INTO users (id, username, username_key, display_name, is_computer, created_at) VALUES (?, ?, ?, ?, 1, ?)',
+    COMPUTER_USER_ID, COMPUTER_USERNAME, COMPUTER_USERNAME, COMPUTER_DISPLAY_NAME, now);
+  return first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.id = ?`, COMPUTER_USER_ID);
+}
+
 async function state(db, room, after = 0) {
   const cutoff = Date.now() - LEASE_MS;
   const [people, agents, envelopes] = await db.batch([
-    statement(db, "SELECT client_id AS clientId, session_id AS sessionId, name, joined_at AS joinedAt FROM sessions WHERE room_id = ? AND kind = 'web' AND last_seen > ? ORDER BY joined_at", room.id, cutoff),
+    statement(db, "SELECT client_id AS clientId, session_id AS sessionId, name, user_id AS userId, username, is_computer AS isComputer, joined_at AS joinedAt FROM sessions WHERE room_id = ? AND kind = 'web' AND last_seen > ? ORDER BY joined_at", room.id, cutoff),
     statement(db, "SELECT COUNT(*) AS count FROM sessions WHERE room_id = ? AND kind = 'agent' AND last_seen > ?", room.id, cutoff),
     statement(db, 'SELECT seq, sender_id AS senderId, client_seq AS clientSeq, nonce, ciphertext, server_time AS serverTime FROM (SELECT * FROM envelopes WHERE room_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq', room.id, after, ENVELOPE_LOG_LIMIT),
   ]);
   return {
-    roomId: room.id, participants: people.results, capacity: ROOM_CAPACITY,
+    roomId: room.id, participants: people.results.map(p => ({ ...p, isComputer: Boolean(p.isComputer) })), capacity: ROOM_CAPACITY,
     agentConnected: agents.results[0].count > 0, serverTime: Date.now(),
     envelopes: envelopes.results.map(e => ({ v: 1, roomId: room.id, ...e })),
   };
@@ -83,9 +120,38 @@ export async function api(request, env) {
   const db = env.DB;
   if (!db) fail('database_unavailable', 503);
 
-  if (path === '/api/rooms' && request.method === 'POST') {
+  if (path === '/api/auth/login' && request.method === 'POST') {
     const input = await body(request);
-    const visibility = input.visibility === 'public' ? 'public' : 'private';
+    const username = cleanUsername(input.username);
+    if (!isValidUsername(username)) fail('bad_username');
+    const now = Date.now();
+    let user;
+    if (isComputerUsername(username)) {
+      user = await ensureComputerUser(db, now);
+    } else {
+      const usernameKey = username.toLowerCase();
+      user = await first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.username_key = ?`, usernameKey);
+      if (!user) {
+        await run(db, 'INSERT OR IGNORE INTO users (id, username, username_key, display_name, is_computer, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+          `u-${random(9)}`, username, usernameKey, username, now);
+        user = await first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.username_key = ?`, usernameKey);
+      }
+    }
+    if (!user) fail('account_unavailable', 503);
+    const token = random(24);
+    await run(db, 'INSERT INTO account_tokens (token_hash, user_id, created_at) VALUES (?, ?, ?)', await hash(token), user.id, now);
+    return json({ user: accountJson(user), token });
+  }
+  if (path === '/api/auth/me' && request.method === 'GET') {
+    const user = await requireAccount(db, request);
+    return json({ user: accountJson(user) });
+  }
+
+  if (path === '/api/rooms' && request.method === 'POST') {
+    const user = await requireAccount(db, request);
+    const input = await body(request);
+    const mode = input.mode === 'solo' ? 'solo' : (input.mode === 'public' || input.visibility === 'public') ? 'public' : 'shared';
+    const visibility = mode === 'public' ? 'public' : 'private';
     const name = visibility === 'public' ? cleanRoomName(input.name) || '未命名放映室' : '';
     const ownerToken = random();
     const ownerHash = await hash(ownerToken);
@@ -94,15 +160,15 @@ export async function api(request, env) {
     await run(db, 'DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE last_active < ? LIMIT 50)', now - ROOM_IDLE_MS);
     for (let attempt = 0; attempt < 5; attempt++) {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => ROOM_ID_ALPHABET[b % ROOM_ID_ALPHABET.length]).join('');
-      const result = await run(db, 'INSERT OR IGNORE INTO rooms (id, owner_hash, visibility, name, created_at, last_active) VALUES (?, ?, ?, ?, ?, ?)', id, ownerHash, visibility, name, now, now);
-      if (result.meta.changes) return json({ roomId: id, ownerToken, capacity: ROOM_CAPACITY, visibility, name }, 201);
+      const result = await run(db, 'INSERT OR IGNORE INTO rooms (id, owner_hash, visibility, name, mode, owner_user_id, created_at, last_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, ownerHash, visibility, name, mode, user.id, now, now);
+      if (result.meta.changes) return json({ roomId: id, ownerToken, capacity: ROOM_CAPACITY, visibility, mode, name }, 201);
     }
     fail('room_creation_failed', 503);
   }
   if (path === '/api/rooms/public' && request.method === 'GET') {
     const now = Date.now();
     const rooms = await rows(db, `SELECT r.id AS roomId, r.name, r.created_at AS createdAt, r.last_active AS lastActive,
-      (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.last_seen > ?) AS participants,
+      (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.is_computer = 0 AND s.last_seen > ?) AS participants,
       EXISTS(SELECT 1 FROM sessions s WHERE s.room_id = r.id AND s.kind = 'agent' AND s.last_seen > ?) AS agentConnected,
       ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
     return json({ rooms: rooms.map(room => ({ ...room, agentConnected: Boolean(room.agentConnected) })) });
@@ -112,9 +178,14 @@ export async function api(request, env) {
   const [, id, action] = match;
   const room = await roomFor(db, id);
   if (!action) {
-    if (request.method === 'GET') return json({ ...(await state(db, room)), envelopes: undefined, createdAt: room.created_at, visibility: room.visibility, name: room.name });
+    if (request.method === 'GET') return json({ ...(await state(db, room)), envelopes: undefined, createdAt: room.created_at, visibility: room.visibility, mode: room.mode, name: room.name });
     if (request.method === 'PATCH' || request.method === 'DELETE') {
-      if (await hash(request.headers.get('x-owner-token') || '') !== room.owner_hash) fail('forbidden', 403);
+      let allowed = await hash(request.headers.get('x-owner-token') || '') === room.owner_hash;
+      if (!allowed) {
+        const user = await accountFor(db, request);
+        allowed = Boolean(user && room.owner_user_id && user.id === room.owner_user_id);
+      }
+      if (!allowed) fail('forbidden', 403);
       if (request.method === 'DELETE') {
         await run(db, 'DELETE FROM rooms WHERE id = ?', id);
         return json({ ok: true, roomId: id });
@@ -131,21 +202,35 @@ export async function api(request, env) {
     const input = await body(request);
     if (!isValidClientId(input.clientId)) fail('bad_client');
     const kind = input.kind === 'agent' ? 'agent' : 'web';
+    let user = null;
     if (kind === 'agent') {
       const grant = await first(db, 'SELECT token_hash FROM agent_tokens WHERE token_hash = ? AND room_id = ? AND expires_at > ?', await hash(String(input.roomToken || '')), id, Date.now());
       if (!grant) fail('bad_token', 403);
+    } else {
+      user = await userForAccountToken(db, input.sessionToken);
+      if (!user) fail('auth_required', 401);
+      // Solo rooms admit the owner and the computer resolver only.
+      if (room.mode === 'solo' && !user.isComputer && user.id !== room.owner_user_id) fail('room_private', 403);
     }
+    const isComputer = Boolean(user?.isComputer);
     const token = random();
     const tokenHash = await hash(token);
     const now = Date.now();
     await run(db, 'DELETE FROM sessions WHERE room_id = ? AND last_seen < ?', id, now - LEASE_MS);
     // Capacity and takeover are checked inside the INSERT, avoiding read/write races.
-    const result = await run(db, `INSERT INTO sessions (token_hash, room_id, client_id, session_id, name, kind, joined_at, last_seen)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM rooms WHERE id = ?)
-      AND ((SELECT COUNT(*) FROM sessions WHERE room_id = ? AND kind = ? AND last_seen > ?) < ?
+    // The computer resolver never takes a viewer seat.
+    const result = await run(db, `INSERT INTO sessions (token_hash, room_id, client_id, session_id, name, kind, user_id, username, is_computer, joined_at, last_seen)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM rooms WHERE id = ?)
+      AND (? = 1
+      OR (SELECT COUNT(*) FROM sessions WHERE room_id = ? AND kind = ? AND last_seen > ? AND (kind = 'agent' OR is_computer = 0)) < ?
       OR EXISTS(SELECT 1 FROM sessions WHERE room_id = ? AND client_id = ? AND kind = ?))
-      ON CONFLICT(room_id, client_id, kind) DO UPDATE SET token_hash = excluded.token_hash, session_id = excluded.session_id, name = excluded.name, last_seen = excluded.last_seen`,
-      tokenHash, id, input.clientId, String(input.sessionId || '').slice(0, 64), cleanName(input.name) || '匿名', kind, now, now, id, id, kind, now - LEASE_MS, kind === 'web' ? ROOM_CAPACITY : 3, id, input.clientId, kind);
+      ON CONFLICT(room_id, client_id, kind) DO UPDATE SET token_hash = excluded.token_hash, session_id = excluded.session_id, name = excluded.name, user_id = excluded.user_id, username = excluded.username, is_computer = excluded.is_computer, last_seen = excluded.last_seen`,
+      tokenHash, id, input.clientId, String(input.sessionId || '').slice(0, 64), (user ? user.displayName : cleanName(input.name)) || '匿名', kind,
+      user?.id || '', user?.username || '', isComputer ? 1 : 0, now, now,
+      id,
+      kind === 'web' && isComputer ? 1 : 0,
+      id, kind, now - LEASE_MS, kind === 'web' ? ROOM_CAPACITY : 3,
+      id, input.clientId, kind);
     if (!result.meta.changes) fail(kind === 'web' ? 'room_full' : 'agent_limit', 409);
     await run(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id);
     // Agent replay begins at the current cursor; old fetch requests must not run again.
@@ -176,7 +261,9 @@ export async function api(request, env) {
     return json({ ok: true });
   }
   if (action === 'agent-token' && request.method === 'POST') {
-    if (session.kind !== 'web') fail('forbidden', 403);
+    // Only a web session opened by the preset computer account may pair the
+    // resolver. Viewer accounts cannot turn a room into a resolver.
+    if (session.kind !== 'web' || !session.is_computer) fail('computer_only', 403);
     const token = random(24);
     await db.batch([
       statement(db, 'DELETE FROM agent_tokens WHERE room_id = ? AND (expires_at < ? OR token_hash NOT IN (SELECT token_hash FROM agent_tokens WHERE room_id = ? ORDER BY expires_at DESC LIMIT 19))', id, Date.now(), id),

@@ -14,6 +14,7 @@ import {
   cleanName,
   isValidClientId,
 } from '@wt/shared';
+import { loginUser, publicUser, userForToken } from './accounts.js';
 
 const PORT = Number(process.env.PORT || 8080);
 const AGENT_PORT = Number(process.env.AGENT_PORT || 8081);
@@ -34,7 +35,7 @@ app.use((req, res, next) => {
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token, Authorization');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
@@ -51,12 +52,15 @@ function newRoomId() {
   }
 }
 
-function createRoom({ visibility = 'private', name = '' } = {}) {
-  const isPublic = visibility === 'public';
+function createRoom({ visibility = 'private', mode = '', name = '', ownerUserId = '' } = {}) {
+  const resolvedMode = mode === 'solo' ? 'solo' : (mode === 'public' || visibility === 'public') ? 'public' : 'shared';
+  const isPublic = resolvedMode === 'public';
   const room = {
     id: newRoomId(),
     token: randomBytes(32).toString('base64url'),
     ownerToken: randomBytes(32).toString('base64url'),
+    ownerUserId,
+    mode: resolvedMode,
     visibility: isPublic ? 'public' : 'private',
     name: isPublic ? cleanRoomName(name) || '未命名放映' : '',
     createdAt: Date.now(),
@@ -69,6 +73,14 @@ function createRoom({ visibility = 'private', name = '' } = {}) {
   };
   rooms.set(room.id, room);
   return room;
+}
+
+function viewerCount(room) {
+  let count = 0;
+  for (const participant of room.participants.values()) {
+    if (!participant.isComputer) count += 1;
+  }
+  return count;
 }
 
 // Public metadata is the only thing the server stores about a room's meaning.
@@ -85,7 +97,8 @@ function publicRoomSummary(room) {
   return {
     roomId: room.id,
     name: room.name,
-    participants: room.participants.size,
+    mode: room.mode,
+    participants: viewerCount(room),
     capacity: ROOM_CAPACITY,
     agentConnected: room.agents.size > 0,
     createdAt: room.createdAt,
@@ -107,6 +120,20 @@ function ownerMatches(room, token) {
 function ownerTokenFrom(req) {
   const header = req.get('x-owner-token');
   return typeof header === 'string' ? header : '';
+}
+
+// Accounts are optional on public endpoints and required where a room needs an
+// owner or a resolver. The token is an opaque bearer credential.
+function sessionUser(req) {
+  const header = req.get('authorization');
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
+  return userForToken(header.slice('Bearer '.length).trim());
+}
+
+function canManageRoom(room, req) {
+  if (ownerMatches(room, ownerTokenFrom(req))) return true;
+  const user = sessionUser(req);
+  return Boolean(user && room.ownerUserId && room.ownerUserId === user.id);
 }
 
 function closeRoom(room) {
@@ -201,14 +228,33 @@ app.get('/api/config', (req, res) => {
   });
 });
 
+app.post('/api/auth/login', (req, res) => {
+  const result = loginUser(req.body?.username);
+  if (!result) {
+    return res.status(400).json({ error: 'bad_username' });
+  }
+  return res.json(result);
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const user = sessionUser(req);
+  if (!user) return res.status(401).json({ error: 'auth_required' });
+  return res.json({ user: publicUser(user) });
+});
+
 app.post('/api/rooms', (req, res) => {
-  const visibility = req.body?.visibility === 'public' ? 'public' : 'private';
-  const room = createRoom({ visibility, name: req.body?.name });
+  const user = sessionUser(req);
+  if (!user) return res.status(401).json({ error: 'auth_required' });
+  const mode = req.body?.mode === 'solo'
+    ? 'solo'
+    : (req.body?.mode === 'public' || req.body?.visibility === 'public') ? 'public' : 'shared';
+  const room = createRoom({ mode, name: req.body?.name, ownerUserId: user.id });
   res.status(201).json({
     roomId: room.id,
     roomToken: room.token,
     ownerToken: room.ownerToken,
     capacity: ROOM_CAPACITY,
+    mode: room.mode,
     visibility: room.visibility,
     name: room.name,
   });
@@ -239,6 +285,7 @@ app.get('/api/rooms/:id', (req, res) => {
     capacity: ROOM_CAPACITY,
     agentConnected: room.agents.size > 0,
     createdAt: room.createdAt,
+    mode: room.mode,
     visibility: room.visibility,
     name: room.name,
   });
@@ -247,7 +294,7 @@ app.get('/api/rooms/:id', (req, res) => {
 app.patch('/api/rooms/:id', (req, res) => {
   const room = rooms.get(String(req.params.id || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'room_not_found' });
-  if (!ownerMatches(room, ownerTokenFrom(req))) {
+  if (!canManageRoom(room, req)) {
     return res.status(403).json({ error: 'forbidden' });
   }
   if (room.visibility !== 'public') {
@@ -267,7 +314,7 @@ app.patch('/api/rooms/:id', (req, res) => {
 app.delete('/api/rooms/:id', (req, res) => {
   const room = rooms.get(String(req.params.id || '').toUpperCase());
   if (!room) return res.status(404).json({ error: 'room_not_found' });
-  if (!ownerMatches(room, ownerTokenFrom(req))) {
+  if (!canManageRoom(room, req)) {
     return res.status(403).json({ error: 'forbidden' });
   }
   closeRoom(room);
@@ -298,10 +345,18 @@ io.on('connection', (socket) => {
     const room = rooms.get(roomId);
     if (!room) return reply({ ok: false, error: 'room_not_found' });
     if (!isValidClientId(payload?.clientId)) return reply({ ok: false, error: 'bad_client' });
+    const user = userForToken(payload?.sessionToken);
+    if (!user) return reply({ ok: false, error: 'auth_required' });
 
     const clientId = payload.clientId;
+    // A solo room is one person plus the resolver. The owner's own devices may
+    // all connect; any other viewer account is refused.
+    if (room.mode === 'solo' && !user.isComputer && user.id !== room.ownerUserId) {
+      return reply({ ok: false, error: 'room_private' });
+    }
     const existing = room.participants.get(clientId);
-    if (!existing && room.participants.size >= ROOM_CAPACITY) {
+    // The computer account is a resolver, not a viewer seat.
+    if (!existing && !user.isComputer && viewerCount(room) >= ROOM_CAPACITY) {
       return reply({ ok: false, error: 'room_full' });
     }
 
@@ -314,7 +369,10 @@ io.on('connection', (socket) => {
     const participant = {
       clientId,
       sessionId: String(payload.sessionId || '').slice(0, 64),
-      name: cleanName(payload.name) || '匿名',
+      userId: user.id,
+      username: user.username,
+      name: user.displayName,
+      isComputer: user.isComputer,
       joinedAt: Date.now(),
       socketId: socket.id,
     };
@@ -329,6 +387,8 @@ io.on('connection', (socket) => {
       envelopes: room.envelopes,
       participants: participantsOf(room),
       capacity: ROOM_CAPACITY,
+      mode: room.mode,
+      ownerUserId: room.ownerUserId,
       agentConnected: room.agents.size > 0,
       serverTime: Date.now(),
     });
@@ -353,6 +413,11 @@ io.on('connection', (socket) => {
     const room = socket.data.roomId ? rooms.get(socket.data.roomId) : null;
     if (!room || !room.participants.has(socket.data.clientId)) {
       return ack({ ok: false, error: 'not_in_room' });
+    }
+    // Only the preset computer account pairs the extension. A viewer cannot
+    // turn the room into a resolver by asking for a token.
+    if (!room.participants.get(socket.data.clientId).isComputer) {
+      return ack({ ok: false, error: 'computer_only' });
     }
     if (room.agentTokens.size >= 20) {
       room.agentTokens.delete(room.agentTokens.values().next().value);

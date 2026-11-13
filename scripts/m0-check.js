@@ -99,7 +99,26 @@ async function main() {
   const health = await (await fetch(`${BASE}/api/health`)).json();
   assert(health.ok, 'health check failed');
 
-  const createdResponse = await fetch(`${BASE}/api/rooms`, { method: 'POST' });
+  const anonymousCreate = await fetch(`${BASE}/api/rooms`, { method: 'POST' });
+  assert(anonymousCreate.status === 401, `anonymous create returned ${anonymousCreate.status}`);
+  const account = async (username) => {
+    const response = await fetch(`${BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username }),
+    });
+    assert(response.ok, `login ${username} returned ${response.status}`);
+    return response.json();
+  };
+  const owner = await account('m0-owner');
+  const viewer = await account('m0-viewer');
+  const computer = await account('computer');
+  assert(computer.user.isComputer, 'computer account is not marked as computer');
+
+  const createdResponse = await fetch(`${BASE}/api/rooms`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${owner.token}` },
+  });
   assert(createdResponse.ok, `create room HTTP ${createdResponse.status}`);
   const room = await createdResponse.json();
   assert(/^[A-Z0-9]{6}$/.test(room.roomId), 'bad room id');
@@ -114,14 +133,26 @@ async function main() {
 
   const socket1 = io(BASE, { transports: ['websocket'], reconnection: false });
   const socket2 = io(BASE, { transports: ['websocket'], reconnection: false });
-  await Promise.all([waitConnected(socket1), waitConnected(socket2)]);
+  const socket3 = io(BASE, { transports: ['websocket'], reconnection: false });
+  const socket4 = io(BASE, { transports: ['websocket'], reconnection: false });
+  await Promise.all([waitConnected(socket1), waitConnected(socket2), waitConnected(socket3), waitConnected(socket4)]);
+
+  const anonymousJoin = await emitAck(socket3, 'room:join', {
+    roomId: room.roomId,
+    clientId: randomId('anon-'),
+    sessionId: randomId('s-'),
+  });
+  assert(!anonymousJoin.ok && anonymousJoin.error === 'auth_required', `anonymous join: ${anonymousJoin.error}`);
+  socket3.disconnect();
+  console.log('[ok] room creation and joining require an account');
 
   const snapshot1 = once(socket1, 'room:snapshot');
   const join1 = await emitAck(socket1, 'room:join', {
     roomId: room.roomId,
     clientId: client1,
     sessionId: randomId('s1-'),
-    name: 'tester-1',
+    name: owner.user.displayName,
+    sessionToken: owner.token,
   });
   assert(join1.ok, `join1: ${join1.error}`);
   await snapshot1;
@@ -131,11 +162,25 @@ async function main() {
     roomId: room.roomId,
     clientId: client2,
     sessionId: randomId('s2-'),
-    name: 'tester-2',
+    name: viewer.user.displayName,
+    sessionToken: viewer.token,
   });
   assert(join2.ok, `join2: ${join2.error}`);
   await snapshot2;
-  console.log('[ok] two Socket.IO clients joined');
+
+  const snapshotComputer = once(socket4, 'room:snapshot');
+  const joinComputer = await emitAck(socket4, 'room:join', {
+    roomId: room.roomId,
+    clientId: randomId('pc-'),
+    sessionId: randomId('s4-'),
+    name: computer.user.displayName,
+    sessionToken: computer.token,
+  });
+  assert(joinComputer.ok, `computer join: ${joinComputer.error}`);
+  const computerSnapshot = (await snapshotComputer)[0];
+  assert(computerSnapshot.participants.filter(p => !p.isComputer).length === 2,
+    'computer account must not count as a viewer');
+  console.log('[ok] two viewer clients and the computer resolver joined');
 
   const receiveFromClient = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('client relay timeout')), 4000);
@@ -160,8 +205,11 @@ async function main() {
   assert(!JSON.stringify(received.envelope).includes('m0-hello'), 'plaintext leaked to server envelope');
   console.log(`[ok] encrypted relay (seq=${received.envelope.seq}, ${received.envelope.ciphertext.length} B ciphertext)`);
 
-  const tokenResponse = await emitAck(socket1, 'agent:token:request', undefined);
+  const tokenResponse = await emitAck(socket4, 'agent:token:request', undefined);
   assert(tokenResponse.ok && tokenResponse.token, 'agent token failed');
+  const viewerTokenAttempt = await emitAck(socket1, 'agent:token:request', undefined);
+  assert(!viewerTokenAttempt.ok && viewerTokenAttempt.error === 'computer_only',
+    'a viewer account received an agent token');
 
   const agent = await openAgent(AGENT_URL);
   const agentSnapshot = waitAgentSnapshot(agent);
@@ -184,6 +232,7 @@ async function main() {
   agent.close();
   socket1.disconnect();
   socket2.disconnect();
+  socket4.disconnect();
   console.log('[m0] all checks passed');
 }
 

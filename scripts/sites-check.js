@@ -21,15 +21,23 @@ const until = async predicate => {
   while (!predicate()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 30)); }
 };
 try {
-  const made = await request('/api/rooms', { visibility: 'public', name: 'Test room' });
+  const owner = (await request('/api/auth/login', { username: 'owner' })).data;
+  const viewer = (await request('/api/auth/login', { username: 'viewer' })).data;
+  const computer = (await request('/api/auth/login', { username: 'computer' })).data;
+  assert.equal(computer.user.isComputer, true);
+  assert.equal((await request('/api/rooms', {})).status, 401);
+
+  const made = await request('/api/rooms', { mode: 'public', name: 'Test room' }, owner.token);
   assert.equal(made.status, 201);
+  assert.equal(made.data.mode, 'public');
   const id = made.data.roomId;
   const prefix = `/api/rooms/${id}`;
-  const join = clientId => request(`${prefix}/join`, { clientId, sessionId: 'test', name: clientId });
-  const [one, two, three, full] = await Promise.all(['client-1', 'client-2', 'client-3', 'client-4'].map(join));
+  const join = (clientId, sessionToken) => request(`${prefix}/join`, { clientId, sessionId: 'test', name: clientId, sessionToken });
+  const [one, two, three, full] = await Promise.all(['client-1', 'client-2', 'client-3', 'client-4']
+    .map(clientId => join(clientId, viewer.token)));
   assert.equal(one.status, 200); assert.equal(two.status, 200); assert.equal(three.status, 200); assert.equal(full.status, 409);
   assert.equal((await request('/api/rooms/public')).data.rooms[0].participants, 3);
-  const takeover = await join('client-1');
+  const takeover = await join('client-1', viewer.token);
   assert.equal((await request(`${prefix}/poll`, null, one.data.token)).status, 401);
   const token = takeover.data.token;
   assert.equal((await request(`${prefix}/poll`)).status, 401);
@@ -42,7 +50,13 @@ try {
   assert.equal(messages.length, 1);
   assert.equal((await request(`${prefix}/poll?after=${messages[0].seq}`, null, token)).data.envelopes.length, 0);
   assert.equal((await request(`${prefix}/join`, { kind: 'agent', clientId: 'agent-1', roomToken: 'bad' })).status, 403);
-  const grant = (await request(`${prefix}/agent-token`, {}, token)).data.token;
+  // A viewer's page session cannot pair the resolver.
+  assert.equal((await request(`${prefix}/agent-token`, {}, token)).status, 403);
+  // The computer account joins as a resolver and does not take a viewer seat.
+  const computerPage = await join('computer-page', computer.token);
+  assert.equal(computerPage.status, 200);
+  assert.equal((await request('/api/rooms/public')).data.rooms[0].participants, 3);
+  const grant = (await request(`${prefix}/agent-token`, {}, computerPage.data.token)).data.token;
   const agent = await request(`${prefix}/join`, { kind: 'agent', clientId: 'agent-1', roomToken: grant });
   assert.equal(agent.status, 200);
   assert.equal((await request(`${prefix}/poll`, null, token)).data.agentConnected, true);
@@ -50,16 +64,33 @@ try {
   assert.equal((await request(`${prefix}/poll`, null, token)).data.agentConnected, false);
   assert.equal((await request(prefix, { name: 'Renamed' }, null, 'PATCH', { 'X-Owner-Token': 'wrong' })).status, 403);
   assert.equal((await request(prefix, { name: 'Renamed' }, null, 'PATCH', { 'X-Owner-Token': made.data.ownerToken })).data.name, 'Renamed');
+  assert.equal((await request(prefix, { name: 'Renamed again' }, owner.token, 'PATCH')).data.name, 'Renamed again');
+  assert.equal((await request(prefix, null, viewer.token, 'DELETE')).status, 403);
   assert.equal((await request(prefix, null, null, 'DELETE', { 'X-Owner-Token': made.data.ownerToken })).status, 200);
   assert.equal((await request(`${prefix}/poll`, null, token)).status, 404);
   assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS count FROM envelopes').get().count, 0);
-  console.log('[ok] D1 SQL: capacity, takeover, authentication, replay deduplication, cursors, agent leases, owner actions and cascade deletion');
+  console.log('[ok] D1 SQL: accounts, capacity, takeover, authentication, replay deduplication, cursors, agent leases, owner actions and cascade deletion');
 
-  const second = (await request('/api/rooms', {})).data;
+  // A solo room is one owner plus the resolver. Other viewer accounts are
+  // refused even when they know the room id.
+  const solo = await request('/api/rooms', { mode: 'solo' }, owner.token);
+  assert.equal(solo.status, 201);
+  assert.equal(solo.data.mode, 'solo');
+  const soloPrefix = `/api/rooms/${solo.data.roomId}`;
+  const soloJoin = (clientId, sessionToken) => request(`${soloPrefix}/join`, { clientId, sessionToken });
+  assert.equal((await soloJoin('solo-owner', owner.token)).status, 200);
+  assert.equal((await soloJoin('solo-other', viewer.token)).status, 403);
+  assert.equal((await soloJoin('solo-computer', computer.token)).status, 200);
+  assert.equal((await request(soloPrefix)).data.mode, 'solo');
+  assert.equal((await request(soloPrefix)).data.participants.length, 2);
+  assert.equal((await request('/api/rooms/public')).data.rooms.some(room => room.roomId === solo.data.roomId), false);
+  console.log('[ok] solo room: owner and resolver only, not listed publicly');
+
+  const second = (await request('/api/rooms', {}, owner.token)).data;
   let received = null;
   let closed = false;
   const room = pollingRoom(base); sockets.push(room);
-  room.on('connect', () => room.emit('room:join', { roomId: second.roomId, clientId: 'page-1', name: 'Page' }));
+  room.on('connect', () => room.emit('room:join', { roomId: second.roomId, clientId: 'page-1', name: 'Page', sessionToken: computer.token }));
   room.on('room:snapshot', () => {});
   room.on('room:msg', e => { received = e; });
   room.on('room:closed', payload => { assert.equal(payload.roomId, second.roomId); closed = true; });

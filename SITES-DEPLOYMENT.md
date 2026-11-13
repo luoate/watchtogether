@@ -38,6 +38,44 @@ responses, encrypted messages, shared queue controls and room closure.
 
 `npm run build:web` produces the original frontend for the Node service.
 
+## Accounts and room modes
+
+Login is username-only, with no passwords. `POST /api/auth/login { username }`
+returns `{ user, token }`; `GET /api/auth/me` with `Authorization: Bearer <token>`
+reads the account back. Tokens are random and D1 stores only their SHA-256 hash.
+Because there is no password, a username identifies an account but does not
+authenticate a person: anyone who types the same name lands in the same account.
+Treat usernames as labels, not credentials. Room content stays protected by the
+key in the URL fragment, which never reaches the Worker.
+
+The preset account `computer` (display name `电脑`, `isComputer: true`) is created
+on first login. It is the only account that can pair the extension
+(`/agent-token` returns `computer_only` for anyone else), and it never counts as a
+viewer or takes a viewer seat. Anonymous room creation returns 401; web joins
+require `sessionToken` in the join body.
+
+Rooms have three modes:
+
+- `solo` — one owner account plus the computer resolver. Not listed publicly,
+  capacity is one viewer, other accounts get 403 `room_private` even with the room
+  ID and key. Meant for one person watching while the PC provides the queue.
+- `shared` — default; invite-link room, up to three viewers, not listed.
+- `public` — listed in `GET /api/rooms/public`, key derived from the room ID.
+
+`POST /api/rooms` accepts `{ mode, name? }`; `mode` defaults to `shared`. The
+`mode` and `ownerUserId` are returned by `GET /api/rooms/:id` and include
+`room:snapshot` in the polling transport. PATCH/DELETE accept either the legacy
+`X-Owner-Token` or the owner account's Bearer token; a different account is
+refused even when it can join the room. Solo room keys are also kept in the
+browser's `localStorage` (`wt:solo-key:<roomId>`) so the creating device can
+reopen the room without the fragment; the “电脑端链接” action hands the same key
+to the PC.
+
+D1 migrations `0001_accounts.sql` (`users`, `account_tokens`, room
+`owner_user_id`, session account columns) and `0002_room_mode.sql`
+(`rooms.mode`) are applied with the rest of `drizzle/` on publication. Existing
+rows default to `shared`.
+
 ## Transport and retention
 
 The Sites build polls once per second while connected, with retries backing off
@@ -45,7 +83,7 @@ to ten seconds. Messages retain their encrypted envelope format and are ordered
 by server sequence. Retries with the same sender/sequence/nonce are deduplicated.
 Web sessions and extension agents use random bearer credentials stored only on
 the client; D1 stores credential hashes. Room encryption keys never reach the API.
-Private room names are not stored. Public room keys remain intentionally derived
+Private and solo room names are not stored. Public room keys remain intentionally derived
 from their room IDs, as in the original implementation.
 
 Presence expires after 90 seconds without a heartbeat; heartbeats write at most
