@@ -402,6 +402,8 @@ function Home({ account, onLogout }) {
   const [publicName, setPublicName] = useState('');
   const [publicRooms, setPublicRooms] = useState([]);
   const [publicError, setPublicError] = useState('');
+  const [myRooms, setMyRooms] = useState([]);
+  const [myRoomsError, setMyRoomsError] = useState('');
   const [listVersion, setListVersion] = useState(0);
   const [extensionId, setExtensionId] = useState(
     () => localStorage.getItem('wt:extensionId') || '',
@@ -453,6 +455,32 @@ function Home({ account, onLogout }) {
       clearInterval(timer);
     };
   }, [listVersion]);
+
+  useEffect(() => {
+    if (user.isComputer) return undefined;
+    let alive = true;
+    async function loadMyRooms() {
+      try {
+        const response = await fetch(`${SERVER_URL}/api/me/rooms`, {
+          headers: { Authorization: `Bearer ${account.token}` },
+          cache: 'no-store',
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        if (!alive) return;
+        setMyRooms(Array.isArray(data.rooms) ? data.rooms : []);
+        setMyRoomsError('');
+      } catch (err) {
+        if (alive) setMyRoomsError(`我的房间加载失败：${err.message}`);
+      }
+    }
+    void loadMyRooms();
+    const timer = setInterval(loadMyRooms, 15_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [user.isComputer, account.token, listVersion]);
 
   // The computer account home is a read-only console: the extension polls
   // /api/computer/rooms as its heartbeat, so this list shows exactly the rooms
@@ -925,6 +953,45 @@ function Home({ account, onLogout }) {
         )}
       </main>
 
+      {!user.isComputer ? (
+        <section className="entry-public" aria-labelledby="my-rooms-title">
+          <div className="public-head">
+            <div>
+              <h2 id="my-rooms-title">我的房间</h2>
+              <p className="public-note">显示你创建或加入且仍有效的房间；暂停或无人活动满 30 分钟后会自动销毁。</p>
+            </div>
+            <button type="button" className="text-button" onClick={() => setListVersion(value => value + 1)}>
+              <Icon name="refresh" size={15} />
+              刷新
+            </button>
+          </div>
+          {myRoomsError ? <p className="error" role="alert">{myRoomsError}</p> : null}
+          {myRooms.length ? (
+            <div className="public-grid">
+              {myRooms.map(room => (
+                <article className="public-card" key={room.roomId}>
+                  <div className="public-card-copy">
+                    <strong>{room.visibility === 'public' ? (room.name || '公开房间') : room.roomId}</strong>
+                    <span className="public-meta">
+                      <span className="mono">{room.roomId}</span>
+                      <span className={`room-mode-pill mode-${room.mode || 'shared'}`}>{ROOM_MODE_LABEL[room.mode] || '房间'}</span>
+                      <span>{room.isOwner ? '我创建的' : '我加入的'}</span>
+                      <span>{room.participants}/{room.capacity} 人</span>
+                    </span>
+                    <span className="public-meta"><span>{formatRelativeTime(room.lastActive)}有活动</span></span>
+                  </div>
+                  <button type="button" className="btn secondary" onClick={() => { location.href = `/r/${room.roomId}`; }}>
+                    进入
+                  </button>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="public-empty">目前没有有效房间。创建或加入房间后会显示在这里。</p>
+          )}
+        </section>
+      ) : null}
+
       <section className="entry-public" aria-labelledby="public-rooms-title">
         <div className="public-head">
           <div>
@@ -1334,7 +1401,7 @@ function Room({ roomId, account, onLogout }) {
     const socket = socketRef.current;
     if (!socket || !socket.connected) return;
     const t0 = Date.now();
-    socket.emit('time:ping', { t0 }, (response) => {
+    socket.emit('time:ping', { t0, playing: playbackRef.current?.paused === false }, (response) => {
       if (!response || !Number.isFinite(response.tServer)) return;
       offsetRef.current = response.tServer - (t0 + Date.now()) / 2;
     });
@@ -2600,7 +2667,11 @@ function Room({ roomId, account, onLogout }) {
 
     socket.on('room:closed', (payload) => {
       handleRoomClosed(
-        payload?.reason === 'owner_closed' ? '房间已被房主销毁' : '房间已结束',
+        payload?.reason === 'owner_closed'
+          ? '房间已被房主销毁'
+          : payload?.reason === 'idle_timeout'
+            ? '房间暂停或无人活动超过 30 分钟，已自动销毁'
+            : payload?.reason === 'expired_or_deleted' ? '房间已过期或被销毁' : '房间已结束',
       );
     });
 
@@ -3715,7 +3786,7 @@ function Room({ roomId, account, onLogout }) {
                   <div className="transport-extras">
                     <button
                       type="button"
-                      className="text-button"
+                      className="text-button queue-discovery-action"
                       onClick={requestMoreLikeThis}
                       disabled={!agentConnected || !currentItem}
                       title="以当前视频为种子，让电脑端找相似的视频并插到当前视频后面"
@@ -3725,7 +3796,7 @@ function Room({ roomId, account, onLogout }) {
                     </button>
                     <button
                       type="button"
-                      className="text-button"
+                      className="text-button queue-discovery-action"
                       onClick={() => requestFeed({ reset: true })}
                       disabled={!agentConnected}
                       title="让电脑端从 x.com 补充相关视频"
@@ -3824,12 +3895,12 @@ function Room({ roomId, account, onLogout }) {
                     <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
                   </span>
                   <div className="queue-actions">
-                    <button type="button" className="text-button" onClick={() => setQueueManaging(value => !value)} aria-expanded={queueManaging}>
+                    <button type="button" className="text-button queue-manage-action" onClick={() => setQueueManaging(value => !value)} aria-expanded={queueManaging}>
                       {queueManaging ? '完成管理' : '管理队列'}
                     </button>
                     <button
                       type="button"
-                      className="text-button"
+                      className="text-button queue-discovery-action"
                       onClick={requestMoreLikeThis}
                       disabled={!agentConnected || !currentItem}
                       title="以当前视频为种子，让电脑端找相似的视频并插到当前视频后面"
@@ -3839,7 +3910,7 @@ function Room({ roomId, account, onLogout }) {
                     </button>
                     <button
                       type="button"
-                      className="text-button"
+                      className="text-button queue-discovery-action"
                       onClick={() => requestFeed({ reset: true })}
                       disabled={!agentConnected}
                       title="以当前视频为种子，让电脑端从 x.com 补充相关视频"
@@ -3923,6 +3994,16 @@ function Room({ roomId, account, onLogout }) {
                     {currentItem.variants.length} 档清晰度
                     {variant ? ` · ${Math.round((variant.bitrate || 0) / 1000)} kbps` : ''}
                   </span>
+                  <button
+                    type="button"
+                    className={`text-button now-favorite favorite-toggle${favoriteActive ? ' active' : ''}`}
+                    onClick={favoriteCurrentItem}
+                    aria-pressed={favoriteActive}
+                    title={favoriteActive ? '取消收藏' : '收藏这个视频'}
+                  >
+                    <Icon name="star" size={15} fill={favoriteActive ? 'currentColor' : 'none'} />
+                    {favoriteActive ? '已收藏' : '收藏'}
+                  </button>
                 </div>
                 {currentItem.text ? (
                   <p>{currentItem.text}</p>

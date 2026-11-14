@@ -75,6 +75,7 @@ function createRoom({ visibility = 'private', mode = '', name = '', ownerUserId 
     token: randomBytes(32).toString('base64url'),
     ownerToken: randomBytes(32).toString('base64url'),
     ownerUserId,
+    memberUserIds: new Set(ownerUserId ? [ownerUserId] : []),
     mode: resolvedMode,
     visibility: isPublic ? 'public' : 'private',
     name: isPublic ? cleanRoomName(name) || '未命名放映' : '',
@@ -153,13 +154,12 @@ function canManageRoom(room, req) {
   return Boolean(user && room.ownerUserId && room.ownerUserId === user.id);
 }
 
-const ROOM_IDLE_MS = 10 * 60_000;
+const ROOM_IDLE_MS = 30 * 60_000;
 const WRAPPED_KEY_MAX_BYTES = 4096;
 const COMPUTER_KEY_ID = /^[A-Za-z0-9_-]{16,44}$/;
 
 function isRoomLive(room) {
-  return room.participants.size > 0 || room.agents.size > 0
-    || Date.now() - room.lastActive <= ROOM_IDLE_MS;
+  return Date.now() - room.lastActive <= ROOM_IDLE_MS;
 }
 
 function cleanComputerPublicKey(input) {
@@ -187,14 +187,14 @@ function cleanWrappedRoomKey(input) {
   return wrapped;
 }
 
-function closeRoom(room) {
+function closeRoom(room, reason = 'owner_closed') {
   // Tell everyone before the seat list and room record disappear. The small
   // delay lets Socket.IO flush the event before its sockets are dropped.
-  io.to(room.id).emit('room:closed', { roomId: room.id, reason: 'owner_closed' });
+  io.to(room.id).emit('room:closed', { roomId: room.id, reason });
   const agentMessage = JSON.stringify({
     type: 'agent:room_closed',
     roomId: room.id,
-    reason: 'owner_closed',
+    reason,
   });
   for (const agent of room.agents) {
     try {
@@ -309,6 +309,29 @@ app.put('/api/me/library', express.json({ limit: LIBRARY_BODY_MAX_BYTES }), (req
   return res.json(result);
 });
 
+app.get('/api/me/rooms', (req, res) => {
+  const user = sessionUser(req);
+  if (!user) return res.status(401).json({ error: 'auth_required' });
+  const list = [...rooms.values()]
+    .filter(room => isRoomLive(room) && (room.ownerUserId === user.id || room.memberUserIds.has(user.id)))
+    .map(room => ({
+      roomId: room.id,
+      mode: room.mode,
+      visibility: room.visibility,
+      name: room.name,
+      ownerUserId: room.ownerUserId,
+      isOwner: room.ownerUserId === user.id,
+      createdAt: room.createdAt,
+      lastActive: room.lastActive,
+      participants: viewerCount(room),
+      capacity: ROOM_CAPACITY,
+      agentConnected: room.agents.size > 0,
+    }))
+    .sort((a, b) => b.lastActive - a.lastActive)
+    .slice(0, 100);
+  return res.json({ rooms: list });
+});
+
 // The computer resolver publishes one long-lived ECDH key. Room owners wrap
 // their room key to it; the server only stores and relays the wrapper.
 app.get('/api/computer/key', (req, res) => {
@@ -378,12 +401,10 @@ app.post('/api/rooms', (req, res) => {
 // URLs; the envelopes remain ciphertext. Defined before /api/rooms/:id so
 // "public" is not read as a room ID.
 app.get('/api/rooms/public', (req, res) => {
-  const now = Date.now();
   const list = [];
   for (const room of rooms.values()) {
     if (room.visibility !== 'public') continue;
-    if (room.participants.size === 0 && room.agents.size === 0
-      && now - room.lastActive > 10 * 60_000) continue;
+    if (!isRoomLive(room)) continue;
     list.push(publicRoomSummary(room));
   }
   list.sort((a, b) => b.participants - a.participants || b.lastActive - a.lastActive);
@@ -540,6 +561,7 @@ io.on('connection', (socket) => {
       socketId: socket.id,
     };
     room.participants.set(clientId, participant);
+    room.memberUserIds.add(user.id);
     socket.data.roomId = room.id;
     socket.data.clientId = clientId;
     socket.join(room.id);
@@ -592,6 +614,9 @@ io.on('connection', (socket) => {
 
   socket.on('time:ping', (payload, ack) => {
     if (typeof ack !== 'function') return;
+    const room = socket.data.roomId ? rooms.get(socket.data.roomId) : null;
+    if (payload?.playing === true && room && room.participants.has(socket.data.clientId)
+      && Date.now() - room.lastActive >= 60_000) room.lastActive = Date.now();
     ack({ t0: Number(payload?.t0) || Date.now(), tServer: Date.now() });
   });
 
@@ -603,7 +628,7 @@ io.on('connection', (socket) => {
       room.participants.delete(socket.data.clientId);
       io.to(room.id).emit('presence:update', participantsOf(room));
     }
-    room.lastActive = Date.now();
+    if (viewerCount(room) === 0) room.lastActive = Date.now();
   });
 });
 
@@ -707,10 +732,8 @@ heartbeat.unref?.();
 
 const roomSweep = setInterval(() => {
   const now = Date.now();
-  for (const [id, room] of rooms) {
-    if (room.participants.size === 0 && room.agents.size === 0 && now - room.lastActive > 10 * 60_000) {
-      rooms.delete(id);
-    }
+  for (const room of rooms.values()) {
+    if (now - room.lastActive > ROOM_IDLE_MS) closeRoom(room, 'idle_timeout');
   }
 }, 30_000);
 roomSweep.unref?.();

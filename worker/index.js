@@ -4,7 +4,8 @@ import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES
 import { LIBRARY_BODY_MAX_BYTES, cleanLibraryPayload, isLibraryKind } from '../packages/shared/src/library.js';
 
 const LEASE_MS = 90_000;
-const ROOM_IDLE_MS = 10 * 60_000;
+const ROOM_IDLE_MS = 30 * 60_000;
+const ROOM_PRUNE_INTERVAL_MS = 60_000;
 const COMPUTER_ONLINE_MS = 60_000;
 const WRAPPED_KEY_MAX_BYTES = 4096;
 const COMPUTER_KEY_ID = /^[A-Za-z0-9_-]{16,44}$/;
@@ -23,6 +24,7 @@ async function computerKeyId(publicKey) {
 }
 const cleanRoomName = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
 const B64URL = /^[A-Za-z0-9_-]+$/;
+let lastRoomPruneAt = 0;
 
 function b64urlLength(value) {
   if (typeof value !== 'string' || !value || !B64URL.test(value)) return -1;
@@ -54,6 +56,12 @@ const statement = (db, sql, ...args) => db.prepare(sql).bind(...args);
 const rows = async (db, sql, ...args) => (await statement(db, sql, ...args).all()).results;
 const first = (db, sql, ...args) => statement(db, sql, ...args).first();
 const run = (db, sql, ...args) => statement(db, sql, ...args).run();
+
+async function pruneExpiredRooms(db, now = Date.now()) {
+  if (now - lastRoomPruneAt < ROOM_PRUNE_INTERVAL_MS) return;
+  lastRoomPruneAt = now;
+  await run(db, 'DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE last_active < ? LIMIT 50)', now - ROOM_IDLE_MS);
+}
 
 async function body(request, maxBytes = 128 * 1024) {
   if (Number(request.headers.get('content-length')) > maxBytes) fail('body_too_large', 413);
@@ -182,6 +190,7 @@ export async function api(request, env) {
   if (path === '/api/config') return json({ capacity: ROOM_CAPACITY, maxEnvelopeBytes: MAX_ENVELOPE_BYTES, envelopeLogLimit: ENVELOPE_LOG_LIMIT, transport: 'https-polling' });
   const db = env.DB;
   if (!db) fail('database_unavailable', 503);
+  await pruneExpiredRooms(db);
 
   if (path === '/api/auth/login' && request.method === 'POST') {
     const input = await body(request);
@@ -209,6 +218,27 @@ export async function api(request, env) {
   if (path === '/api/auth/me' && request.method === 'GET') {
     const user = await requireAccount(db, request);
     return json({ user: accountJson(user) });
+  }
+
+  if (path === '/api/me/rooms' && request.method === 'GET') {
+    const user = await requireAccount(db, request);
+    const now = Date.now();
+    const rooms = await rows(db, `SELECT r.id AS roomId, r.mode, r.visibility, r.name,
+      r.owner_user_id AS ownerUserId, r.created_at AS createdAt, r.last_active AS lastActive,
+      (r.owner_user_id = ?) AS isOwner,
+      (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.is_computer = 0 AND s.last_seen > ?) AS participants,
+      EXISTS(SELECT 1 FROM sessions s WHERE s.room_id = r.id AND s.kind = 'agent' AND s.last_seen > ?) AS agentConnected
+      FROM rooms r WHERE r.last_active > ? AND (r.owner_user_id = ? OR EXISTS(
+        SELECT 1 FROM sessions m WHERE m.room_id = r.id AND m.user_id = ?))
+      ORDER BY r.last_active DESC LIMIT 100`,
+    user.id, now - LEASE_MS, now - LEASE_MS, now - ROOM_IDLE_MS, user.id, user.id);
+    return json({ rooms: rooms.map(room => ({
+      ...room,
+      isOwner: Boolean(room.isOwner),
+      participants: Number(room.participants) || 0,
+      capacity: ROOM_CAPACITY,
+      agentConnected: Boolean(room.agentConnected),
+    })) });
   }
 
   // The per-account personal library: favorites and keyword shortcuts. Both
@@ -393,7 +423,7 @@ export async function api(request, env) {
       ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
     return json({ rooms: rooms.map(room => ({ ...room, agentConnected: Boolean(room.agentConnected) })) });
   }
-  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|agent-token|computer-key|computer-join|leave))?$/.exec(path);
+  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|activity|agent-token|computer-key|computer-join|leave))?$/.exec(path);
   if (!match) fail('not_found', 404);
   const [, id, action] = match;
   const room = await roomFor(db, id);
@@ -451,7 +481,6 @@ export async function api(request, env) {
     await db.batch([
       statement(db, 'DELETE FROM agent_tokens WHERE room_id = ? AND (expires_at < ? OR token_hash NOT IN (SELECT token_hash FROM agent_tokens WHERE room_id = ? ORDER BY expires_at DESC LIMIT 19))', id, now, id),
       statement(db, 'INSERT INTO agent_tokens (token_hash, room_id, expires_at) VALUES (?, ?, ?)', await hash(token), id, now + 24 * 60 * 60_000),
-      statement(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id),
     ]);
     await touchComputer(db, now);
     return json({ ok: true, roomId: id, token, mode: room.mode });
@@ -474,7 +503,6 @@ export async function api(request, env) {
     const token = random();
     const tokenHash = await hash(token);
     const now = Date.now();
-    await run(db, 'DELETE FROM sessions WHERE room_id = ? AND last_seen < ?', id, now - LEASE_MS);
     // Capacity and takeover are checked inside the INSERT, avoiding read/write races.
     // The computer resolver never takes a viewer seat.
     const result = await run(db, `INSERT INTO sessions (token_hash, room_id, client_id, session_id, name, kind, user_id, username, is_computer, joined_at, last_seen)
@@ -501,11 +529,17 @@ export async function api(request, env) {
     if (!Number.isSafeInteger(after) || after < 0) fail('bad_cursor');
     const now = Date.now();
     // Refresh leases every 20 seconds, instead of writing on every poll.
-    if (session.last_seen < now - 20_000) await db.batch([
-      statement(db, 'UPDATE sessions SET last_seen = ? WHERE token_hash = ?', now, session.token_hash),
-      statement(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id),
-    ]);
+    if (session.last_seen < now - 20_000) await run(db,
+      'UPDATE sessions SET last_seen = ? WHERE token_hash = ?', now, session.token_hash);
     return json(await state(db, room, after));
+  }
+  if (action === 'activity' && request.method === 'POST') {
+    const now = Date.now();
+    const input = await body(request);
+    if (input.playing === true && session.kind === 'web' && now - room.last_active >= 60_000) {
+      await run(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id);
+    }
+    return json({ serverTime: now });
   }
   if (action === 'messages' && request.method === 'POST') {
     const e = validateEnvelope(await body(request), id, session.client_id);
@@ -530,7 +564,10 @@ export async function api(request, env) {
     return json({ ok: true, token });
   }
   if (action === 'leave' && request.method === 'POST') {
-    await run(db, 'DELETE FROM sessions WHERE token_hash = ?', session.token_hash);
+    const now = Date.now();
+    await run(db, 'UPDATE sessions SET last_seen = ? WHERE token_hash = ?', now - LEASE_MS - 1, session.token_hash);
+    const people = await first(db, "SELECT COUNT(*) AS count FROM sessions WHERE room_id = ? AND kind = 'web' AND is_computer = 0 AND last_seen > ?", id, now - LEASE_MS);
+    if (!Number(people?.count)) await run(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id);
     return json({ ok: true });
   }
   fail('method_not_allowed', 405);

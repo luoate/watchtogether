@@ -121,7 +121,7 @@ export function pollingRoom(base) {
           update: async snapshot => { await metadata(snapshot); for (const e of snapshot.envelopes) await notify('room:msg', e); },
           reconnect: () => { socket.connected = true; },
           error: error => { socket.connected = false; notify('connect_error', error); },
-          closed: error => { if (error.status === 404) notify('room:closed', { roomId: payload.roomId, reason: 'owner_closed' }); else ack?.({ ok: false, error: error.message }); },
+        closed: error => { if (error.status === 404) notify('room:closed', { roomId: payload.roomId, reason: 'expired_or_deleted' }); else ack?.({ ok: false, error: error.message }); },
         });
       } else if (name === 'room:msg') {
         return session?.send(payload).catch(error => notify('connect_error', error));
@@ -129,8 +129,12 @@ export function pollingRoom(base) {
         const reply = typeof payload === 'function' ? payload : ack;
         session?.request('agent-token').then(reply).catch(error => reply?.({ ok: false, error: error.message }));
       } else if (name === 'time:ping') {
-        fetch(`${base}/api/time`, { credentials: 'include', signal: AbortSignal.timeout(5000) })
-          .then(r => r.json()).then(result => { if (!stopped) ack?.({ t0: payload.t0, tServer: result.serverTime }); }).catch(() => {});
+        const request = payload?.playing === true && session
+          ? session.request('activity', { playing: true })
+          : fetch(`${base}/api/time`, { credentials: 'include', signal: AbortSignal.timeout(5000) }).then(r => r.json());
+        request.then(result => {
+          if (!stopped) ack?.({ t0: payload.t0, tServer: result.serverTime });
+        }).catch(() => {});
       }
     },
     disconnect() { stopped = true; socket.connected = false; session?.close(); },

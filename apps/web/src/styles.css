@@ -1708,6 +1708,8 @@ textarea.input {
   gap: 12px;
 }
 
+.now-head .now-favorite { display: inline-flex; }
+
 .now-head strong {
   color: var(--text);
   font-size: 13.5px;
@@ -2249,8 +2251,13 @@ textarea.input {
   /* The transport row now carries the actions; the copy under the queue
      would be a duplicate that only shows up after scrolling. */
   .queue-actions {
-    display: none;
+    display: flex;
+    gap: 10px;
   }
+
+  .queue-actions .queue-discovery-action { display: none; }
+
+  .now-head .now-favorite { display: none; }
 
   .seek {
     height: 30px;
@@ -2393,8 +2400,11 @@ textarea.input {
   }
 
   .queue-actions {
-    display: none;
+    display: flex;
+    gap: 10px;
   }
+
+  .queue-actions .queue-discovery-action { display: none; }
 }
 
 @media (hover: none) {
