@@ -99,21 +99,22 @@ async function sessionFor(db, request, roomId) {
   return session;
 }
 
-// Username-only accounts. The token is a bearer credential issued by
-// /api/auth/login; no password exists by design.
+// Regular accounts are provisioned by the computer administrator. The fixed
+// admin/admin entry maps to the reserved computer account.
 const ACCOUNT_COLUMNS = 'u.id, u.username, u.display_name AS displayName, u.is_computer AS isComputer, u.public_key AS publicKey, u.public_key_id AS publicKeyId, u.computer_seen_at AS computerSeenAt';
 const accountJson = row => ({
   id: row.id,
   username: row.username,
   displayName: row.displayName,
   isComputer: Boolean(row.isComputer),
+  isAdmin: Boolean(row.isAdmin),
 });
 
 async function userForAccountToken(db, value) {
   const token = String(value || '');
   if (!token || token.length > 100) return null;
   return first(db,
-    `SELECT ${ACCOUNT_COLUMNS} FROM account_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?`,
+    `SELECT ${ACCOUNT_COLUMNS}, t.is_admin AS isAdmin FROM account_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ?`,
     await hash(token));
 }
 
@@ -125,6 +126,12 @@ async function accountFor(db, request) {
 async function requireAccount(db, request) {
   const user = await accountFor(db, request);
   if (!user) fail('auth_required', 401);
+  return user;
+}
+
+async function requireAdmin(db, request) {
+  const user = await requireAccount(db, request);
+  if (!user.isAdmin) fail('admin_only', 403);
   return user;
 }
 
@@ -174,25 +181,26 @@ export async function api(request, env) {
 
   if (path === '/api/auth/login' && request.method === 'POST') {
     const input = await body(request);
+    if (String(input.username || '').trim().toLowerCase() === 'admin') fail('bad_credentials', 401);
     const username = cleanUsername(input.username);
     if (!isValidUsername(username)) fail('bad_username');
+    if (isComputerUsername(username)) fail('account_not_found', 404);
+    const usernameKey = username.toLowerCase();
+    const user = await first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.username_key = ? AND is_computer = 0`, usernameKey);
+    if (!user) fail('account_not_found', 404);
     const now = Date.now();
-    let user;
-    if (isComputerUsername(username)) {
-      user = await ensureComputerUser(db, now);
-    } else {
-      const usernameKey = username.toLowerCase();
-      user = await first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.username_key = ?`, usernameKey);
-      if (!user) {
-        await run(db, 'INSERT OR IGNORE INTO users (id, username, username_key, display_name, is_computer, created_at) VALUES (?, ?, ?, ?, 0, ?)',
-          `u-${random(9)}`, username, usernameKey, username, now);
-        user = await first(db, `SELECT ${ACCOUNT_COLUMNS} FROM users u WHERE u.username_key = ?`, usernameKey);
-      }
-    }
-    if (!user) fail('account_unavailable', 503);
     const token = random(24);
     await run(db, 'INSERT INTO account_tokens (token_hash, user_id, created_at) VALUES (?, ?, ?)', await hash(token), user.id, now);
     return json({ user: accountJson(user), token });
+  }
+  if (path === '/api/auth/admin-login' && request.method === 'POST') {
+    const input = await body(request);
+    if (input.username !== 'admin' || input.password !== 'admin') fail('bad_credentials', 401);
+    const now = Date.now();
+    const user = await ensureComputerUser(db, now);
+    const token = random(24);
+    await run(db, 'INSERT INTO account_tokens (token_hash, user_id, created_at, is_admin) VALUES (?, ?, ?, 1)', await hash(token), user.id, now);
+    return json({ user: accountJson({ ...user, isAdmin: 1 }), token });
   }
   if (path === '/api/auth/me' && request.method === 'GET') {
     const user = await requireAccount(db, request);
@@ -250,6 +258,32 @@ export async function api(request, env) {
         idleExpiresAt: room.lastActive + ROOM_IDLE_MS,
       })),
     });
+  }
+  if (path === '/api/admin/users' && (request.method === 'GET' || request.method === 'POST')) {
+    await requireAdmin(db, request);
+    if (request.method === 'GET') {
+      const users = await rows(db, 'SELECT id, username, display_name AS displayName, created_at AS createdAt FROM users WHERE is_computer = 0 ORDER BY username_key LIMIT 200');
+      return json({ users });
+    }
+    const input = await body(request);
+    const username = cleanUsername(input.username);
+    if (!isValidUsername(username) || isComputerUsername(username) || username.toLowerCase() === 'admin') fail('bad_username');
+    const usernameKey = username.toLowerCase();
+    const exists = await first(db, 'SELECT id FROM users WHERE username_key = ?', usernameKey);
+    if (exists) fail('username_taken', 409);
+    const now = Date.now();
+    const id = `u-${random(9)}`;
+    const created = await run(db, 'INSERT OR IGNORE INTO users (id, username, username_key, display_name, is_computer, created_at) VALUES (?, ?, ?, ?, 0, ?)', id, username, usernameKey, username, now);
+    if (!created.meta.changes) fail('username_taken', 409);
+    return json({ user: { id, username, displayName: username, createdAt: now } }, 201);
+  }
+  const computerRoomMatch = /^\/api\/computer\/rooms\/([A-Z0-9]{6})$/.exec(path);
+  if (computerRoomMatch && request.method === 'DELETE') {
+    const user = await requireAdmin(db, request);
+    const room = await first(db, 'SELECT id FROM rooms WHERE id = ? AND computer_key_id = ? AND computer_key IS NOT NULL', computerRoomMatch[1], user.publicKeyId || '');
+    if (!room) fail('room_not_found', 404);
+    await run(db, 'DELETE FROM rooms WHERE id = ?', room.id);
+    return json({ ok: true, roomId: room.id });
   }
 
   if (path === '/api/rooms' && request.method === 'POST') {

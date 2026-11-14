@@ -17,7 +17,7 @@ import {
   requestComputerRooms,
   wrapRoomKeyForComputer,
 } from './computer-key.js';
-import { clearAccount, currentAccount, login, saveAccount, verifyAccount } from './account.js';
+import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
 import { roomPositionMs } from './playback-clock.js';
@@ -267,7 +267,12 @@ function ThemeToggle({ theme, onToggle }) {
 }
 
 function LoginScreen({ onLogin }) {
-  const [username, setUsername] = useState('');
+  const isMobile = Boolean(navigator.userAgentData?.mobile)
+    || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const [adminEntry, setAdminEntry] = useState(!isMobile);
+  const [username, setUsername] = useState(() => (isMobile ? '' : 'admin'));
+  const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [theme, toggleTheme] = useTheme();
@@ -282,7 +287,9 @@ function LoginScreen({ onLogin }) {
     setBusy(true);
     setError('');
     try {
-      const account = await login(SERVER_URL, name);
+      const account = adminEntry
+        ? await loginAdmin(SERVER_URL, name, password)
+        : await login(SERVER_URL, name);
       if (!account) throw new Error('登录失败');
       onLogin(account);
     } catch (err) {
@@ -301,11 +308,7 @@ function LoginScreen({ onLogin }) {
         <section className="gate-card" aria-labelledby="login-title">
           <div>
             <p className="eyebrow">WatchTogether</p>
-            <h1 id="login-title">输入用户名</h1>
-            <p className="panel-note">
-              不用密码。用户名用来标记房间和成员。
-              电脑端请用预设账号 <code>电脑</code> 登录，它负责解析 X 视频。
-            </p>
+            <h1 id="login-title">{adminEntry ? '管理员登录' : (isMobile ? '手机端登录' : '电脑端登录')}</h1>
           </div>
           <form className="form-stack" onSubmit={submit}>
             <label className="field">
@@ -314,31 +317,30 @@ function LoginScreen({ onLogin }) {
                 className="input"
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
-                placeholder="例如 小明"
+                placeholder={adminEntry ? '管理员账号' : '用户名'}
                 maxLength={20}
                 autoComplete="username"
                 autoFocus
               />
             </label>
+            {adminEntry ? (
+              <label className="field">
+                <span>密码</span>
+                <input className="input" type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="current-password" />
+              </label>
+            ) : null}
             <button className="btn primary block" type="submit" disabled={busy}>
               {busy ? '正在进入' : '进入'}
               {busy ? null : <Icon name="arrow-right" size={17} />}
             </button>
           </form>
-          <button
-            type="button"
-            className="text-button login-alt"
-            disabled={busy}
-            onClick={(event) => submit(event, 'computer')}
-          >
-            <Icon name="monitor" size={15} />
-            这台设备是电脑端
-          </button>
+          <button type="button" className="text-button login-alt" disabled={busy} onClick={() => {
+            setAdminEntry(value => !value);
+            setUsername(adminEntry ? '' : 'admin');
+            setPassword('');
+            setError('');
+          }}>{adminEntry ? '普通用户登录' : '管理员入口'}</button>
           {error ? <p className="error" role="alert">{error}</p> : null}
-          <p className="entry-note">
-            <Icon name="lock" size={14} />
-            用户名不设密码，任何人都能用同一个名字登录。房间内容仍由链接里的密钥保护。
-          </p>
         </section>
       </main>
     </div>
@@ -361,12 +363,25 @@ function Home({ account, onLogout }) {
   const [computerOnline, setComputerOnline] = useState(false);
   const [computerKeyId, setComputerKeyId] = useState('');
   const [computerRooms, setComputerRooms] = useState([]);
+  const [computerDestroying, setComputerDestroying] = useState('');
+  const [computerDestroyConfirm, setComputerDestroyConfirm] = useState('');
+  const [adminUsers, setAdminUsers] = useState([]);
+  const [newUsername, setNewUsername] = useState('');
+  const [userCreateError, setUserCreateError] = useState('');
+  const [userCreateBusy, setUserCreateBusy] = useState(false);
+  const [homeToast, setHomeToast] = useState('');
   const [computerBusy, setComputerBusy] = useState(false);
   const [computerNotice, setComputerNotice] = useState('');
   const [computerError, setComputerError] = useState('');
   const [theme, toggleTheme] = useTheme();
   const isPublic = mode === 'public';
   const user = account.user;
+
+  useEffect(() => {
+    if (!homeToast) return undefined;
+    const timer = setTimeout(() => setHomeToast(''), 4500);
+    return () => clearTimeout(timer);
+  }, [homeToast]);
 
   useEffect(() => {
     let alive = true;
@@ -406,6 +421,13 @@ function Home({ account, onLogout }) {
         if (!alive) return;
         setComputerKeyId(data?.keyId || info?.keyId || '');
         setComputerRooms(Array.isArray(data?.rooms) ? data.rooms : []);
+        const userResponse = await fetch(`${SERVER_URL}/api/admin/users`, {
+          headers: { Authorization: `Bearer ${account.token}` },
+        });
+        if (userResponse.ok) {
+          const userData = await userResponse.json();
+          setAdminUsers(Array.isArray(userData.users) ? userData.users : []);
+        }
         setComputerError('');
       } catch (err) {
         if (alive) setComputerError(err.status === 403 ? '当前账号不是电脑端账号' : `房间状态读取失败：${err.message}`);
@@ -419,10 +441,58 @@ function Home({ account, onLogout }) {
     };
   }, [user.isComputer, account.token]);
 
+  async function createManagedUser(event) {
+    event.preventDefault();
+    const username = newUsername.trim();
+    setUserCreateBusy(true);
+    setUserCreateError('');
+    setHomeToast('正在添加用户…');
+    try {
+      const response = await fetch(`${SERVER_URL}/api/admin/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${account.token}` },
+        body: JSON.stringify({ username }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error === 'username_taken' ? '这个用户名已存在' : data.error === 'bad_username' ? '用户名格式不符合要求' : data.error || `HTTP ${response.status}`);
+      setAdminUsers(users => [...users, data.user].sort((a, b) => a.username.localeCompare(b.username)));
+      setNewUsername('');
+      setHomeToast(`已添加用户「${data.user.displayName}」`);
+    } catch (err) {
+      setUserCreateError(`添加用户失败：${err.message}`);
+      setHomeToast(`添加用户失败：${err.message}`);
+    } finally {
+      setUserCreateBusy(false);
+    }
+  }
+
+  async function destroyComputerRoom(roomId) {
+    setComputerDestroying(roomId);
+    setComputerError('');
+    setHomeToast(`正在销毁房间 ${roomId}…`);
+    try {
+      const response = await fetch(`${SERVER_URL}/api/computer/rooms/${roomId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${account.token}` },
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      setComputerRooms(rooms => rooms.filter(room => room.roomId !== roomId));
+      setComputerDestroyConfirm('');
+      setHomeToast(`房间 ${roomId} 已销毁`);
+    } catch (err) {
+      setComputerError(`销毁房间失败：${err.message}`);
+      setHomeToast(`销毁房间失败：${err.message}`);
+    } finally {
+      setComputerDestroying('');
+    }
+  }
+
   async function pairComputer() {
     setComputerBusy(true);
     setComputerNotice('');
     setComputerError('');
+    setHomeToast('正在连接电脑端扩展…');
     try {
       await pairComputerExtension(extensionId, {
         serverUrl: SERVER_URL,
@@ -431,8 +501,10 @@ function Home({ account, onLogout }) {
       });
       localStorage.setItem('wt:extensionId', extensionId.trim());
       setComputerNotice('已连接。扩展会保持在线，自动服务所有房间。');
+      setHomeToast('电脑端扩展已连接');
     } catch (err) {
       setComputerError(`配对失败：${err.message}`);
+      setHomeToast(`配对失败：${err.message}`);
     } finally {
       setComputerBusy(false);
     }
@@ -543,7 +615,7 @@ function Home({ account, onLogout }) {
           </ol>
         </section>
 
-        {user.isComputer ? (
+        {user.isAdmin ? (
           <section className="entry-card" aria-labelledby="computer-card-title">
             <div className="entry-card-head">
               <h2 id="computer-card-title">电脑端</h2>
@@ -597,6 +669,16 @@ function Home({ account, onLogout }) {
                           </span>
                         </span>
                       </div>
+                      {computerDestroyConfirm === room.roomId ? (
+                        <div className="button-row">
+                          <button className="btn danger" type="button" disabled={Boolean(computerDestroying)} onClick={() => destroyComputerRoom(room.roomId)}>
+                            {computerDestroying === room.roomId ? '正在销毁' : '确认销毁'}
+                          </button>
+                          <button className="btn secondary" type="button" onClick={() => setComputerDestroyConfirm('')}>取消</button>
+                        </div>
+                      ) : (
+                        <button className="text-button queue-remove" type="button" onClick={() => setComputerDestroyConfirm(room.roomId)}>销毁房间</button>
+                      )}
                     </article>
                   ))}
                 </div>
@@ -605,6 +687,28 @@ function Home({ account, onLogout }) {
                   还没有房间。其他人创建房间后会自动出现在这里。
                 </p>
               )}
+            </div>
+
+            <div className="computer-rooms">
+              <div className="computer-rooms-head">
+                <span>用户管理</span>
+                <span className="meta">{adminUsers.length}</span>
+              </div>
+              <form className="form-stack" onSubmit={createManagedUser}>
+                <label className="field">
+                  <span>新用户名</span>
+                  <input className="input" value={newUsername} onChange={event => setNewUsername(event.target.value)} maxLength={20} autoComplete="off" />
+                </label>
+                <button className="btn secondary block" type="submit" disabled={userCreateBusy || !newUsername.trim()}>
+                  {userCreateBusy ? '正在添加' : '添加用户'}
+                </button>
+              </form>
+              {userCreateError ? <p className="error" role="alert">{userCreateError}</p> : null}
+              <div className="computer-room-list">
+                {adminUsers.map(managedUser => (
+                  <div className="public-card" key={managedUser.id}><strong>{managedUser.displayName}</strong><span className="meta">{managedUser.username}</span></div>
+                ))}
+              </div>
             </div>
 
             <p className="entry-note">
@@ -618,7 +722,7 @@ function Home({ account, onLogout }) {
           <div className="entry-card-head">
             <h2 id="entry-card-title">进入放映</h2>
             <span className="meta">
-              {isPublic ? '公开房间' : mode === 'solo' ? '单人 · 不同步' : '端到端加密'}
+              {isPublic ? '公开房间' : mode === 'solo' ? '单人房间' : '端到端加密'}
             </span>
           </div>
 
@@ -631,7 +735,7 @@ function Home({ account, onLogout }) {
               onClick={() => setMode('solo')}
             >
               <strong>私人房间</strong>
-              <small>只有你，不同步；电脑端提供视频队列</small>
+              <small>仅自己使用；电脑端提供视频队列</small>
             </button>
             <button
               type="button"
@@ -671,7 +775,7 @@ function Home({ account, onLogout }) {
           {mode === 'solo' ? (
             <p className="entry-note">
               <Icon name="monitor" size={14} />
-              只有你能进入，不同步。电脑端会自动接管视频队列，不用再打开房间页。
+              只有你能进入。电脑端会自动接管视频队列，不用再打开房间页。
             </p>
           ) : null}
 
@@ -779,6 +883,7 @@ function Home({ account, onLogout }) {
           </p>
         </details>
       </footer>
+      {homeToast ? <FloatingToast message={homeToast} onDismiss={() => setHomeToast('')} /> : null}
     </div>
   );
 }
@@ -3108,6 +3213,78 @@ function Room({ roomId, account, onLogout }) {
         </section>
 
         <aside className="side">
+          <section className="panel" aria-labelledby="members-title">
+            <div className="panel-head">
+              <h2 id="members-title">房间成员</h2>
+              <span className="meta">{people.length}/{capacity}</span>
+            </div>
+            {people.length ? (
+              <ul className="room-member-list">
+                {people.map(person => (
+                  <li key={person.clientId}>
+                    <span className={`status-dot ${person.isComputer ? 'on' : ''}`} />
+                    <strong>{person.name || person.username || '成员'}</strong>
+                    {person.isComputer ? <span className="meta">电脑端</span> : null}
+                  </li>
+                ))}
+              </ul>
+            ) : <p className="panel-note">当前没有在线成员</p>}
+          </section>
+          <section className="panel" aria-labelledby="discover-title">
+            <div className="panel-head">
+              <h2 id="discover-title">发现</h2>
+              <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
+            </div>
+            <form
+              className="form-stack"
+              onSubmit={(event) => {
+                event.preventDefault();
+                requestSearch({
+                  query: searchQuery,
+                  autoPlay: !currentItemRef.current,
+                  insertAfterId: currentItemRef.current?.id || '',
+                });
+              }}
+            >
+              <label className="field">
+                <span>关键词</span>
+                <input
+                  className="input"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder="例如 猫、街舞、宇宙"
+                  maxLength={MAX_SEARCH_QUERY}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+              <div className="button-row">
+                <button
+                  className="btn primary"
+                  type="submit"
+                  disabled={!agentConnected || searchBusy || !searchQuery.trim()}
+                >
+                  <Icon name="search" size={16} />
+                  {searchBusy ? '正在搜索' : '搜索视频'}
+                </button>
+                <button
+                  className="btn secondary"
+                  type="button"
+                  onClick={randomSearch}
+                  disabled={!agentConnected || searchBusy}
+                  title="随机挑一个话题，从 x.com 搜视频并插到当前视频后面"
+                >
+                  <Icon name="shuffle" size={16} />
+                  随便看看
+                </button>
+              </div>
+            </form>
+            <p className="panel-note">
+              搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
+              结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。
+            </p>
+          </section>
+
           <section className="panel" aria-labelledby="parse-title">
             <div className="panel-head">
               <h2 id="parse-title">{role === 'host' ? '解析台' : '载入视频'}</h2>
@@ -3197,61 +3374,6 @@ function Room({ roomId, account, onLogout }) {
                 </button>
               </div>
             </details>
-          </section>
-
-          <section className="panel" aria-labelledby="discover-title">
-            <div className="panel-head">
-              <h2 id="discover-title">发现</h2>
-              <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
-            </div>
-            <form
-              className="form-stack"
-              onSubmit={(event) => {
-                event.preventDefault();
-                requestSearch({
-                  query: searchQuery,
-                  autoPlay: !currentItemRef.current,
-                  insertAfterId: currentItemRef.current?.id || '',
-                });
-              }}
-            >
-              <label className="field">
-                <span>关键词</span>
-                <input
-                  className="input"
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder="例如 猫、街舞、宇宙"
-                  maxLength={MAX_SEARCH_QUERY}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-              <div className="button-row">
-                <button
-                  className="btn primary"
-                  type="submit"
-                  disabled={!agentConnected || searchBusy || !searchQuery.trim()}
-                >
-                  <Icon name="search" size={16} />
-                  {searchBusy ? '正在搜索' : '搜索视频'}
-                </button>
-                <button
-                  className="btn secondary"
-                  type="button"
-                  onClick={randomSearch}
-                  disabled={!agentConnected || searchBusy}
-                  title="随机挑一个话题，从 x.com 搜视频并插到当前视频后面"
-                >
-                  <Icon name="shuffle" size={16} />
-                  随便看看
-                </button>
-              </div>
-            </form>
-            <p className="panel-note">
-              搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
-              结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。
-            </p>
           </section>
 
           {ownerToken ? (
@@ -3406,6 +3528,17 @@ function Room({ roomId, account, onLogout }) {
           端到端加密 · 视频直连 X CDN
         </span>
       </footer>
+      {toastMessage ? <FloatingToast message={toastMessage} busy={['\u6b63\u5728', '\u5df2\u8bf7\u6c42', '\u89e3\u6790\u4e2d', '\u641c\u7d22\u4e2d'].some(prefix => toastMessage.startsWith(prefix))} /> : null}
+    </div>
+  );
+}
+
+function FloatingToast({ message, busy = false, onDismiss }) {
+  return (
+    <div className={`floating-toast${busy ? ' is-busy' : ''}`} role="status" aria-live="polite">
+      {busy ? <span className="toast-spinner" aria-hidden="true" /> : <span className="toast-indicator" aria-hidden="true">✓</span>}
+      <span>{message}</span>
+      {onDismiss ? <button type="button" className="toast-dismiss" onClick={onDismiss} aria-label="关闭提示">×</button> : null}
     </div>
   );
 }

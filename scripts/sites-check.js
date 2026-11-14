@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import worker from '../worker/index.js';
 import { localD1 } from './local-d1.js';
 import { serveWorker } from './dev-sites.js';
@@ -22,9 +23,23 @@ const until = async predicate => {
   while (!predicate()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 30)); }
 };
 try {
+  const adminLogin = await request('/api/auth/admin-login', { username: 'admin', password: 'admin' });
+  assert.equal(adminLogin.status, 200);
+  const computer = adminLogin.data;
+  const legacyComputerToken = 'legacy-computer-token-for-authorization-check';
+  db.sqlite.prepare('INSERT INTO account_tokens (token_hash, user_id, created_at) VALUES (?, ?, ?)')
+    .run(createHash('sha256').update(legacyComputerToken).digest('hex'), 'u-computer', Date.now());
+  assert.equal((await request('/api/auth/admin-login', { username: 'admin', password: 'wrong' })).status, 401);
+  assert.equal((await request('/api/auth/login', { username: 'self-register' })).status, 404);
+  assert.equal((await request('/api/auth/login', { username: 'computer' })).status, 404);
+  assert.equal((await request('/api/admin/users', { username: 'unauthorized' })).status, 401);
+  assert.equal((await request('/api/admin/users', { username: 'owner' }, computer.token)).status, 201);
+  assert.equal((await request('/api/admin/users', { username: 'viewer' }, computer.token)).status, 201);
+  assert.equal((await request('/api/admin/users', { username: 'owner' }, computer.token)).status, 409);
   const owner = (await request('/api/auth/login', { username: 'owner' })).data;
   const viewer = (await request('/api/auth/login', { username: 'viewer' })).data;
-  const computer = (await request('/api/auth/login', { username: 'computer' })).data;
+  assert.equal((await request('/api/admin/users', null, owner.token)).status, 403);
+  assert.equal((await request('/api/admin/users', null, legacyComputerToken)).status, 403);
   assert.equal(computer.user.isComputer, true);
   assert.equal((await request('/api/rooms', {})).status, 401);
 
@@ -113,6 +128,9 @@ try {
   assert.ok(servedBoth.data.rooms.some(room => room.roomId === roomB.data.roomId));
   assert.equal(await unwrapRoomKey(pair.privateKey, roomB.data.roomId,
     servedBoth.data.rooms.find(room => room.roomId === roomB.data.roomId).wrappedKey), keyB);
+  assert.equal((await request(`/api/computer/rooms/${roomB.data.roomId}`, null, owner.token, 'DELETE')).status, 403);
+  assert.equal((await request(`/api/computer/rooms/${roomB.data.roomId}`, null, legacyComputerToken, 'DELETE')).status, 403);
+  assert.equal((await request(`/api/computer/rooms/${roomB.data.roomId}`, null, computer.token, 'DELETE')).status, 200);
 
   const joinA = await request(`/api/rooms/${roomA.data.roomId}/computer-join`, {}, computer.token);
   assert.equal(joinA.status, 200);

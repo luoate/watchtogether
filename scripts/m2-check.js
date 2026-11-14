@@ -205,18 +205,30 @@ function waitForDecrypted(socket, cipher, predicate, timeoutMs = 25_000) {
 }
 
 async function main() {
-  const account = async (username) => {
-    const response = await fetch(`${BASE}/api/auth/login`, {
+  const computerResponse = await fetch(`${BASE}/api/auth/admin-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'admin' }),
+    });
+  assert(computerResponse.ok, `admin login returned ${computerResponse.status}`);
+  const computer = await computerResponse.json();
+  const createAccount = async (username) => {
+    const response = await fetch(`${BASE}/api/admin/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${computer.token}` },
+      body: JSON.stringify({ username }),
+    });
+    assert([201, 409].includes(response.status), `create user ${username} returned ${response.status}`);
+    const login = await fetch(`${BASE}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username }),
     });
-    assert(response.ok, `login ${username} returned ${response.status}`);
-    return response.json();
+    assert(login.ok, `login ${username} returned ${login.status}`);
+    return login.json();
   };
-  const owner = await account('m2-owner');
-  const viewer = await account('m2-viewer');
-  const computer = await account('computer');
+  const owner = await createAccount('m2-owner');
+  const viewer = await createAccount('m2-viewer');
   assert(computer.user.isComputer, 'computer account flag missing');
 
   const anonymousCreate = await fetch(`${BASE}/api/rooms`, { method: 'POST' });

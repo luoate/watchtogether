@@ -42,8 +42,22 @@ export async function login(serverUrl, username) {
   });
   const data = await readJson(response);
   if (!response.ok) {
-    throw new Error(data.error === 'bad_username' ? '用户名需要 1-20 个字母、数字、汉字、下划线或短横线' : (data.error || `HTTP ${response.status}`));
+    throw new Error(data.error === 'bad_username'
+      ? '用户名需要 1-20 个字母、数字、汉字、下划线或短横线'
+      : data.error === 'account_not_found' ? '用户不存在，请联系管理员添加'
+        : (data.error || `HTTP ${response.status}`));
   }
+  return saveAccount({ token: data.token, user: data.user });
+}
+
+export async function loginAdmin(serverUrl, username, password) {
+  const response = await fetch(`${serverUrl}/api/auth/admin-login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const data = await readJson(response);
+  if (!response.ok) throw new Error(data.error === 'bad_credentials' ? '账号或密码错误' : (data.error || `HTTP ${response.status}`));
   return saveAccount({ token: data.token, user: data.user });
 }
 
