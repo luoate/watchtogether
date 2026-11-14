@@ -7,6 +7,7 @@ export const MSG = Object.freeze({
   AGENT_FETCH: 'agent:fetch',
   AGENT_ERROR: 'agent:error',
   QUEUE_ADD: 'queue:add',
+  QUEUE_SET: 'queue:set',
   QUEUE_NEXT: 'queue:next',
   QUEUE_PREV: 'queue:prev',
   QUEUE_JUMP: 'queue:jump',
@@ -17,6 +18,7 @@ export const MSG = Object.freeze({
   SEARCH_ITEMS: 'search:items',
   SYNC_REQUEST: 'sync:request',
   SYNC_STATE: 'sync:state',
+  SEEN_STATE: 'seen:state',
 });
 
 export const MAX_QUEUE_ITEMS = 100;

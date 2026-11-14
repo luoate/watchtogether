@@ -8,7 +8,7 @@
 2. 电脑端扩展能通过已登录的 x.com 标签页请求 `ImmersiveMedia` 相关视频流、`SearchTimeline` 关键词搜索；
 3. 房间消息用 AES-256-GCM 加密：`localhost`/HTTPS 走浏览器 Web Crypto，局域网 HTTP 自动走 `@noble` 纯 JS 回退，服务器只转发密文；
 4. 手机/另一个浏览器能用 URL fragment 里的房间密钥解密，同步播放状态和共享队列；公开房间没有 `#k=`，密钥由房间号本地推导；
-5. 队列支持上一条/下一条/跳转/自动连播/预取，方向键和按钮都能操作；“更多这类”和搜索会把结果插到当前视频后面；手机端不把纵向滑动当作切条，避免误触。
+5. 队列支持上一条/下一条/跳转/自动连播/预取，方向键和按钮都能操作；“更多这类”和搜索会把结果插到当前视频后面；收藏可以一键换成播放队列，发现面板可以预设关键词按钮，点一下自动搜索并加进队列；手机端不把纵向滑动当作切条，避免误触。
 6. 播放同步允许有界漂移：小偏差靠调速追上，只有超过 4 秒才硬跳，不为了“严格一致”牺牲播放流畅度；
 7. 手机端单击视频不再暂停（只认鼠标/触控笔），播放器可全屏，全屏内保留上一条/播放/下一条，以及“更多这类”和“补充推荐”；底部为手机手势条留出安全距离；
 8. 房主可以在房间内重命名公开房间或销毁房间；销毁会通知所有客户端、关闭解析端连接并删除房间记录；
@@ -27,7 +27,7 @@ watchtogether/
 │       ├── content/  x.com 内容脚本（ImmersiveMedia / SearchTimeline / xapi.js）
 │       └── src/      Agent、syndication、feed 标签页桥
 ├── worker/           Cloudflare Sites Worker + D1 盲中继（账号、房间模式同样支持）
-├── drizzle/          D1 迁移：0001 账号、0002 房间模式
+├── drizzle/          D1 迁移：0001 账号、0002 房间模式、0003 电脑端、0004 管理员、0005 个人资料库
 ├── packages/
 │   └── shared/       信封协议、Web Crypto、常量、公开房间密钥派生、轮询传输
 ├── scripts/
@@ -78,15 +78,15 @@ npm run dev:web
    - “加载已解压的扩展程序”，选择
      `C:\Users\admin\Desktop\videotogether\watchtogether\apps\extension`
    - 复制扩展卡片上的 **ID**（32 位字母）
-   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.5.0**。
-4. 在电脑的 Chrome 里打开 <https://x.com/home> 并登录，保留这个标签页。相关视频流（`ImmersiveMedia`）由这个标签页用你自己的登录态请求；服务器和手机都不会直接访问 x.com。
+   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.6.0**。
+4. 在电脑的 Chrome 里登录 <https://x.com/home>，登录一次即可。**不需要提前打开或一直保留 x.com 页面**：第一次需要登录态（相关视频、搜索、受限推文解析）时，扩展会自动在后台打开一个 x.com 标签页，不抢占当前标签页，并复用它服务所有房间。若这个后台标签页显示未登录，在里面登录一次即可；之后关掉它也没关系，下次用到时扩展会再自动打开并沿用登录状态。相关视频流（`ImmersiveMedia`）由这个标签页用你自己的登录态请求；服务器和手机都不会直接访问 x.com。
 5. 在电脑上用 **电脑** 账号登录主页，把扩展 ID 填进“电脑端”卡片，点“连接电脑端扩展”。这是一次性配对：扩展把 `{serverUrl, agentUrl, computerToken}` 存进 `chrome.storage.local`，生成一对 P-256 密钥并登记公钥，之后保持在线。卡片会显示在线状态和正在服务的房间。
 6. 用任意其他账号创建房间（单人、一起看或公开都可以）。网页把房间密钥包装给电脑端公钥后交给服务器；扩展在几秒内取回、本地解包、加入房间，房间的“解析端”变为在线。整个过程不需要在电脑上打开房间页。
 7. 在“推文 ID 或链接”里填入推文 ID 或完整链接，例如
    `https://x.com/Tessatosx/status/2121133119130751111/video/1`，点“解析并载入”。
    带 `/video/1` 后缀、手机分享出来的 `?s=20` 参数都能识别；解析只取其中的 status ID。观看端也可以粘贴，请求由房间里的电脑端扩展处理。
-8. 电脑端扩展先请求公开的 syndication 接口。若该推文对游客是 `TweetTombstone`（年龄限制、敏感内容等），扩展会自动改用已登录的 x.com 标签页走 `TweetResultByRestId` GraphQL（和 yt-dlp 用 cookies 解析的是同一层数据），再把 MP4 变体加密成 `item` 发回房间。视频出现在页面上。
-9. 点“刷相关视频”，电脑端会通过 x.com 标签页请求相关视频，加密成 `feed:items` 追加到共享队列。若这个种子返回 0 条，网页会自动换队列里的另一条视频再试（最多 3 次）。之后可以：
+8. 电脑端扩展先请求公开的 syndication 接口。若该推文对游客是 `TweetTombstone`（年龄限制、敏感内容等），扩展会自动改用已登录的 x.com 后台标签页（没有就自动打开一个）走 `TweetResultByRestId` GraphQL（和 yt-dlp 用 cookies 解析的是同一层数据），再把 MP4 变体加密成 `item` 发回房间。视频出现在页面上。
+9. 点“刷相关视频”，电脑端会通过已登录的 x.com 后台标签页请求相关视频，加密成 `feed:items` 追加到共享队列。若这个种子返回 0 条，网页会自动换队列里的另一条视频再试（最多 3 次）。之后可以：
    - 键盘 `↓` / `J` 下一条，`↑` / `K` 上一条；
    - 点“下一条/上一条”或队列里的胶囊跳转；手机上的纵向滑动不再切换视频，避免误触；
    - 视频播完后自动切到队列下一条；如果已经是最后一条，会自动再拉一批相关视频。
@@ -149,12 +149,25 @@ npm run dev:web
 
 ### 关键词搜索与随机推荐
 
-- 请求前会先向 x.com 标签页发一个轻量 `wt-ping`（2 秒超时），确认 content script 还活着并返回能力列表。没有响应、版本过旧或缺少 `searchVideos` 时，扩展用 `chrome.scripting.executeScript` 补注入 `content/xapi.js` / `content/feed.js`，然后重试一次；不刷新页面，也不丢当前滚动位置。多个 x.com 标签页会并行探测，优先用活跃标签页；一个失效标签页不会拖住整个请求。补注入仍失败时，错误信息会明确提示刷新该标签页。
+- 请求前会先向可用的 x.com 标签页发一个轻量 `wt-ping`（2 秒超时），确认 content script 还活着并返回能力列表。没有响应、版本过旧或缺少 `searchVideos` 时，扩展用 `chrome.scripting.executeScript` 补注入 `content/xapi.js` / `content/feed.js`，然后重试一次；不刷新页面，也不丢当前滚动位置。多个 x.com 标签页会并行探测，优先用活跃标签页；一个失效标签页不会拖住整个请求。补注入仍失败时，错误信息会明确提示刷新该标签页。
+- 如果浏览器里一个 x.com 标签页都没有，扩展会用 `chrome.tabs.create({ active: false })` 在后台打开 `https://x.com/home`，等页面加载完再发请求，并设置 `autoDiscardable: false` 防止被内存节省功能回收。这个后台标签页由所有房间共用，不会抢占当前页面；用户不需要手动保持任何 x.com 页面打开。
 - “发现”面板只在解析端（电脑扩展）在线时可用。关键词最多 120 字，去掉控制字符并 trim 后，以 `search:request` 密文信封发出。
 - 扩展用已登录的 x.com 标签页调用动态 queryId 的 `SearchTimeline`，产品选 `Top`，固定加 `filter:videos`，把结果清洗成和推荐流相同的条目格式，再以 `search:items` 加密回房间。
 - “随便看看”从内置话题列表里随机抽一个词，等同于搜索；它不需要额外接口。
 - 搜索结果默认插到当前视频后面（`insertAfterId`），并自动跳到第一条播放；如果当前视频已经不在队列里，就追加到队尾。所有客户端用同一个 `insertQueue` 重放，顺序一致。
 - “更多这类”用当前视频的 ID/handle 作为种子请求相关视频，插到当前视频后面，但**不**自动切走，正在看的视频不中断。“补充推荐”仍然追加到队尾。
+
+### 收藏与关键词按钮
+
+- 播放器传输条里的“收藏”把当前视频存进**当前账号**（本机缓存 `localStorage` 键 `wt:favorites:v1:<userId>`，最多 300 条）。收藏连同视频变体直链一起保存，之后不经过 x.com 也能重新入队；按账号保存，所有房间共用同一份。
+- “收藏”面板里，单条收藏可以“入队”或点标题直接载入；点“用收藏当队列”会用收藏列表**替换**房间队列（`queue:set` 密文事件），选中最新一条并暂停等待播放，其他设备同步得到同样的队列。一条消息最多放得下约 40 KB 的条目，超出的收藏不会放进这一次队列。
+- “发现”面板可以维护最多 16 个关键词按钮（本机缓存 `localStorage` 键 `wt:topics:v1:<userId>`）。点一下按钮会填入关键词并立即发起搜索，结果按现有规则插到当前视频后面，不打断正在播放的视频。
+- 两者都属于**账号而不是房间**。浏览器会自动用内置固定密钥做 AES-256-GCM 加密，再上传到 `PUT /api/me/library`；数据库只保存 `{v, iv, ct, zip?}` 密文。同一账号在任何房间、任何设备看到的是同一份资料。
+- 固定密钥由口令 `123` 派生（`SHA-256("wt-library-fixed-v1|123")`），写在 `apps/web/src/library-sync.js` 里，所以换设备、清浏览器后登录同一账号即可直接读取，不需要抄密钥或手动解锁。
+- 这**不是真正的机密性**：拿到前端代码的人可以推出同一把密钥并解密数据库里的资料。它只让 D1 行在直接翻看、导出或看面板时不可读，属于混淆级保护；真正的隐私仍应依赖房间密钥和站点访问控制。
+- 打开房间时先拉取云端再与本机合并：本机有尚未同步的新条目时本地优先，否则以云端为准；本地改动约 0.9 秒防抖后上传。单条记录的密文上限为 700,000 字符，浏览器会先 gzip 再加密，正常收藏量远低于上限。
+- 旧版本用随机密钥写入、现在无法解密的记录会被忽略，并由本机资料覆盖；本机收藏和关键词仍保留在 `localStorage`，不会因为密钥方案变化而丢失。
+- 只有搜索请求/结果和“用收藏当队列”会以密文信封进入房间；资料同步走独立的账号接口，与房间密钥和房间成员无关。
 
 ### 有界同步
 
@@ -421,6 +434,18 @@ M2 新增：
 - 搜索不再排在相关视频后面：`agent.js` 把 `searchChain` 和 `discoveryChain` 拆开，二者可并行；共享的去重历史在写入前重新读取并合并，后完成的一方能保留另一方刚学到的 id。
 - 新测试 `npm run xapi:check`：18 条断言覆盖严格/乱序字段解析、远距离 queryId 不误配、存储兜底、过期清理、单次强制重试和不缓存空结果。
 
+本轮新增功能（2026-11-14，加密资料同步）：
+
+- 收藏和关键词按钮改为账号级资料：新增 `drizzle/0005_library.sql` 的 `user_library` 表（`user_id` + `kind` 主键，级联删除），Worker 与 Node 开发服务器都提供 `GET /api/me/library` 和 `PUT /api/me/library`。
+- 浏览器端新增 `apps/web/src/library-sync.js`：用口令 `123` 派生的固定密钥做 AES-256-GCM 混淆加密（AAD 绑定账号与 `favorites` / `topics`），必要时先 gzip；所有设备共用同一把内置密钥，不需要手动导入，服务器只收到密文信封。
+- 房间页的“资料同步”面板显示同步状态、上次同步时间和“立即同步 / 重试”，不再要求开启同步或粘贴密钥；面板同时说明固定密钥只提供防直接阅读的混淆，不是机密性保护。
+- 打开房间自动拉取并合并云端资料，本地改动约 0.9 秒防抖上传；云端记录在账号下跨房间共用，和房间密钥、房间成员无关。
+- 上限：单条密文 700,000 字符，请求体 1 MiB；Worker 的 `body()` 支持按路由设置上限，Node 开发服务器只对 `/api/me/library` 放宽 JSON 体积。
+- 测试：`library:check` 覆盖合并、固定密钥跨调用解密、AAD 绑定、gzip、篡改拒绝和共享校验器；`sites:check` 新增账号库鉴权、类型/信封校验、账号隔离、超大记录拒绝。
+- 播放衔接：离屏 `prefetch` 元素从 `preload="metadata"` 改为 `preload="auto"`，并在后台静音播放约 6 秒后暂停，让下一条视频的开头真正进入缓冲区；本机关闭播放时自动停止预加载。
+- “下一条”（自动结束和手动按钮）改为本地先切换、再发送加密 `queue:next`，不再等待房间往返；本机生成的回显因 `fromItemId` 已变化而被忽略，其他设备仍按原逻辑前进。
+- 回归：`library:check`、`queue:check`、`crypto:check`、`sites:check`、`build:web` 全部通过。
+
 本轮新增功能（2026-11-14，账号与单人房间）：
 
 - 用户名登录：`POST /api/auth/login`、`GET /api/auth/me`；无密码，同名即同账号。网页端新增登录页、账号徽标和退出；登录失效（401）时回到登录页，服务器暂时不可达时保留已存登录。
@@ -430,6 +455,21 @@ M2 新增：
 - 数据库：`drizzle/0001_accounts.sql`（`users`、`account_tokens`、房间 `owner_user_id`、会话账号字段）和 `drizzle/0002_room_mode.sql`（`rooms.mode`）；Worker 启动后会为首次登录创建账号并写 token 哈希。
 - 房主操作双鉴权：`X-Owner-Token` 或房主账号的 Bearer token 任一通过即可 `PATCH`/`DELETE`；观看账号即使能进房间也会被拒绝。
 - 回归：`m0:check`、`m2:check`、`sites:check`、`m0:extension`（真实 syndication，3 档变体、2176 kbps）、`bridge:check`、`xapi:check`、`queue:check`、`crypto:check`、`npm run build` 全部通过。`sites:check` 覆盖 D1 账号、座位上限、接管、agent 租约、房主操作级联删除，以及真实 HTTP 轮询下的单人房间和解析端配对。
+
+本轮新增功能（2026-11-14，静默 x.com 桥）：
+
+- 不再要求用户手动打开或保留 x.com 标签页。需要登录态时，扩展先查找现成的 x.com 标签页；一个都没有时用 `chrome.tabs.create({ active: false })` 在后台打开 `https://x.com/home`，等页面加载完成后复用其 content script。背景标签页不抢占当前页面，由所有房间和请求共用。
+- 新建的后台标签页会设置 `autoDiscardable: false`，避免 Chrome 内存节省把它回收后每次请求都重新冷启动；如果用户手动关掉，下次请求会自动再开一个。已有 x.com 标签页被内存节省回收时，扩展会自动 reload 恢复，而不是提示用户手动刷新。
+- 并发请求共用同一个打开 Promise，不会同时创建多个 x.com 标签页；后台标签页打开失败或浏览器不允许创建标签页时，错误信息会明确提示手动打开并登录 x.com。
+- 扩展版本升到 **0.6.0**；`bridge:check` 新增 11 条断言，覆盖“没有标签页时自动后台打开”“不抢焦点”“防止回收”“创建失败报错”“已有标签页时不再新开”“被回收标签页自动恢复”。
+
+本轮新增功能（2026-11-14，收藏与关键词按钮）：
+
+- 播放器和发现面板之间的收藏闭环：传输条新增“收藏/已收藏”按钮；“收藏”面板列出当前账号收藏的视频，可以单条“入队”、点标题载入，或“用收藏当队列”整体替换房间队列。
+- 收藏按账号保存在 `localStorage`（`wt:favorites:v1:<userId>`，最多 300 条），带视频变体直链，不依赖 x.com 重新解析；保存失败（存储已满）会提示并保持原列表。
+- 新增加密事件 `queue:set`：收藏列表作为一个密文信封发给房间，所有客户端确定性替换队列并选中同一条；发送前按 UTF-8 字节数打包，避免超过 64 KiB 信封上限。
+- “发现”面板新增用户自己的关键词按钮：最多 16 个，保存在 `wt:topics:v1:<userId>`；点一下即填入关键词并搜索，结果插到当前视频后面，不打断播放。编辑模式可以增删按钮。
+- 新增 `apps/web/src/favorites.js` 与 `apps/web/src/topics.js` 两个无 UI 依赖的模块，以及 `npm run library:check`（28 条断言），覆盖去重、上限、按账号隔离、不安全 URL 过滤和消息打包大小。
 
 ## 配置
 
@@ -479,7 +519,7 @@ PORT=8080 AGENT_PORT=8081 npm run start
   `seq` / `serverTime` 由服务器添加；`nonce`、`ciphertext` 和 AAD 由客户端处理。
 - AAD：`v1|roomId|senderId|clientSeq`。
 - 服务器只保存每个房间最近 500 个密文信封；新加入者拿快照后按 `seq` 重放，按 `senderId + clientSeq` 去重。
-- 队列是事件溯源状态：`item`（`mode: play|append`）、`queue:add`、`queue:next`、`queue:prev`、`queue:jump`、`feed:request`、`feed:items`、`search:request`、`search:items`。所有客户端按 `seq` 重放同一串事件，得到同一队列和当前条目。
+- 队列是事件溯源状态：`item`（`mode: play|append`）、`queue:add`、`queue:set`、`queue:next`、`queue:prev`、`queue:jump`、`feed:request`、`feed:items`、`search:request`、`search:items`。所有客户端按 `seq` 重放同一串事件，得到同一队列和当前条目。`queue:set` 用收藏列表整体替换队列（最多 100 条，受 64 KiB 信封限制），并带上要选中的条目。
 - 插队是确定性的：`feed:items` / `search:items` 带 `insertAfterId` 和 `autoPlay`；客户端用同一个 `insertQueue(items, incoming, afterId)` 在锚点后插入，锚点已不存在时追加队尾。只有发起请求的那一端在 `autoPlay` 为真时跳到新结果的第一条。
 - 切条事件带 `fromItemId`（发送者认为的当前条目）；只有它仍匹配本地当前条目时才生效，避免两端同时触发“下一条”时跳过两条。
 - `feed:request` 由网页发出，包含 `seedId` / `seedHandle` / `cursor`；扩展通过 x.com content script 调用 `ImmersiveMedia`，把结果压成 `feed:items`（最多 12 条，带下一个 `cursor`）。

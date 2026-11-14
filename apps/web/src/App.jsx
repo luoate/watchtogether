@@ -1,13 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { roomConnection } from './transport.js';
 import {
+  BloomFilter,
   MAX_FEED_BATCH,
   MAX_QUEUE_ITEMS,
   MSG,
   ROOM_CAPACITY,
+  buildSeenBloom,
   generateRoomKey,
   publicRoomKey,
   randomId,
+  seenExclusionIds,
 } from '@wt/shared';
 import { createCipher } from './crypto.js';
 import {
@@ -19,7 +22,37 @@ import {
 } from './computer-key.js';
 import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
+import {
+  cleanFavorites,
+  favoriteIdSet,
+  favoriteQueueBatch,
+  loadFavorites,
+  mergeFavorites,
+  persistFavorites,
+  removeFavorite as withoutFavorite,
+  toggleFavorite as toggleFavoriteIn,
+} from './favorites.js';
+import {
+  TOPIC_LIMIT,
+  TOPIC_MAX_LENGTH,
+  addTopic as appendTopic,
+  cleanTopics,
+  loadTopics,
+  mergeTopics,
+  normalizeTopic,
+  persistTopics,
+  removeTopic as dropTopic,
+} from './topics.js';
+import {
+  fetchLibrary,
+  loadLibraryMeta,
+  openLibrary,
+  pushLibrary,
+  saveLibraryMeta,
+  sealLibrary,
+} from './library-sync.js';
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
+import { loadUserSeen, persistUserSeen, rememberItems } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
 import { useTheme } from './theme.js';
 import './styles.css';
@@ -72,6 +105,16 @@ function formatTime(seconds) {
   const minutes = Math.floor(total / 60);
   const rest = total % 60;
   return `${minutes}:${String(rest).padStart(2, '0')}`;
+}
+
+function formatRelativeTime(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return '刚刚';
+  const diff = Math.max(0, Date.now() - value);
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return `${Math.floor(diff / 86_400_000)} 天前`;
 }
 
 function formatClock(ms) {
@@ -178,7 +221,7 @@ function sanitizeItem(raw) {
   };
 }
 
-function sanitizeItems(list) {
+function sanitizeItems(list, limit = MAX_FEED_BATCH) {
   const seen = new Set();
   const out = [];
   for (const raw of Array.isArray(list) ? list : []) {
@@ -186,7 +229,7 @@ function sanitizeItems(list) {
     if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
     out.push(item);
-    if (out.length >= MAX_FEED_BATCH) break;
+    if (out.length >= limit) break;
   }
   return out;
 }
@@ -221,6 +264,9 @@ const MAX_SEARCH_QUERY = 120;
 const SYNC_TOLERANCE_S = 1.2;
 const SYNC_HARD_SEEK_S = 4;
 const SYNC_PAUSED_TOLERANCE_S = 0.8;
+// How many seconds of the next queued video to buffer while the current one
+// plays. Enough for an immediate start without downloading whole videos.
+const PREFETCH_SECONDS = 6;
 
 const RANDOM_TOPICS = [
   'cats', 'dogs', 'space', 'football', 'basketball', 'music', 'anime',
@@ -362,13 +408,16 @@ function Home({ account, onLogout }) {
   );
   const [computerOnline, setComputerOnline] = useState(false);
   const [computerKeyId, setComputerKeyId] = useState('');
-  const [computerRooms, setComputerRooms] = useState([]);
-  const [computerDestroying, setComputerDestroying] = useState('');
-  const [computerDestroyConfirm, setComputerDestroyConfirm] = useState('');
+  const [adminRooms, setAdminRooms] = useState([]);
+  const [adminRoomDestroying, setAdminRoomDestroying] = useState('');
+  const [adminRoomDestroyConfirm, setAdminRoomDestroyConfirm] = useState('');
   const [adminUsers, setAdminUsers] = useState([]);
   const [newUsername, setNewUsername] = useState('');
   const [userCreateError, setUserCreateError] = useState('');
   const [userCreateBusy, setUserCreateBusy] = useState(false);
+  const [userDeleteBusy, setUserDeleteBusy] = useState('');
+  const [userDeleteConfirm, setUserDeleteConfirm] = useState('');
+  const [userDeleteError, setUserDeleteError] = useState('');
   const [homeToast, setHomeToast] = useState('');
   const [computerBusy, setComputerBusy] = useState(false);
   const [computerNotice, setComputerNotice] = useState('');
@@ -420,13 +469,21 @@ function Home({ account, onLogout }) {
         const data = await requestComputerRooms(SERVER_URL, account.token);
         if (!alive) return;
         setComputerKeyId(data?.keyId || info?.keyId || '');
-        setComputerRooms(Array.isArray(data?.rooms) ? data.rooms : []);
-        const userResponse = await fetch(`${SERVER_URL}/api/admin/users`, {
-          headers: { Authorization: `Bearer ${account.token}` },
-        });
+        const [userResponse, roomResponse] = await Promise.all([
+          fetch(`${SERVER_URL}/api/admin/users`, {
+            headers: { Authorization: `Bearer ${account.token}` },
+          }),
+          fetch(`${SERVER_URL}/api/admin/rooms`, {
+            headers: { Authorization: `Bearer ${account.token}` },
+          }),
+        ]);
         if (userResponse.ok) {
           const userData = await userResponse.json();
           setAdminUsers(Array.isArray(userData.users) ? userData.users : []);
+        }
+        if (roomResponse.ok) {
+          const roomData = await roomResponse.json();
+          setAdminRooms(Array.isArray(roomData.rooms) ? roomData.rooms : []);
         }
         setComputerError('');
       } catch (err) {
@@ -466,25 +523,48 @@ function Home({ account, onLogout }) {
     }
   }
 
-  async function destroyComputerRoom(roomId) {
-    setComputerDestroying(roomId);
+  async function deleteManagedUser(managedUser) {
+    setUserDeleteBusy(managedUser.id);
+    setUserDeleteError('');
+    setHomeToast(`正在删除用户「${managedUser.displayName}」…`);
+    try {
+      const response = await fetch(`${SERVER_URL}/api/admin/users/${encodeURIComponent(managedUser.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${account.token}` },
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error === 'computer_account' ? '电脑端账号不能删除' : data.error || `HTTP ${response.status}`);
+      setAdminUsers(users => users.filter(user => user.id !== managedUser.id));
+      setAdminRooms(rooms => rooms.filter(room => room.ownerUserId !== managedUser.id));
+      setUserDeleteConfirm('');
+      setHomeToast(`已删除用户「${managedUser.displayName}」及其拥有的房间`);
+    } catch (err) {
+      setUserDeleteError(`删除用户失败：${err.message}`);
+      setHomeToast(`删除用户失败：${err.message}`);
+    } finally {
+      setUserDeleteBusy('');
+    }
+  }
+
+  async function destroyAdminRoom(roomId) {
+    setAdminRoomDestroying(roomId);
     setComputerError('');
     setHomeToast(`正在销毁房间 ${roomId}…`);
     try {
-      const response = await fetch(`${SERVER_URL}/api/computer/rooms/${roomId}`, {
+      const response = await fetch(`${SERVER_URL}/api/admin/rooms/${roomId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${account.token}` },
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      setComputerRooms(rooms => rooms.filter(room => room.roomId !== roomId));
-      setComputerDestroyConfirm('');
+      setAdminRooms(rooms => rooms.filter(room => room.roomId !== roomId));
+      setAdminRoomDestroyConfirm('');
       setHomeToast(`房间 ${roomId} 已销毁`);
     } catch (err) {
       setComputerError(`销毁房间失败：${err.message}`);
       setHomeToast(`销毁房间失败：${err.message}`);
     } finally {
-      setComputerDestroying('');
+      setAdminRoomDestroying('');
     }
   }
 
@@ -652,39 +732,44 @@ function Home({ account, onLogout }) {
 
             <div className="computer-rooms">
               <div className="computer-rooms-head">
-                <span>正在服务的房间</span>
-                <span className="meta">{computerRooms.length}</span>
+                <span>所有房间</span>
+                <span className="meta">{adminRooms.length}</span>
               </div>
-              {computerRooms.length ? (
+              {adminRooms.length ? (
                 <div className="computer-room-list">
-                  {computerRooms.map((room) => (
-                    <article className="public-card" key={room.roomId}>
+                  {adminRooms.map((room) => (
+                    <article className="public-card admin-room-card" key={room.roomId}>
                       <div className="public-card-copy">
                         <strong className="mono">{room.roomId}</strong>
                         <span className="public-meta">
-                          <span>{ROOM_MODE_LABEL[room.mode] || room.mode || '房间'}</span>
+                          <span className={`room-mode-pill mode-${room.mode || 'shared'}`}>{ROOM_MODE_LABEL[room.mode] || room.mode || '房间'}</span>
+                          <span>{room.visibility === 'public' ? (room.name || '公开房间') : '私密房间'}</span>
                           <span>{room.participants}/{room.capacity} 人</span>
                           <span className={room.agentConnected ? 'public-live' : ''}>
                             {room.agentConnected ? '解析中' : '等待连接'}
                           </span>
                         </span>
+                        <span className="public-meta">
+                          <span>房主 {room.ownerName || '未知'}</span>
+                          <span>{formatRelativeTime(room.lastActive)}</span>
+                        </span>
                       </div>
-                      {computerDestroyConfirm === room.roomId ? (
+                      {adminRoomDestroyConfirm === room.roomId ? (
                         <div className="button-row">
-                          <button className="btn danger" type="button" disabled={Boolean(computerDestroying)} onClick={() => destroyComputerRoom(room.roomId)}>
-                            {computerDestroying === room.roomId ? '正在销毁' : '确认销毁'}
+                          <button className="btn danger" type="button" disabled={Boolean(adminRoomDestroying)} onClick={() => destroyAdminRoom(room.roomId)}>
+                            {adminRoomDestroying === room.roomId ? '正在销毁' : '确认销毁'}
                           </button>
-                          <button className="btn secondary" type="button" onClick={() => setComputerDestroyConfirm('')}>取消</button>
+                          <button className="btn secondary" type="button" onClick={() => setAdminRoomDestroyConfirm('')}>取消</button>
                         </div>
                       ) : (
-                        <button className="text-button queue-remove" type="button" onClick={() => setComputerDestroyConfirm(room.roomId)}>销毁房间</button>
+                        <button className="text-button queue-remove" type="button" onClick={() => setAdminRoomDestroyConfirm(room.roomId)}>销毁房间</button>
                       )}
                     </article>
                   ))}
                 </div>
               ) : (
                 <p className="panel-note">
-                  还没有房间。其他人创建房间后会自动出现在这里。
+                  还没有房间。任何人创建房间后都会出现在这里。
                 </p>
               )}
             </div>
@@ -704,9 +789,25 @@ function Home({ account, onLogout }) {
                 </button>
               </form>
               {userCreateError ? <p className="error" role="alert">{userCreateError}</p> : null}
+              {userDeleteError ? <p className="error" role="alert">{userDeleteError}</p> : null}
               <div className="computer-room-list">
                 {adminUsers.map(managedUser => (
-                  <div className="public-card" key={managedUser.id}><strong>{managedUser.displayName}</strong><span className="meta">{managedUser.username}</span></div>
+                  <div className="public-card admin-user-card" key={managedUser.id}>
+                    <div className="public-card-copy">
+                      <strong>{managedUser.displayName}</strong>
+                      <span className="meta">{managedUser.username}</span>
+                    </div>
+                    {userDeleteConfirm === managedUser.id ? (
+                      <div className="button-row">
+                        <button className="btn danger" type="button" disabled={userDeleteBusy === managedUser.id} onClick={() => deleteManagedUser(managedUser)}>
+                          {userDeleteBusy === managedUser.id ? '正在删除' : '确认删除'}
+                        </button>
+                        <button className="btn secondary" type="button" onClick={() => setUserDeleteConfirm('')}>取消</button>
+                      </div>
+                    ) : (
+                      <button className="text-button queue-remove" type="button" onClick={() => setUserDeleteConfirm(managedUser.id)}>删除用户</button>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
@@ -953,6 +1054,24 @@ function Room({ roomId, account, onLogout }) {
   const [queueManaging, setQueueManaging] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchBusy, setSearchBusy] = useState(false);
+  const [favorites, setFavorites] = useState(() => loadFavorites(user.id));
+  const [topics, setTopics] = useState(() => loadTopics(user.id));
+  const favoritesRef = useRef(favorites);
+  favoritesRef.current = favorites;
+  const topicsRef = useRef(topics);
+  topicsRef.current = topics;
+  const [topicsEditing, setTopicsEditing] = useState(false);
+  const [topicDraft, setTopicDraft] = useState('');
+  // Account library: favorites and keyword shortcuts sealed with the built-in
+  // fixed key and stored as ciphertext per account, so every device reads the
+  // same records without any unlock step.
+  const [libraryMeta, setLibraryMeta] = useState(() => loadLibraryMeta(user.id));
+  const [libraryState, setLibraryState] = useState('idle');
+  const [libraryError, setLibraryError] = useState('');
+  const [libraryBusy, setLibraryBusy] = useState(false);
+  const librarySyncedRef = useRef({ favorites: '', topics: '' });
+  const libraryRunRef = useRef(0);
+  const libraryBootRef = useRef('');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [theater, setTheater] = useState(false);
   const isPublicRoom = roomInfo?.visibility === 'public';
@@ -975,12 +1094,14 @@ function Room({ roomId, account, onLogout }) {
   const [manageBusy, setManageBusy] = useState(false);
   const [manageError, setManageError] = useState('');
   const [confirmDestroy, setConfirmDestroy] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
 
   const [tweetId, setTweetId] = useState('');
   const [bulkLinks, setBulkLinks] = useState('');
   const [computerDelivery, setComputerDelivery] = useState('');
 
   const socketRef = useRef(null);
+  const membersMenuRef = useRef(null);
   const cipherRef = useRef(null);
   const videoRef = useRef(null);
   const playerRef = useRef(null);
@@ -1007,7 +1128,11 @@ function Room({ roomId, account, onLogout }) {
   const autoFeedSuppressedItemRef = useRef('');
   const discoveryRequestsRef = useRef(new Set());
   const ignoredDiscoveryRef = useRef(new Set());
-  const discoverySeenRef = useRef(new Set());
+  const userSeenRef = useRef(null);
+  if (!userSeenRef.current) userSeenRef.current = loadUserSeen(user.id, roomId);
+  const peerSeenRef = useRef(new Map());
+  const seenBroadcastTimerRef = useRef(null);
+  const presenceUsersRef = useRef(new Set());
   const feedRequestIdRef = useRef('');
   const feedTriedRef = useRef(new Set());
   const feedReseedRef = useRef(0);
@@ -1031,6 +1156,22 @@ function Room({ roomId, account, onLogout }) {
   useEffect(() => {
     roleRef.current = role;
   }, [role]);
+
+  useEffect(() => {
+    if (!membersOpen) return undefined;
+    function closeOnOutside(event) {
+      if (!membersMenuRef.current?.contains(event.target)) setMembersOpen(false);
+    }
+    function closeOnEscape(event) {
+      if (event.key === 'Escape') setMembersOpen(false);
+    }
+    document.addEventListener('pointerdown', closeOnOutside);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutside);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [membersOpen]);
 
   useEffect(() => {
     if (roomInfoState !== 'ready') return;
@@ -1177,6 +1318,7 @@ function Room({ roomId, account, onLogout }) {
   }, [roomKey, roomId]);
 
   useEffect(() => () => {
+    if (seenBroadcastTimerRef.current) clearTimeout(seenBroadcastTimerRef.current);
     socketRef.current?.disconnect();
   }, []);
 
@@ -1272,7 +1414,7 @@ function Room({ roomId, account, onLogout }) {
     const wasMuted = video.muted;
     const ok = await playVideo({ userGesture: true });
     if (!ok) return;
-    setStatus(wasMuted ? '声音已开启' : '已开始播放，正在同步');
+    setStatus(wasMuted ? '声音已开启' : isSoloRoom ? '已开始播放' : '已开始播放，正在同步');
     if (playbackRef.current?.paused) {
       broadcastPlayback({ paused: false });
     }
@@ -1312,7 +1454,7 @@ function Room({ roomId, account, onLogout }) {
       setSoundPrompt(false);
       setStatus('已暂停');
     } else if (video.paused) {
-      setStatus('正在同步播放');
+      setStatus(isSoloRoom ? '正在播放' : '正在同步播放');
       void playVideo();
     }
   }
@@ -1352,6 +1494,10 @@ function Room({ roomId, account, onLogout }) {
     setAutoplayBlocked(false);
     setSoundPrompt(false);
     setMediaError('');
+    if (rememberItems(userSeenRef.current, [item])) {
+      persistUserSeen(user.id, userSeenRef.current);
+      scheduleSeenBroadcast(1200);
+    }
     const initial = {
       itemId: item.id,
       positionMs: 0,
@@ -1384,6 +1530,41 @@ function Room({ roomId, account, onLogout }) {
     for (let i = index + 1; i < items.length; i += 1) order.push(items[i]);
     for (let i = index - 1; i >= 0; i -= 1) order.push(items[i]);
     return order.find((item) => item && !tried.has(item.id)) || null;
+  }
+
+  function seenRequestFields() {
+    const excludeIds = seenExclusionIds(userSeenRef.current, queueRef.current.map(item => item.id));
+    const ownBloom = buildSeenBloom(userSeenRef.current).toBase64();
+    const excludeFilters = [ownBloom];
+    for (const filter of peerSeenRef.current.values()) {
+      const encoded = filter.toBase64();
+      if (!excludeFilters.includes(encoded)) excludeFilters.push(encoded);
+    }
+    return {
+      excludeIds,
+      excludeFilters,
+      userId: user.id,
+      shuffleSeed: Math.floor(Math.random() * 0x7fffffff),
+    };
+  }
+
+  function broadcastSeenState() {
+    if (!socketRef.current?.connected || !cipherRef.current || roomClosedRef.current) return;
+    const bloom = buildSeenBloom(userSeenRef.current);
+    sendEvent({
+      type: MSG.SEEN_STATE,
+      userId: user.id,
+      bloom: bloom.toBase64(),
+      count: userSeenRef.current.size,
+    });
+  }
+
+  function scheduleSeenBroadcast(delay = 1200) {
+    if (seenBroadcastTimerRef.current) clearTimeout(seenBroadcastTimerRef.current);
+    seenBroadcastTimerRef.current = setTimeout(() => {
+      seenBroadcastTimerRef.current = null;
+      broadcastSeenState();
+    }, delay);
   }
 
   function requestFeed({
@@ -1430,7 +1611,7 @@ function Room({ roomId, account, onLogout }) {
       seedId: feedSeedRef.current.id,
       seedHandle: feedSeedRef.current.handle || '',
       cursor: feedCursorRef.current || '',
-      excludeIds: [...new Set([...discoverySeenRef.current, ...queueRef.current.map(item => item.id)])].slice(-1500),
+      ...seenRequestFields(),
       insertAfterId: feedInsertAfterRef.current,
       autoPlay: feedAutoPlayRef.current,
     });
@@ -1509,7 +1690,7 @@ function Room({ roomId, account, onLogout }) {
       type: MSG.SEARCH_REQUEST,
       requestId,
       query: text,
-      excludeIds: [...new Set([...discoverySeenRef.current, ...queueRef.current.map(item => item.id)])].slice(-1500),
+      ...seenRequestFields(),
       insertAfterId: anchorId,
       autoPlay: Boolean(autoPlay),
     });
@@ -1533,6 +1714,274 @@ function Room({ roomId, account, onLogout }) {
     setSearchQuery(topic);
     requestSearch({ query: topic, autoPlay: !currentItemRef.current });
   }
+
+  function searchTopic(topic) {
+    const text = normalizeTopic(topic);
+    if (!text) return;
+    setSearchQuery(text);
+    const current = currentItemRef.current;
+    requestSearch({
+      query: text,
+      autoPlay: !current,
+      insertAfterId: current?.id || '',
+    });
+  }
+
+  function addTopicPreset() {
+    const result = appendTopic(topics, topicDraft);
+    if (!result.added) {
+      setStatus(
+        result.reason === 'duplicate'
+          ? '这个关键词已经在按钮里了'
+          : result.reason === 'full'
+            ? `最多 ${TOPIC_LIMIT} 个关键词按钮`
+            : '先输入一个关键词',
+      );
+      return;
+    }
+    setTopics(result.topics);
+    setTopicDraft('');
+    setStatus(persistTopics(user.id, result.topics)
+      ? `已添加关键词“${normalizeTopic(topicDraft)}”`
+      : '关键词已添加，但浏览器不允许保存，刷新后会丢失');
+  }
+
+  function removeTopicPreset(topic) {
+    const next = dropTopic(topics, topic);
+    if (next.length === topics.length) return;
+    setTopics(next);
+    setStatus(persistTopics(user.id, next)
+      ? `已删除关键词“${topic}”`
+      : '关键词已删除，但浏览器不允许保存，刷新后可能恢复');
+  }
+
+  function toggleFavoriteItem(item) {
+    if (!item) {
+      setStatus('先播放一条视频，再收藏');
+      return;
+    }
+    const result = toggleFavoriteIn(favorites, item);
+    if (!result.changed) {
+      setStatus('这个视频暂时无法收藏');
+      return;
+    }
+    const saved = persistFavorites(user.id, result.favorites);
+    setFavorites(result.favorites);
+    if (!saved) {
+      setStatus('收藏已更新，但浏览器本地存储不可写，刷新后会丢失');
+      return;
+    }
+    setStatus(result.added
+      ? '已收藏，右侧“收藏”里可以当队列播放'
+      : '已取消收藏');
+  }
+
+  function favoriteCurrentItem() {
+    toggleFavoriteItem(currentItemRef.current);
+  }
+
+  function dropFavorite(id) {
+    const next = withoutFavorite(favorites, id);
+    if (next.length === favorites.length) return;
+    const saved = persistFavorites(user.id, next);
+    setFavorites(next);
+    setStatus(saved
+      ? '已从收藏移除'
+      : '已从收藏移除，但浏览器本地存储不可写，刷新后可能恢复');
+  }
+
+  function playFavorite(item) {
+    if (!item) return;
+    const inQueue = queueRef.current.some((entry) => entry.id === item.id);
+    if (!inQueue && queueRef.current.length >= MAX_QUEUE_ITEMS) {
+      setStatus('队列已满，先清理一些再播放收藏');
+      return;
+    }
+    sendEvent({ type: MSG.QUEUE_ADD, items: [item], selectItemId: item.id });
+    setStatus(`正在载入收藏 @${item.handle || item.id}`);
+  }
+
+  function queueFavorite(item) {
+    if (!item) return;
+    if (queueRef.current.length >= MAX_QUEUE_ITEMS
+      && !queueRef.current.some((entry) => entry.id === item.id)) {
+      setStatus('队列已满，先清理一些再加入收藏');
+      return;
+    }
+    sendEvent({ type: MSG.QUEUE_ADD, items: [item] });
+    setStatus(`已把收藏 @${item.handle || item.id} 加入队列`);
+  }
+
+  function useFavoritesAsQueue() {
+    if (!favorites.length) {
+      setStatus('还没有收藏的视频');
+      return;
+    }
+    const items = favoriteQueueBatch(favorites, MAX_QUEUE_ITEMS);
+    if (!items.length) {
+      setStatus('收藏体积太大，无法放进一条加密消息');
+      return;
+    }
+    sendEvent({ type: MSG.QUEUE_SET, items, selectItemId: items[0].id });
+    setStatus(items.length < favorites.length
+      ? `已把前 ${items.length} 条收藏设为队列（加密消息大小限制）`
+      : `已把 ${items.length} 条收藏设为队列`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Account library sync
+  //
+  // Favorites and keyword buttons are cached in this browser and, once a
+  // library key exists, sealed and stored per account. Pulls merge remote
+  // entries into the local cache; pushes happen shortly after a local edit.
+  // The key itself never reaches the server.
+  // ---------------------------------------------------------------------------
+
+  function rememberLibrarySync(kind, at) {
+    const stamp = Number(at) || Date.now();
+    setLibraryMeta((prev) => {
+      const field = `${kind}At`;
+      const next = {
+        ...prev,
+        [field]: Math.max(Number(prev?.[field]) || 0, stamp),
+      };
+      saveLibraryMeta(user.id, next);
+      return next;
+    });
+  }
+
+  async function pushLibraryKind(kind, value) {
+    const serialized = JSON.stringify(value);
+    if (serialized === librarySyncedRef.current[kind]) return true;
+    try {
+      const payload = await sealLibrary(user.id, kind, value);
+      const updatedAt = await pushLibrary(SERVER_URL, account.token, kind, payload);
+      librarySyncedRef.current[kind] = serialized;
+      rememberLibrarySync(kind, updatedAt);
+      return true;
+    } catch (error) {
+      setLibraryError(error?.message === 'library_too_large'
+        ? '资料太大，无法完整同步到云端。可以先删掉一些收藏再试。'
+        : error?.message === 'auth_required'
+          ? '登录已过期，资料无法同步，请重新登录。'
+          : '资料同步失败，请点“立即同步”重试。');
+      return false;
+    }
+  }
+
+  async function pullLibrary() {
+    const run = libraryRunRef.current + 1;
+    libraryRunRef.current = run;
+    setLibraryBusy(true);
+    setLibraryState('syncing');
+    setLibraryError('');
+    try {
+      const remote = await fetchLibrary(SERVER_URL, account.token);
+      if (run !== libraryRunRef.current) return;
+      const remoteValues = {};
+      for (const kind of ['favorites', 'topics']) {
+        const record = remote?.[kind];
+        if (!record?.payload) continue;
+        try {
+          const opened = await openLibrary(user.id, kind, record.payload);
+          remoteValues[kind] = kind === 'favorites' ? cleanFavorites(opened) : cleanTopics(opened);
+          if (Number(record.updatedAt)) rememberLibrarySync(kind, Number(record.updatedAt));
+        } catch {
+          // A record from an older, differently-keyed build cannot be read.
+          // Keep the local copy and let the upload below replace it.
+        }
+      }
+      if (run !== libraryRunRef.current) return;
+      // If this device had no local edits since the last pull, the cloud copy
+      // wins (another device may have added something newer). Otherwise keep
+      // local additions in front and append the remote ones.
+      const localFavorites = favoritesRef.current;
+      const localTopics = topicsRef.current;
+      const mergedFavorites = remoteValues.favorites
+        && JSON.stringify(cleanFavorites(localFavorites)) === librarySyncedRef.current.favorites
+        ? remoteValues.favorites
+        : mergeFavorites(localFavorites, remoteValues.favorites || []);
+      const mergedTopics = remoteValues.topics
+        && JSON.stringify(cleanTopics(localTopics)) === librarySyncedRef.current.topics
+        ? remoteValues.topics
+        : mergeTopics(localTopics, remoteValues.topics || []);
+      favoritesRef.current = mergedFavorites;
+      topicsRef.current = mergedTopics;
+      persistFavorites(user.id, mergedFavorites);
+      persistTopics(user.id, mergedTopics);
+      setFavorites(mergedFavorites);
+      setTopics(mergedTopics);
+      librarySyncedRef.current = {
+        favorites: remoteValues.favorites ? JSON.stringify(remoteValues.favorites) : '',
+        topics: remoteValues.topics ? JSON.stringify(remoteValues.topics) : '',
+      };
+      setLibraryState('ready');
+      // Create the remote record on first use, or upload entries this device
+      // had before the account library existed. Only clear an earlier failure
+      // once both kinds have gone through, so one successful upload cannot
+      // hide the other kind's error.
+      void Promise.all([
+        pushLibraryKind('favorites', mergedFavorites),
+        pushLibraryKind('topics', mergedTopics),
+      ]).then((results) => {
+        if (results.every(Boolean)) setLibraryError('');
+      });
+    } catch (error) {
+      if (run !== libraryRunRef.current) return;
+      setLibraryState('error');
+      setLibraryError(error?.message === 'auth_required'
+        ? '登录已过期，请重新登录后再同步。'
+        : '无法读取云端资料，请检查网络后重试。');
+    } finally {
+      if (run === libraryRunRef.current) setLibraryBusy(false);
+    }
+  }
+
+  function syncLibraryNow() {
+    void pullLibrary();
+  }
+
+  function librarySyncedLabel() {
+    const stamps = ['favoritesAt', 'topicsAt']
+      .map((field) => Number(libraryMeta?.[field]) || 0)
+      .filter(Boolean);
+    if (!stamps.length) return '';
+    return new Date(Math.max(...stamps)).toLocaleString('zh-CN', {
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  function libraryStateLabel() {
+    if (libraryState === 'ready') return '已加密同步';
+    if (libraryState === 'error') return '需要处理';
+    return '同步中';
+  }
+
+  useEffect(() => {
+    if (libraryBootRef.current === user.id) return;
+    libraryBootRef.current = user.id;
+    void pullLibrary();
+    // The library belongs to the signed-in account, so this runs once per Room.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user.id]);
+
+  // Debounce uploads so editing several favorites in a row costs one request.
+  useEffect(() => {
+    if (libraryState !== 'ready') return undefined;
+    const timer = setTimeout(() => {
+      void Promise.all([
+        pushLibraryKind('favorites', favoritesRef.current),
+        pushLibraryKind('topics', topicsRef.current),
+      ]).then((results) => {
+        if (results.every(Boolean)) setLibraryError('');
+      });
+    }, 900);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [favorites, topics, libraryState]);
 
   function manageQueue(action, itemId = '') {
     sendEvent({ type: MSG.QUEUE_EDIT, action, itemId });
@@ -1567,11 +2016,21 @@ function Room({ roomId, account, onLogout }) {
       }
       return;
     }
+    autoAdvanceRef.current = false;
+    const paused = auto ? false : Boolean(playbackRef.current?.paused ?? true);
+    // Start locally before the encrypted round trip so the next video uses the
+    // prefetched buffer immediately. The echoed QUEUE_NEXT is ignored here
+    // (fromItemId no longer matches) but still advances every other viewer.
+    showItem(items, index + 1, {
+      paused,
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    });
     sendEvent({
       type: MSG.QUEUE_NEXT,
       fromItemId: current.id,
       toItemId: target.id,
-      paused: auto ? false : Boolean(playbackRef.current?.paused ?? true),
+      paused,
     });
   }
 
@@ -1596,9 +2055,20 @@ function Room({ roomId, account, onLogout }) {
     const target = items[index];
     if (!target) return;
     autoAdvanceRef.current = false;
+    const fromItemId = currentItemRef.current?.id || '';
+    // Switch locally before the encrypted round trip so the click feels direct.
+    // The echoed QUEUE_JUMP is ignored by this client (fromItemId no longer
+    // matches) but still moves every other viewer.
+    if (target.id !== fromItemId) {
+      showItem(items, index, {
+        paused: Boolean(playbackRef.current?.paused ?? true),
+        anchorServerMs: serverNow(),
+        updatedBy: clientIdRef.current,
+      });
+    }
     sendEvent({
       type: MSG.QUEUE_JUMP,
-      fromItemId: currentItemRef.current?.id || '',
+      fromItemId,
       toItemId: target.id,
       index,
       paused: Boolean(playbackRef.current?.paused ?? true),
@@ -1619,14 +2089,21 @@ function Room({ roomId, account, onLogout }) {
       return;
     }
 
-    if ([MSG.ITEM, MSG.QUEUE_ADD, MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) {
-      let stored = [];
-      try { stored = JSON.parse(sessionStorage.getItem(`wt:discovery:${roomId}`) || '[]'); } catch { /* Ignore damaged local history. */ }
+    if (event.type === MSG.SEEN_STATE) {
+      const senderUserId = String(event.userId || '');
+      if (!senderUserId || !/^[A-Za-z0-9_-]{1,80}$/.test(senderUserId)) return;
+      if (envelope.senderId === clientIdRef.current) return;
+      const bloom = BloomFilter.fromBase64(String(event.bloom || ''));
+      if (bloom) peerSeenRef.current.set(envelope.senderId, bloom);
+      return;
+    }
+
+    if ([MSG.ITEM, MSG.QUEUE_ADD, MSG.QUEUE_SET, MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) {
       const incoming = event.type === MSG.ITEM ? [event.item] : (Array.isArray(event.items) ? event.items : []);
-      const ids = new Set([...discoverySeenRef.current, ...(Array.isArray(stored) ? stored : [])]);
-      for (const item of incoming) if (/^\d{5,25}$/.test(String(item?.id || ''))) ids.add(item.id);
-      discoverySeenRef.current = new Set([...ids].slice(-1500));
-      try { sessionStorage.setItem(`wt:discovery:${roomId}`, JSON.stringify([...discoverySeenRef.current])); } catch { /* In-memory history remains available. */ }
+      if (rememberItems(userSeenRef.current, incoming)) {
+        persistUserSeen(user.id, userSeenRef.current);
+        scheduleSeenBroadcast(1500);
+      }
     }
 
     if (event.type === MSG.CHAT) {
@@ -1691,6 +2168,26 @@ function Room({ roomId, account, onLogout }) {
       return;
     }
 
+    // Favorites can replace the whole queue in one encrypted event. Every
+    // client applies the same list and starts on the same entry, paused, so a
+    // shared room stays in step.
+    if (event.type === MSG.QUEUE_SET) {
+      const incoming = sanitizeItems(event.items, MAX_QUEUE_ITEMS);
+      if (!incoming.length) return;
+      const selectItemId = typeof event.selectItemId === 'string' ? event.selectItemId : '';
+      let index = incoming.findIndex((item) => item.id === selectItemId);
+      if (index < 0) index = 0;
+      autoAdvanceRef.current = false;
+      autoFeedSuppressedItemRef.current = '';
+      showItem(incoming, index, {
+        paused: true,
+        anchorServerMs: envelope.serverTime,
+        updatedBy: envelope.senderId,
+      });
+      setStatus(`收藏已载入队列：${incoming.length} 条`);
+      return;
+    }
+
     if (event.type === MSG.FEED_REQUEST || event.type === MSG.SEARCH_REQUEST) {
       if (event.requestId) discoveryRequestsRef.current.add(event.requestId);
       return;
@@ -1730,7 +2227,7 @@ function Room({ roomId, account, onLogout }) {
         queueCursorRef.current = result.index;
         setQueueCursor(result.index);
       }
-      setStatus('队列已更新，已同步到所有设备');
+      setStatus(isSoloRoom ? '队列已更新' : '队列已更新，已同步到所有设备');
       return;
     }
 
@@ -2016,6 +2513,7 @@ function Room({ roomId, account, onLogout }) {
       for (const envelope of sorted) {
         await handleEnvelope(envelope);
       }
+      scheduleSeenBroadcast(500);
     });
 
     socket.on('room:msg', async (envelope) => {
@@ -2024,7 +2522,27 @@ function Room({ roomId, account, onLogout }) {
     });
 
     socket.on('presence:update', (nextParticipants) => {
-      setParticipants(nextParticipants || []);
+      const list = Array.isArray(nextParticipants) ? nextParticipants : [];
+      setParticipants(list);
+      const viewers = new Map();
+      for (const participant of list) {
+        if (participant.isComputer) continue;
+        viewers.set(participant.userId || participant.clientId, participant);
+      }
+      const userIds = new Set(viewers.keys());
+      const known = presenceUsersRef.current;
+      let changed = userIds.size !== known.size;
+      if (!changed) {
+        for (const id of userIds) {
+          if (!known.has(id)) { changed = true; break; }
+        }
+      }
+      presenceUsersRef.current = userIds;
+      const clientIds = new Set(list.map(participant => participant.clientId).filter(Boolean));
+      for (const id of [...peerSeenRef.current.keys()]) {
+        if (!clientIds.has(id)) peerSeenRef.current.delete(id);
+      }
+      if (changed) scheduleSeenBroadcast(700);
     });
 
     socket.on('agent:status', (nextStatus) => {
@@ -2125,7 +2643,7 @@ function Room({ roomId, account, onLogout }) {
     } else {
       const ok = await playVideo({ userGesture: true });
       if (!ok) return;
-      setStatus('正在同步播放');
+      setStatus(isSoloRoom ? '正在播放' : '正在同步播放');
     }
     broadcastPlayback({ paused: nextPaused });
   }
@@ -2502,7 +3020,9 @@ function Room({ roomId, account, onLogout }) {
     setAutoplayBlocked(false);
     setSoundPrompt(false);
     setMediaError('');
-    setStatus(enabled ? '本机播放已开启，将跟随房间进度' : '本机不播放视频，其他设备继续同步');
+    setStatus(enabled
+      ? (isSoloRoom ? '本机播放已开启' : '本机播放已开启，将跟随房间进度')
+      : (isSoloRoom ? '本机已停止播放' : '本机不播放视频，其他设备继续同步'));
   }
 
   function useManualKey(event) {
@@ -2600,6 +3120,51 @@ function Room({ roomId, account, onLogout }) {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  const nextItem = queueCursor >= 0 ? queue[queueCursor + 1] || null : queue[0] || null;
+  // showItem always starts a new item at variant 0, so warm that exact URL.
+  const prefetchUrl = localPlaybackEnabled ? nextItem?.variants?.[0]?.url || '' : '';
+  const prefetchRef = useRef(null);
+  const prefetchPauseRef = useRef(0);
+
+  // Buffer the first seconds of the next queued video. preload="auto" alone
+  // often stops after metadata, so play it muted offscreen and pause once a
+  // short head start is buffered; the browser keeps those ranges for the real
+  // player when the queue advances.
+  useEffect(() => {
+    const video = prefetchRef.current;
+    if (!video || !prefetchUrl) return undefined;
+    let cancelled = false;
+    const pauseLater = () => {
+      clearTimeout(prefetchPauseRef.current);
+      prefetchPauseRef.current = setTimeout(() => {
+        if (cancelled) return;
+        video.pause();
+      }, PREFETCH_SECONDS * 1000);
+    };
+    const warm = () => {
+      if (cancelled) return;
+      video.muted = true;
+      const started = video.play();
+      if (started && typeof started.then === 'function') {
+        started.then(pauseLater).catch(() => {
+          // Muted autoplay can be blocked (data saver, low power mode);
+          // preload="auto" still fetches what the browser allows.
+        });
+      } else {
+        pauseLater();
+      }
+    };
+    if (video.readyState >= 1) warm();
+    else video.addEventListener('loadedmetadata', warm, { once: true });
+    // `joined` re-runs this once the room markup (and the video node) exists.
+    return () => {
+      cancelled = true;
+      clearTimeout(prefetchPauseRef.current);
+      video.removeEventListener('loadedmetadata', warm);
+      video.pause();
+    };
+  }, [prefetchUrl, joined]);
 
   if (!roomKey && roomInfoState === 'loading') {
     return (
@@ -2780,9 +3345,9 @@ function Room({ roomId, account, onLogout }) {
   }
 
   const variant = currentItem?.variants?.[variantIndex] || null;
-  const nextItem = queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
-  const prefetchUrl = localPlaybackEnabled ? nextItem?.variants?.[0]?.url || '' : '';
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
+  const favoriteIds = favoriteIdSet(favorites);
+  const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
   const senderName = (senderId) => {
     if (senderId === 'agent') return '电脑端';
     return participants.find((participant) => participant.clientId === senderId)?.name
@@ -2803,10 +3368,38 @@ function Room({ roomId, account, onLogout }) {
           {isSoloRoom ? (
             <span className="room-badge" title="单人房间，只有创建者能进入">单人</span>
           ) : null}
-          <span className="presence" title={`${people.length} / ${capacity} 人`}>
-            <Icon name="users" size={14} />
-            <span>{people.length}/{capacity}</span>
-          </span>
+          <div className="members-menu" ref={membersMenuRef}>
+            <button
+              type="button"
+              className={`presence ${membersOpen ? 'open' : ''}`}
+              title={`${people.length} / ${capacity} 人`}
+              aria-haspopup="true"
+              aria-expanded={membersOpen}
+              onClick={() => setMembersOpen(open => !open)}
+            >
+              <Icon name="users" size={14} />
+              <span>{people.length}/{capacity}</span>
+            </button>
+            {membersOpen ? (
+              <div className="members-popover" role="dialog" aria-label="房间成员">
+                <div className="members-popover-head">
+                  <strong>房间成员</strong>
+                  <span className="meta">{people.length}/{capacity}</span>
+                </div>
+                {people.length ? (
+                  <ul className="room-member-list">
+                    {people.map(person => (
+                      <li key={person.clientId}>
+                        <span className={`status-dot ${person.isComputer ? 'on' : ''}`} />
+                        <strong>{person.name || person.username || '成员'}</strong>
+                        {person.isComputer ? <span className="meta">电脑端</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : <p className="panel-note">当前没有在线成员</p>}
+              </div>
+            ) : null}
+          </div>
         </div>
         <div className="topbar-right">
           <span
@@ -2913,7 +3506,7 @@ function Room({ roomId, account, onLogout }) {
                     <div className="local-playback-off" role="status">
                       <Icon name="monitor" size={32} />
                       <strong>本机不播放视频</strong>
-                      <span>解析与同步保持在线，其他设备继续播放</span>
+                      <span>{isSoloRoom ? '解析服务保持在线' : '解析与同步保持在线，其他设备继续播放'}</span>
                       <button type="button" className="btn secondary" onClick={() => changeHostPlayback(true)}>
                         开启本机播放
                       </button>
@@ -3023,6 +3616,17 @@ function Room({ roomId, account, onLogout }) {
                       <Icon name="refresh" size={15} />
                       补充推荐
                     </button>
+                    <button
+                      type="button"
+                      className={`text-button favorite-toggle${favoriteActive ? ' active' : ''}`}
+                      onClick={favoriteCurrentItem}
+                      disabled={!currentItem}
+                      title={favoriteActive ? '取消收藏' : '收藏这个视频，右侧“收藏”里可以当队列播放'}
+                      aria-pressed={favoriteActive}
+                    >
+                      <Icon name="star" size={15} fill={favoriteActive ? 'currentColor' : 'none'} />
+                      {favoriteActive ? '已收藏' : '收藏'}
+                    </button>
                   </div>
 
                   <div className="transport-row">
@@ -3070,7 +3674,7 @@ function Room({ roomId, account, onLogout }) {
                     <div className="transport-group end">
                       <span className="sync-state">
                         <span className={`sync-dot ${playback?.paused ? 'paused' : 'playing'}`} />
-                        {playback?.paused ? '暂停' : '同步'}
+                        {playback?.paused ? '暂停' : isSoloRoom ? '播放中' : '同步'}
                       </span>
                       <button
                         type="button"
@@ -3131,7 +3735,7 @@ function Room({ roomId, account, onLogout }) {
                 {queueManaging ? (
                   <div className="queue-manager">
                     <div className="queue-manager-toolbar">
-                      <span className="meta">修改会同步到房间所有设备</span>
+                      <span className="meta">{isSoloRoom ? '修改会应用到本房间队列' : '修改会同步到房间所有设备'}</span>
                       <button type="button" className="text-button" disabled={queueCursor <= 0} onClick={() => manageQueue('clear-played')}>清理已播</button>
                       <button type="button" className="text-button" disabled={queueCursor >= queue.length - 1} onClick={() => manageQueue('clear-pending')}>清空待播</button>
                     </div>
@@ -3143,6 +3747,16 @@ function Room({ roomId, account, onLogout }) {
                             <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : item.text || item.id}</small></span>
                           </button>
                           <div className="queue-manager-buttons">
+                            <button
+                              type="button"
+                              className={`text-button favorite-toggle${favoriteIds.has(item.id) ? ' active' : ''}`}
+                              onClick={() => toggleFavoriteItem(item)}
+                              aria-pressed={favoriteIds.has(item.id)}
+                              title={favoriteIds.has(item.id) ? '取消收藏' : '收藏这条视频'}
+                            >
+                              <Icon name="star" size={13} fill={favoriteIds.has(item.id) ? 'currentColor' : 'none'} />
+                              {favoriteIds.has(item.id) ? '已收藏' : '收藏'}
+                            </button>
                             <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => manageQueue('next', item.id)}>下一条</button>
                             <button type="button" className="text-button" disabled={index === 0} onClick={() => manageQueue('up', item.id)} aria-label={`上移第 ${index + 1} 条`}>上移</button>
                             <button type="button" className="text-button" disabled={index === queue.length - 1} onClick={() => manageQueue('down', item.id)} aria-label={`下移第 ${index + 1} 条`}>下移</button>
@@ -3175,8 +3789,9 @@ function Room({ roomId, account, onLogout }) {
                 <div className="prefetch" aria-hidden="true">
                   <video
                     key={prefetchUrl}
+                    ref={prefetchRef}
                     src={prefetchUrl}
-                    preload="metadata"
+                    preload="auto"
                     muted
                     playsInline
                     referrerPolicy="no-referrer"
@@ -3205,7 +3820,9 @@ function Room({ roomId, account, onLogout }) {
               <h2>{role === 'viewer' ? '等待电脑端载入视频' : '还没有视频'}</h2>
               <p>
                 {role === 'viewer'
-                  ? '电脑端粘贴 X 链接后，视频和进度会同步到这里。'
+                  ? isSoloRoom
+                    ? '在右侧解析台粘贴 X 视频链接，电脑端会自动解析。'
+                    : '电脑端粘贴 X 链接后，视频和进度会同步到这里。'
                   : '在解析台粘贴 X 视频链接，电脑端会自动解析。'}
               </p>
             </div>
@@ -3213,23 +3830,6 @@ function Room({ roomId, account, onLogout }) {
         </section>
 
         <aside className="side">
-          <section className="panel" aria-labelledby="members-title">
-            <div className="panel-head">
-              <h2 id="members-title">房间成员</h2>
-              <span className="meta">{people.length}/{capacity}</span>
-            </div>
-            {people.length ? (
-              <ul className="room-member-list">
-                {people.map(person => (
-                  <li key={person.clientId}>
-                    <span className={`status-dot ${person.isComputer ? 'on' : ''}`} />
-                    <strong>{person.name || person.username || '成员'}</strong>
-                    {person.isComputer ? <span className="meta">电脑端</span> : null}
-                  </li>
-                ))}
-              </ul>
-            ) : <p className="panel-note">当前没有在线成员</p>}
-          </section>
           <section className="panel" aria-labelledby="discover-title">
             <div className="panel-head">
               <h2 id="discover-title">发现</h2>
@@ -3279,10 +3879,186 @@ function Room({ roomId, account, onLogout }) {
                 </button>
               </div>
             </form>
+            <div className="topic-block">
+              <div className="topic-head">
+                <span className="meta">关键词按钮</span>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => setTopicsEditing((value) => !value)}
+                  aria-pressed={topicsEditing}
+                >
+                  {topicsEditing ? '完成' : '编辑'}
+                </button>
+              </div>
+              {topics.length ? (
+                <div className="topic-chips">
+                  {topics.map((topic) => (
+                    <span key={topic} className="topic-chip">
+                      <button
+                        type="button"
+                        className="topic-search"
+                        onClick={() => searchTopic(topic)}
+                        disabled={!agentConnected || searchBusy}
+                        title={`搜索“${topic}”并把结果加入队列`}
+                      >
+                        <Icon name="search" size={13} />
+                        {topic}
+                      </button>
+                      {topicsEditing ? (
+                        <button
+                          type="button"
+                          className="topic-remove"
+                          onClick={() => removeTopicPreset(topic)}
+                          aria-label={`删除关键词 ${topic}`}
+                        >
+                          <Icon name="x" size={12} />
+                        </button>
+                      ) : null}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="panel-note">
+                  还没有关键词按钮。点“编辑”添加，之后点一下就会自动搜索并把结果加到队列。
+                </p>
+              )}
+              {topicsEditing ? (
+                <form
+                  className="topic-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    addTopicPreset();
+                  }}
+                >
+                  <input
+                    className="input"
+                    value={topicDraft}
+                    onChange={(event) => setTopicDraft(event.target.value)}
+                    placeholder="添加关键词，例如 猫"
+                    maxLength={TOPIC_MAX_LENGTH}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button className="btn secondary" type="submit" disabled={!topicDraft.trim()}>
+                    添加
+                  </button>
+                </form>
+              ) : null}
+            </div>
             <p className="panel-note">
               搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
               结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。
+              关键词按钮属于当前账号，点一下就把结果加到队列；所有房间通用。
             </p>
+          </section>
+
+          <section className="panel favorites-panel" aria-labelledby="favorites-title">
+            <div className="panel-head">
+              <h2 id="favorites-title">收藏</h2>
+              <span className="meta">{favorites.length} 条 · 本账号</span>
+            </div>
+            {favorites.length ? (
+              <>
+                <div className="favorites-toolbar">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={useFavoritesAsQueue}
+                    title="用收藏替换房间队列，并从最新收藏开始"
+                  >
+                    <Icon name="star" size={15} />
+                    用收藏当队列
+                  </button>
+                </div>
+                <ol className="favorites-list">
+                  {favorites.map((item) => (
+                    <li
+                      key={item.id}
+                      className={`favorite-row${currentItem?.id === item.id ? ' active' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="favorite-title"
+                        onClick={() => playFavorite(item)}
+                        title={item.text || item.id}
+                      >
+                        <span>@{item.handle || item.id}</span>
+                        <small>{item.text || item.id}</small>
+                      </button>
+                      <div className="favorite-buttons">
+                        <button
+                          type="button"
+                          className="text-button"
+                          onClick={() => queueFavorite(item)}
+                          title="加到这个房间队列的末尾"
+                        >
+                          入队
+                        </button>
+                        <button
+                          type="button"
+                          className="text-button queue-remove"
+                          onClick={() => dropFavorite(item.id)}
+                          aria-label={`移除收藏 @${item.handle || item.id}`}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </>
+            ) : (
+              <p className="panel-note">
+                播放视频时点播放器里的“收藏”，就会出现在这里。
+                收藏属于当前账号，会加密保存到云端，所有设备通用。
+              </p>
+            )}
+            <p className="panel-note">
+              “用收藏当队列”会用收藏列表替换房间队列，并加密同步给房间里的其他设备。
+            </p>
+          </section>
+
+          <section className="panel library-panel" aria-labelledby="library-title">
+            <div className="panel-head">
+              <h2 id="library-title">资料同步</h2>
+              <span className={`library-badge ${libraryState}`}>{libraryStateLabel()}</span>
+            </div>
+            <p className="panel-note">
+              收藏和关键词按钮属于当前账号，加密保存在云端，所有房间、所有设备通用。
+              为了换设备免手动解锁，使用的是内置固定密钥；它只能防止直接翻看数据库，
+              不能防住拿到本站代码的人。
+            </p>
+
+            {libraryState === 'ready' ? (
+              <>
+                <div className="library-synced">
+                  <span className="meta">
+                    {librarySyncedLabel() ? `上次同步 ${librarySyncedLabel()}` : '等待第一次同步'}
+                  </span>
+                  <button type="button" className="text-button" onClick={syncLibraryNow} disabled={libraryBusy}>
+                    <Icon name="refresh" size={14} />
+                    立即同步
+                  </button>
+                </div>
+                {libraryError ? <p className="error" role="alert">{libraryError}</p> : null}
+              </>
+            ) : (
+              <>
+                {libraryState === 'syncing' || libraryState === 'idle' ? (
+                  <p className="panel-note">正在从云端读取收藏和关键词…</p>
+                ) : null}
+                {libraryError ? <p className="error" role="alert">{libraryError}</p> : null}
+                {libraryState === 'error' ? (
+                  <div className="library-actions">
+                    <button type="button" className="btn secondary" onClick={syncLibraryNow} disabled={libraryBusy}>
+                      <Icon name="refresh" size={15} />
+                      重试
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            )}
           </section>
 
           <section className="panel" aria-labelledby="parse-title">
@@ -3298,7 +4074,7 @@ function Room({ roomId, account, onLogout }) {
               <>
                 <label className="local-playback-option">
                   <input type="checkbox" checked={hostPlayback} onChange={event => changeHostPlayback(event.target.checked)} />
-                  <span><strong>本机播放视频</strong><small>关闭后仅解析和同步，不影响其他设备</small></span>
+                  <span><strong>本机播放视频</strong><small>{isSoloRoom ? '关闭后仅解析视频，不影响其他设备' : '关闭后仅解析和同步，不影响其他设备'}</small></span>
                 </label>
                 {agentConnected ? (
                   <div className="status-row">
@@ -3318,7 +4094,7 @@ function Room({ roomId, account, onLogout }) {
             ) : (
               <p className="panel-note">
                 这台设备不需要安装扩展。粘贴链接后，由房间里的电脑端解析，
-                结果会加密同步给所有人。
+                {isSoloRoom ? '结果会加密传回本房间。' : '结果会加密同步给所有人。'}
               </p>
             )}
 

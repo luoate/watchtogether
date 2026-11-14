@@ -8,6 +8,7 @@ import { Server as SocketServer } from 'socket.io';
 import { WebSocketServer } from 'ws';
 import {
   ENVELOPE_LOG_LIMIT,
+  LIBRARY_BODY_MAX_BYTES,
   MAX_ENVELOPE_BYTES,
   ROOM_CAPACITY,
   ROOM_ID_ALPHABET,
@@ -23,6 +24,7 @@ import {
   touchComputer,
   userForToken,
 } from './accounts.js';
+import { listLibrary, saveLibrary } from './library.js';
 
 const PORT = Number(process.env.PORT || 8080);
 const AGENT_PORT = Number(process.env.AGENT_PORT || 8081);
@@ -42,12 +44,17 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Owner-Token, Authorization');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
-app.use(express.json({ limit: '128kb' }));
+// The encrypted personal library can be much larger than one room envelope, so
+// that route parses its own body with a bigger limit.
+app.use((req, res, next) => {
+  if (req.path === '/api/me/library') return next();
+  return express.json({ limit: '128kb' })(req, res, next);
+});
 
 function newRoomId() {
   for (;;) {
@@ -284,6 +291,22 @@ app.get('/api/auth/me', (req, res) => {
   const user = sessionUser(req);
   if (!user) return res.status(401).json({ error: 'auth_required' });
   return res.json({ user: publicUser(user) });
+});
+
+// Account-wide personal library. Payloads arrive already encrypted by the
+// browser and are stored as opaque records keyed by account and kind.
+app.get('/api/me/library', (req, res) => {
+  const user = sessionUser(req);
+  if (!user) return res.status(401).json({ error: 'auth_required' });
+  return res.json({ items: listLibrary(user.id) });
+});
+
+app.put('/api/me/library', express.json({ limit: LIBRARY_BODY_MAX_BYTES }), (req, res) => {
+  const user = sessionUser(req);
+  if (!user) return res.status(401).json({ error: 'auth_required' });
+  const result = saveLibrary(user.id, String(req.body?.kind || ''), req.body?.payload);
+  if (result.error) return res.status(400).json({ error: result.error });
+  return res.json(result);
 });
 
 // The computer resolver publishes one long-lived ECDH key. Room owners wrap

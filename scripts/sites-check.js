@@ -43,6 +43,36 @@ try {
   assert.equal(computer.user.isComputer, true);
   assert.equal((await request('/api/rooms', {})).status, 401);
 
+  // The personal library is account-wide and opaque: the Worker checks the
+  // envelope shape and size, never the plaintext.
+  assert.equal((await request('/api/me/library')).status, 401);
+  assert.deepEqual((await request('/api/me/library', null, owner.token)).data.items, {});
+  const libraryPayload = { v: 1, iv: 'A'.repeat(16), ct: 'B'.repeat(64) };
+  assert.equal((await request('/api/me/library', { kind: 'chat', payload: libraryPayload }, owner.token, 'PUT')).status, 400);
+  assert.equal((await request('/api/me/library',
+    { kind: 'favorites', payload: { ...libraryPayload, iv: 'short' } }, owner.token, 'PUT')).status, 400);
+  assert.equal((await request('/api/me/library',
+    { kind: 'favorites', payload: { ...libraryPayload, zip: 'br' } }, owner.token, 'PUT')).status, 400);
+  const savedLibrary = await request('/api/me/library',
+    { kind: 'favorites', payload: { ...libraryPayload, zip: 'gzip' } }, owner.token, 'PUT');
+  assert.equal(savedLibrary.status, 200);
+  assert.ok(savedLibrary.data.updatedAt);
+  const storedLibrary = await request('/api/me/library', null, owner.token);
+  assert.deepEqual(storedLibrary.data.items.favorites.payload, { ...libraryPayload, zip: 'gzip' });
+  assert.equal((await request('/api/me/library', null, viewer.token)).data.items.favorites, undefined);
+  assert.equal((await request('/api/me/library',
+    { kind: 'topics', payload: libraryPayload }, owner.token, 'PUT')).status, 200);
+  assert.ok((await request('/api/me/library', null, owner.token)).data.items.topics);
+  const updatedLibrary = { ...libraryPayload, ct: 'C'.repeat(64) };
+  assert.equal((await request('/api/me/library',
+    { kind: 'favorites', payload: updatedLibrary }, owner.token, 'PUT')).status, 200);
+  assert.equal((await request('/api/me/library', null, owner.token)).data.items.favorites.payload.ct, updatedLibrary.ct);
+  assert.equal((await request('/api/me/library',
+    { kind: 'favorites', payload: { ...libraryPayload, ct: 'B'.repeat(700_001) } }, owner.token, 'PUT')).status, 400);
+  assert.equal((await request('/api/me/library',
+    { kind: 'favorites', payload: { ...libraryPayload, ct: 'B'.repeat(1_100_000) } }, owner.token, 'PUT')).status, 413);
+  console.log('[ok] D1 account library: authentication, envelope validation, per-account isolation and size caps');
+
   const made = await request('/api/rooms', { mode: 'public', name: 'Test room' }, owner.token);
   assert.equal(made.status, 201);
   assert.equal(made.data.mode, 'public');

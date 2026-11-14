@@ -13,6 +13,13 @@ const state = {
   injected: [],
   injectFails: false,
   onInject: null,
+  created: [],
+  updates: [],
+  reloaded: [],
+  createFails: false,
+  nextTabId: 100,
+  onCreate: null,
+  onReload: null,
 };
 
 function bridgeReply(bridge) {
@@ -31,6 +38,37 @@ globalThis.chrome = {
   tabs: {
     async query() {
       return state.tabs.map((tab) => ({ ...tab }));
+    },
+    async get(tabId) {
+      const tab = state.tabs.find((item) => item.id === tabId);
+      if (!tab) throw new Error(`No tab with id: ${tabId}`);
+      return { ...tab, status: tab.status || 'complete' };
+    },
+    async create({ url, active }) {
+      if (state.createFails) throw new Error('tabs.create is unavailable');
+      const tab = {
+        id: state.nextTabId,
+        url,
+        active: Boolean(active),
+        index: state.tabs.length,
+        status: 'complete',
+      };
+      state.nextTabId += 1;
+      state.tabs.push(tab);
+      state.created.push({ ...tab });
+      state.onCreate?.(tab);
+      return { ...tab };
+    },
+    async update(tabId, props) {
+      state.updates.push({ tabId, ...props });
+    },
+    async reload(tabId) {
+      state.reloaded.push(tabId);
+      state.onReload?.(tabId);
+    },
+    onUpdated: {
+      addListener() {},
+      removeListener() {},
     },
     sendMessage(tabId, message, callback) {
       if (message?.type === 'wt-ping') {
@@ -84,6 +122,12 @@ function reset() {
   state.injected = [];
   state.injectFails = false;
   state.onInject = null;
+  state.created = [];
+  state.updates = [];
+  state.reloaded = [];
+  state.createFails = false;
+  state.onCreate = null;
+  state.onReload = null;
 }
 
 function healthy(tabId, extra = {}) {
@@ -112,6 +156,7 @@ state.actions.set(1, { ok: true, items: [{ id: 'a' }], cursor: 'CUR' });
   assert(result.items.length === 1, 'healthy tab returns items');
   assert(result.cursor === 'CUR', 'healthy tab returns cursor');
   assert(state.injected.length === 0, 'healthy tab is not re-injected');
+  assert(state.created.length === 0, 'an existing x.com tab means no new tab is opened');
 }
 
 // 2. A dead active tab does not block a healthy background tab.
@@ -216,6 +261,47 @@ state.onInject = tabId => {
   const result = await searchVideosFromTab({ query: 'cats' });
   assert(result.items[0].id === 'capable', 'post-injection capability is checked');
   assert(state.injected.join(',') === '12,13', 'repair continues to the second candidate');
+}
+
+// 10. No x.com tab at all: open one in the background and use it.
+reset();
+state.onCreate = (tab) => {
+  healthy(tab.id);
+  state.actions.set(tab.id, { ok: true, items: [{ id: 'auto-opened' }], cursor: 'AUTO' });
+};
+{
+  const result = await searchVideosFromTab({ query: 'cats' });
+  assert(state.created.length === 1, 'a missing x.com tab is opened automatically');
+  assert(state.created[0].url === 'https://x.com/home', 'the automatic tab opens x.com');
+  assert(state.created[0].active === false, 'the automatic tab does not take focus');
+  assert(state.updates.some((entry) => entry.tabId === state.created[0].id && entry.autoDiscardable === false),
+    'the automatic tab is protected from discarding');
+  assert(state.injected.length === 0, 'the freshly loaded tab needs no re-injection');
+  assert(result.items[0].id === 'auto-opened', 'the request runs in the automatic tab');
+}
+
+// 11. If the browser refuses to open a tab, the error still tells the user what to do.
+reset();
+state.createFails = true;
+{
+  await expectError(
+    () => searchVideosFromTab({ query: 'cats' }),
+    /无法在后台打开 x\.com 页面/,
+  );
+}
+
+// 12. A tab discarded by Chrome's memory saver is reloaded automatically.
+reset();
+state.tabs = [{ id: 14, active: false, discarded: true }];
+state.onReload = (tabId) => {
+  healthy(tabId);
+  state.actions.set(tabId, { ok: true, items: [{ id: 'revived' }], cursor: '' });
+};
+{
+  const result = await searchVideosFromTab({ query: 'cats' });
+  assert(state.reloaded.join(',') === '14', 'a discarded tab is reloaded instead of asking the user to refresh');
+  assert(state.injected.length === 0, 'reloading avoids re-injection');
+  assert(result.items[0].id === 'revived', 'the request runs after the tab is revived');
 }
 
 // Exercise the real content script, rather than mocking its injection result.

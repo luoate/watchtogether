@@ -1,6 +1,8 @@
-// Service-worker side of the x.com bridge: find a logged-in x.com tab and ask
+// Service-worker side of the x.com bridge: use a logged-in x.com tab and ask
 // its content script to run GraphQL. No X parsing happens in the server or in
-// this worker.
+// this worker. When no x.com tab exists, one background tab is opened quietly;
+// it stays logged in with the user's own session and is reused by every room,
+// so the user never has to keep an x.com page open by hand.
 
 const X_TAB_PATTERNS = [
   'https://x.com/*',
@@ -19,6 +21,10 @@ const MAX_TABS = 8;
 // tabs that still run an older content script.
 const BRIDGE_VERSION = 2;
 const CONTENT_FILES = ['content/xapi.js', 'content/feed.js'];
+const X_HOME_URL = 'https://x.com/home';
+// Loading x.com cold (HTML, JS chunks, session restore) is slower than a
+// request itself, but it should never leave the caller waiting forever.
+const TAB_LOAD_TIMEOUT_MS = 15_000;
 
 function sendToTab(tabId, payload, timeoutMs = MESSAGE_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
@@ -143,19 +149,111 @@ async function askOnce(tabId, payload, action, capability, deadline) {
   throw new Error(`${action}失败：${first.error}。请刷新该 x.com 标签页后再试。`);
 }
 
-async function askXTabs(payload, action, capability) {
-  const deadline = Date.now() + REQUEST_BUDGET_MS;
+let openingTab = null;
+
+// A newly created tab is still loading its document when chrome.tabs.create()
+// resolves. The content script is injected at document_idle, so waiting for
+// "complete" avoids a pointless injection or a false "no listener" error.
+function waitForTabLoad(tabId, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try { chrome.tabs.onUpdated?.removeListener?.(onUpdated); } catch { /* ignore */ }
+      resolve();
+    };
+    const onUpdated = (id, info) => {
+      if (id === tabId && info?.status === 'complete') finish();
+    };
+    try {
+      chrome.tabs.onUpdated?.addListener?.(onUpdated);
+    } catch {
+      finish();
+      return;
+    }
+    timer = setTimeout(finish, Math.max(500, timeoutMs));
+    try {
+      const pending = chrome.tabs.get?.(tabId);
+      if (pending?.then) {
+        pending.then((tab) => { if (!tab || tab.status === 'complete') finish(); }).catch(finish);
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function queryXTabs() {
+  return rankTabs(await chrome.tabs.query({ url: X_TAB_PATTERNS }));
+}
+
+// Open one background x.com tab when the browser has none. The tab is not
+// activated, keeps the user's login cookies, and is reused by later requests
+// (including requests from other rooms). No hidden-window or offscreen trick is
+// needed: X's transaction signer expects the page's own origin and session.
+async function ensureXTab() {
   let tabs;
   try {
-    tabs = rankTabs(await chrome.tabs.query({ url: X_TAB_PATTERNS }));
+    tabs = await queryXTabs();
   } catch (error) {
     throw new Error(`无法查询 x.com 标签页：${error?.message || error}`);
   }
+  if (tabs.length) return { tabs, opened: false };
 
-  if (!tabs.length) {
-    throw new Error('没有找到 x.com 标签页。请在电脑的 Chrome 中打开并登录 x.com，刷新页面后重试。');
+  if (!chrome.tabs?.create) {
+    throw new Error('当前浏览器不允许扩展打开标签页。请手动打开并登录 x.com 后重试。');
   }
 
+  if (!openingTab) {
+    openingTab = (async () => {
+      // Another request may have opened a tab while this one waited for the
+      // shared promise; do not open a second one.
+      const existing = await queryXTabs();
+      if (existing.length) return { tab: existing[0], opened: false };
+
+      let tab;
+      try {
+        tab = await chrome.tabs.create({ url: X_HOME_URL, active: false });
+      } catch (error) {
+        throw new Error(`无法在后台打开 x.com 页面：${error?.message || error}`);
+      }
+      if (!Number.isInteger(tab?.id)) {
+        throw new Error('无法在后台打开 x.com 页面：浏览器没有返回标签页');
+      }
+      // Memory saver would discard an idle tab; a discarded tab cannot answer
+      // the ping and would make every later request pay the cold-start cost.
+      try { await chrome.tabs.update(tab.id, { autoDiscardable: false }); } catch { /* best effort */ }
+      await waitForTabLoad(tab.id, TAB_LOAD_TIMEOUT_MS);
+      return { tab, opened: true };
+    })().finally(() => { openingTab = null; });
+  }
+
+  const result = await openingTab;
+  return {
+    tabs: rankTabs([{ ...result.tab, active: false }]),
+    opened: result.opened,
+  };
+}
+
+// A tab discarded by memory saver has no content script to answer the ping.
+// Reloading it restores the page (and the login) without asking the user to
+// find and refresh the tab themselves.
+async function reviveDiscardedTab(pings, capability, deadline) {
+  const entry = pings.find(item => item.tab.discarded && !supports(item.bridge, capability));
+  if (!entry || !chrome.tabs?.reload) return null;
+  try {
+    await chrome.tabs.reload(entry.tab.id);
+    await waitForTabLoad(entry.tab.id, Math.min(10_000, Math.max(1000, deadline - Date.now())));
+  } catch {
+    return null;
+  }
+  return supports(await pingTab(entry.tab.id), capability) ? entry.tab.id : null;
+}
+
+async function askReadyTabs(tabs, payload, action, capability, deadline) {
   const candidates = tabs.slice(0, MAX_TABS);
   // Ping in parallel: an inactive or discarded tab never blocks the request.
   const pings = await Promise.all(candidates.map(async (tab) => ({
@@ -174,6 +272,15 @@ async function askXTabs(payload, action, capability) {
     if (Date.now() >= deadline) break;
   }
   if (ready.length) throw new Error(`${lastError}。请刷新已登录的 x.com 标签页后再试。`);
+
+  const revived = await reviveDiscardedTab(pings, capability, deadline);
+  if (revived) {
+    try { return await askOnce(revived, payload, action, capability, deadline); }
+    catch (error) {
+      if (!isBridgeFailure(error.message)) throw error;
+      lastError = String(error.message);
+    }
+  }
 
   // Nothing answered with a current bridge: inject into the best candidates
   // (at most two, so a broken profile cannot turn one search into a tab sweep).
@@ -201,6 +308,19 @@ async function askXTabs(payload, action, capability) {
     if (Date.now() >= deadline) break;
   }
   throw new Error(`${action}失败：${lastError}。扩展已尝试重新注入脚本；如果仍然失败，请刷新该 x.com 标签页后再试。`);
+}
+
+async function askXTabs(payload, action, capability) {
+  const { tabs, opened } = await ensureXTab();
+  const deadline = Date.now() + REQUEST_BUDGET_MS;
+  try {
+    return await askReadyTabs(tabs, payload, action, capability, deadline);
+  } catch (error) {
+    if (opened && /401|403|not logged in|登录|登录状态/i.test(String(error?.message))) {
+      throw new Error(`${error.message}。扩展已在后台打开 x.com；请在这个标签页登录后重试。`);
+    }
+    throw error;
+  }
 }
 
 export async function fetchRelatedFromTab({ seedId, seedHandle, cursor }) {

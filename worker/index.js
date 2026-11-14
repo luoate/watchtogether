@@ -1,6 +1,7 @@
 import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES, cleanName, isValidClientId,
   COMPUTER_DISPLAY_NAME, COMPUTER_USER_ID, COMPUTER_USERNAME, cleanUsername, isComputerUsername, isValidUsername,
 } from '../packages/shared/src/protocol.js';
+import { LIBRARY_BODY_MAX_BYTES, cleanLibraryPayload, isLibraryKind } from '../packages/shared/src/library.js';
 
 const LEASE_MS = 90_000;
 const ROOM_IDLE_MS = 10 * 60_000;
@@ -54,8 +55,8 @@ const rows = async (db, sql, ...args) => (await statement(db, sql, ...args).all(
 const first = (db, sql, ...args) => statement(db, sql, ...args).first();
 const run = (db, sql, ...args) => statement(db, sql, ...args).run();
 
-async function body(request) {
-  if (Number(request.headers.get('content-length')) > 128 * 1024) fail('body_too_large', 413);
+async function body(request, maxBytes = 128 * 1024) {
+  if (Number(request.headers.get('content-length')) > maxBytes) fail('body_too_large', 413);
   // Bound streamed bodies as well as requests with Content-Length.
   let length = 0;
   const chunks = [];
@@ -65,7 +66,7 @@ async function body(request) {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.length;
-      if (length > 128 * 1024) { await reader.cancel(); fail('body_too_large', 413); }
+      if (length > maxBytes) { await reader.cancel(); fail('body_too_large', 413); }
       chunks.push(value);
     }
   }
@@ -74,6 +75,9 @@ async function body(request) {
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   try { return JSON.parse(new TextDecoder().decode(bytes) || '{}'); } catch { fail('invalid_json'); }
 }
+
+// Mirrors sealLibrary() in apps/web/src/library-sync.js. The Worker never
+// inspects the ciphertext; shared validation only enforces the envelope shape.
 
 export function validateEnvelope(input, roomId, senderId) {
   if (!input || input.v !== 1 || input.roomId !== roomId || input.senderId !== senderId || !isValidClientId(senderId)
@@ -207,6 +211,40 @@ export async function api(request, env) {
     return json({ user: accountJson(user) });
   }
 
+  // The per-account personal library: favorites and keyword shortcuts. Both
+  // are encrypted in the browser with a key the Worker never receives, so the
+  // database only ever holds opaque ciphertext. Records apply to the account
+  // rather than to one room.
+  if (path === '/api/me/library') {
+    const user = await requireAccount(db, request);
+    if (request.method === 'GET') {
+      const records = await rows(db,
+        'SELECT kind, payload, updated_at AS updatedAt FROM user_library WHERE user_id = ?', user.id);
+      const items = {};
+      for (const record of records) {
+        if (!isLibraryKind(record.kind)) continue;
+        let payload;
+        try { payload = JSON.parse(record.payload); } catch { continue; }
+        items[record.kind] = { payload, updatedAt: Number(record.updatedAt) || 0 };
+      }
+      return json({ items });
+    }
+    if (request.method === 'PUT') {
+      const input = await body(request, LIBRARY_BODY_MAX_BYTES);
+      const kind = String(input.kind || '');
+      if (!isLibraryKind(kind)) fail('bad_library_kind');
+      const payload = cleanLibraryPayload(input.payload);
+      if (!payload) fail('bad_library_payload');
+      const now = Date.now();
+      await run(db,
+        `INSERT INTO user_library (user_id, kind, payload, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, kind) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+        user.id, kind, JSON.stringify(payload), now);
+      return json({ kind, updatedAt: now });
+    }
+    fail('method_not_allowed', 405);
+  }
+
   // The extension publishes its P-256 public key once. Owners wrap room keys
   // to it; the Worker only stores and relays the wrapper.
   if (path === '/api/computer/key') {
@@ -276,6 +314,49 @@ export async function api(request, env) {
     const created = await run(db, 'INSERT OR IGNORE INTO users (id, username, username_key, display_name, is_computer, created_at) VALUES (?, ?, ?, ?, 0, ?)', id, username, usernameKey, username, now);
     if (!created.meta.changes) fail('username_taken', 409);
     return json({ user: { id, username, displayName: username, createdAt: now } }, 201);
+  }
+  if (path === '/api/admin/rooms' && request.method === 'GET') {
+    await requireAdmin(db, request);
+    const now = Date.now();
+    const list = await rows(db, `SELECT r.id AS roomId, r.mode, r.visibility, r.name,
+      r.owner_user_id AS ownerUserId, u.display_name AS ownerName,
+      r.created_at AS createdAt, r.last_active AS lastActive,
+      (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.is_computer = 0 AND s.last_seen > ?) AS participants,
+      EXISTS(SELECT 1 FROM sessions s WHERE s.room_id = r.id AND s.kind = 'agent' AND s.last_seen > ?) AS agentConnected,
+      ? AS capacity
+      FROM rooms r LEFT JOIN users u ON u.id = r.owner_user_id
+      WHERE r.last_active > ? ORDER BY r.last_active DESC LIMIT 200`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
+    return json({
+      rooms: list.map(room => ({
+        ...room,
+        participants: Number(room.participants) || 0,
+        agentConnected: Boolean(room.agentConnected),
+      })),
+    });
+  }
+  const adminUserMatch = /^\/api\/admin\/users\/([A-Za-z0-9_-]{1,80})$/.exec(path);
+  if (adminUserMatch && request.method === 'DELETE') {
+    await requireAdmin(db, request);
+    const id = adminUserMatch[1];
+    const user = await first(db, 'SELECT id, username, is_computer AS isComputer FROM users WHERE id = ?', id);
+    if (!user) fail('account_not_found', 404);
+    if (user.isComputer) fail('computer_account', 403);
+    await db.batch([
+      statement(db, 'DELETE FROM rooms WHERE owner_user_id = ?', id),
+      statement(db, 'DELETE FROM sessions WHERE user_id = ?', id),
+      statement(db, 'DELETE FROM account_tokens WHERE user_id = ?', id),
+      statement(db, 'DELETE FROM users WHERE id = ?', id),
+    ]);
+    return json({ ok: true, userId: id, username: user.username });
+  }
+  const adminRoomMatch = /^\/api\/admin\/rooms\/([A-Z0-9]{6})$/.exec(path);
+  if (adminRoomMatch && request.method === 'DELETE') {
+    await requireAdmin(db, request);
+    const id = adminRoomMatch[1];
+    const room = await first(db, 'SELECT id, mode, visibility FROM rooms WHERE id = ?', id);
+    if (!room) fail('room_not_found', 404);
+    await run(db, 'DELETE FROM rooms WHERE id = ?', id);
+    return json({ ok: true, roomId: room.id, mode: room.mode });
   }
   const computerRoomMatch = /^\/api\/computer\/rooms\/([A-Z0-9]{6})$/.exec(path);
   if (computerRoomMatch && request.method === 'DELETE') {

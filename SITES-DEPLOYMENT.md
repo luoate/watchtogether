@@ -56,6 +56,30 @@ extension stores the computer token in `chrome.storage.local`, publishes an ECDH
 P-256 public key, and then serves every room automatically. Anonymous room
 creation returns 401; web joins require `sessionToken` in the join body.
 
+## Personal library (favorites and keywords)
+
+Favorites and Discover keyword buttons belong to the account, not to a room.
+The browser seals each list with a fixed built-in key — `SHA-256` of
+`wt-library-fixed-v1|123` in `apps/web/src/library-sync.js` — using AES-256-GCM
+(`@noble/ciphers`, AAD `wt-library-v1|<userId>|<kind>`), gzip-compresses the
+JSON when that is smaller, and stores `{ v, iv, ct, zip? }` through
+`PUT /api/me/library { kind, payload }` with `Authorization: Bearer <token>`.
+`kind` is `favorites` or `topics`. `GET /api/me/library` returns
+`{ items: { [kind]: { payload, updatedAt } } }`. Records live in `user_library`
+keyed by `(user_id, kind)` and cascade when the user is deleted. Each ciphertext
+is capped at 700,000 base64url characters and the request body at 1 MiB.
+
+The fixed key is public by design: it keeps D1 rows unreadable at a glance in
+dumps, dashboards or casual database inspection, but anyone who can read the
+frontend bundle can derive it. It is obfuscation, not confidentiality. The
+benefit is that every device reads the same records immediately after login,
+with no recovery code to copy. Existing per-browser caches
+(`wt:favorites:v1:*`, `wt:topics:v1:*`) stay as offline copies; the UI merges
+them on pull and uploads local-only entries. Records written by the earlier
+random-key build cannot be opened and are replaced by the local copy. The Node
+development server implements the same routes with an in-memory map, so the UI
+behaves identically before deployment.
+
 ## Computer resolver keys
 
 The resolver publishes one long-lived key with `POST /api/computer/key`
@@ -98,9 +122,10 @@ browser's `localStorage` (`wt:solo-key:<roomId>`) so the creating device can
 reopen the room without the fragment; the resolver picks the room up through its
 key list, so no page needs to be opened on the PC.
 
-D1 migrations `0001_accounts.sql` (`users`, `account_tokens`, room
-`owner_user_id`, session account columns) and `0002_room_mode.sql`
-(`rooms.mode`) are applied with the rest of `drizzle/` on publication. Existing
+D1 migrations under `drizzle/` are applied on publication: `0001_accounts.sql`
+(`users`, `account_tokens`, room `owner_user_id`, session account columns),
+`0002_room_mode.sql` (`rooms.mode`), `0003_computer.sql`, `0004_admin_sessions.sql`
+(admin flag on account tokens) and `0005_library.sql` (`user_library`). Existing
 rows default to `shared`.
 
 ## Transport and retention

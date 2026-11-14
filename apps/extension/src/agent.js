@@ -1,6 +1,7 @@
 import { createCipher, randomId } from './crypto.js';
 import { PollingAgent } from './polling.js';
-import { discover } from './discovery.js';
+import { discover, mulberry32 } from './discovery.js';
+import { BloomFilter } from './seen.js';
 import { resolveTweet } from './syndication.js';
 import { fetchRelatedFromTab, fetchTweetFromTab, searchVideosFromTab } from './feed.js';
 
@@ -325,19 +326,32 @@ export class RoomAgent {
   }
 
   async discoverForRoom(event, stream, fetchPage, seedId = '') {
-    const key = `wtDiscovery:${this.cfg.roomId}`;
+    // History is per user and per room: the same account should not be shown a
+    // video again across batches, while two accounts in one room each get
+    // their own cursor. Cross-room history travels in excludeIds/excludeFilters.
+    const userKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(event.userId || ''))
+      ? String(event.userId)
+      : 'room';
+    const key = `wtDiscovery:${this.cfg.roomId}:${userKey}`;
     const stored = await chrome.storage.session.get(key);
     const state = stored[key] || {};
     const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
-      .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id)).slice(-1500);
+      .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id)).slice(-2500);
+    const excludeFilters = (Array.isArray(event.excludeFilters) ? event.excludeFilters : [])
+      .filter(value => typeof value === 'string').slice(0, 6)
+      .map(value => BloomFilter.fromBase64(value)).filter(Boolean);
+    const seed = Number(event.shuffleSeed);
+    const random = Number.isFinite(seed) ? mulberry32(seed >>> 0) : undefined;
     const explicitCursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
     const result = await discover({
       fetchPage,
       convert: toFeedItem,
       history: state,
       excludeIds,
+      excludeFilters,
       seedId,
       cursor: explicitCursor || state.cursors?.[stream] || '',
+      random,
     });
     // Feed and search may now finish out of order. Re-read before writing and
     // merge, so the request that finishes second does not drop the ids the other
