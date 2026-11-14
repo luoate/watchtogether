@@ -37,6 +37,9 @@ run `npm run m2:check`. This tests the actual extension resolver with mocked X
 responses, encrypted messages, shared queue controls and room closure.
 
 `npm run build:web` produces the original frontend for the Node service.
+`npm run library:check`, `npm run bridge:check` and `npm run xapi:check` cover
+the account library envelope, the x.com tab bridge and X queryId lookup without
+a server.
 
 ## Accounts and room modes
 
@@ -56,15 +59,34 @@ extension stores the computer token in `chrome.storage.local`, publishes an ECDH
 P-256 public key, and then serves every room automatically. Anonymous room
 creation returns 401; web joins require `sessionToken` in the join body.
 
-## Personal library (favorites and keywords)
+`GET /api/me/rooms` lists the rooms an account created or joined that are still
+active: room ID, mode, visibility/name, owner flag, live viewer count, agent
+status and `lastActive`. The home page polls it every 15 seconds. The computer
+account does not use it; it uses `GET /api/computer/rooms` instead.
 
-Favorites and Discover keyword buttons belong to the account, not to a room.
-The browser seals each list with a fixed built-in key — `SHA-256` of
-`wt-library-fixed-v1|123` in `apps/web/src/library-sync.js` — using AES-256-GCM
-(`@noble/ciphers`, AAD `wt-library-v1|<userId>|<kind>`), gzip-compresses the
-JSON when that is smaller, and stores `{ v, iv, ct, zip? }` through
-`PUT /api/me/library { kind, payload }` with `Authorization: Bearer <token>`.
-`kind` is `favorites` or `topics`. `GET /api/me/library` returns
+## Admin entry
+
+`POST /api/auth/admin-login { username, password }` accepts only the hardcoded
+`admin` / `admin` pair and returns a token for the reserved computer account
+marked `is_admin` in `account_tokens`. Ordinary login refuses the username
+`admin`. With that token, `GET/POST /api/admin/users` lists or creates viewer
+accounts, `DELETE /api/admin/users/:id` deletes a viewer and its rooms,
+sessions and tokens, `GET /api/admin/rooms` lists every active room, and
+`DELETE /api/admin/rooms/:id` destroys one. The computer account itself cannot
+be deleted. There are no admin routes on the Node development server, so the
+entry only works on the hosted Site. The default credentials are a placeholder:
+change them before any public deployment.
+
+## Personal library (favorites, keywords and seen history)
+
+Favorites, Discover keyword buttons and the "seen" history belong to the
+account, not to a room. The browser seals each list with a fixed built-in key —
+`SHA-256` of `wt-library-fixed-v1|123` in `apps/web/src/library-sync.js` — using
+AES-256-GCM (`@noble/ciphers`, AAD `wt-library-v1|<userId>|<kind>`),
+gzip-compresses the JSON when that is smaller, and stores `{ v, iv, ct, zip? }`
+through `PUT /api/me/library { kind, payload }` with
+`Authorization: Bearer <token>`. `kind` is `favorites`, `topics` or `seen`.
+`GET /api/me/library` returns
 `{ items: { [kind]: { payload, updatedAt } } }`. Records live in `user_library`
 keyed by `(user_id, kind)` and cascade when the user is deleted. Each ciphertext
 is capped at 700,000 base64url characters and the request body at 1 MiB.
@@ -74,11 +96,20 @@ dumps, dashboards or casual database inspection, but anyone who can read the
 frontend bundle can derive it. It is obfuscation, not confidentiality. The
 benefit is that every device reads the same records immediately after login,
 with no recovery code to copy. Existing per-browser caches
-(`wt:favorites:v1:*`, `wt:topics:v1:*`) stay as offline copies; the UI merges
-them on pull and uploads local-only entries. Records written by the earlier
-random-key build cannot be opened and are replaced by the local copy. The Node
-development server implements the same routes with an in-memory map, so the UI
-behaves identically before deployment.
+(`wt:favorites:v1:*`, `wt:topics:v1:*`, `wt:seen:v1:*`) stay as offline copies;
+the UI merges them on pull and uploads local-only entries. Records written by
+the earlier random-key build cannot be opened and are replaced by the local
+copy. The Node development server implements the same routes with an in-memory
+map, so the UI behaves identically before deployment.
+
+The `seen` list keeps the latest 1,000 tweet/media IDs per account. Viewers also
+broadcast `seen:state` in the room — `{ userId, bloom, count }`, where `bloom`
+is a base64url 16,384-bit Bloom filter from `packages/shared/src/seen.js`.
+`feed:request` and `search:request` carry `userId`, `excludeIds` (up to 2,500),
+`excludeFilters` (up to 6 Bloom filters) and a random `shuffleSeed`; the
+extension applies them per account and room so the same viewer is not offered
+the same items twice and different viewers keep their own history.
+`SYNC_REQUEST` / `SYNC_STATE` exist in the shared protocol but are not sent yet.
 
 ## Computer resolver keys
 
@@ -139,13 +170,17 @@ the server stores and relays only keys wrapped to the computer's public key.
 Private and solo room names are not stored. Public room keys remain intentionally derived
 from their room IDs, as in the original implementation.
 
-Presence expires after 90 seconds without a heartbeat; heartbeats write at most
-once every 20 seconds per session. Rooms expire after ten minutes without activity.
-Each room retains its latest 500 encrypted envelopes. Expired rooms are removed
-in bounded batches when another room is created; deletion cascades to sessions,
-agent grants and envelopes. Agent pairing grants last 24 hours; the global
-computer controller simply asks `computer-join` for a fresh grant when it
-reconnects, so a paired extension does not need to be paired again.
+Presence expires after 90 seconds without a heartbeat; polls refresh the session
+lease at most once every 20 seconds, and `POST /api/rooms/:id/activity` refreshes
+the room's `last_active` while a viewer is playing. Rooms expire after **30
+minutes** without activity (join, leave, message, activity or the last viewer
+disconnecting). Each room retains its latest 500 encrypted envelopes. Expired
+rooms are pruned in batches of 50 at most once a minute on any API request;
+deletion cascades to sessions, agent grants and envelopes. The computer account
+counts as online while its key registration heartbeat is under 60 seconds old.
+Agent pairing grants last 24 hours; the global computer controller simply asks
+`computer-join` for a fresh grant when it reconnects or when a room rejects an
+expired token with 401, so a paired extension does not need to be paired again.
 
 ## Extension
 
@@ -154,9 +189,19 @@ with the `电脑` account on the hosted home page and pair the extension once; i
 stays online and serves every room the account can see. Re-pairing is only needed
 after moving to a different Site origin or clearing extension storage. The
 extension supports the old local WebSocket transport and the new HTTPS polling
-transport. Hosted origins must be explicitly listed in both its manifest and
-`background.js`; never add arbitrary origins or pass a room key to a different
-API host.
+transport. Hosted origins must be explicitly listed in both `manifest.json`
+(`host_permissions` and `externally_connectable`) and `src/sites-origins.js`,
+which `background.js` imports; run
+`node scripts/configure-extension-origin.js https://your-origin` instead of
+editing them by hand, and never add arbitrary origins or pass a room key to a
+different API host. The current hosted origin is
+`https://watchtogether.flaredpond2.chatgpt.site`, and the manifest is at version
+0.6.1.
+
+X requests still run inside a logged-in `x.com` page on the paired computer. The
+extension reuses an existing x.com tab, opens one in the background
+(`active: false`, `autoDiscardable: false`) when none exists, and keeps it for
+requests from every room; the Worker never contacts x.com.
 
 The Site retains its existing owner-only audience. Room visibility does not grant
 access to a private Site: another visitor also needs Site access. Hosted browser

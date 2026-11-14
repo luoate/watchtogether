@@ -8,40 +8,41 @@
 2. 电脑端扩展能通过已登录的 x.com 标签页请求 `ImmersiveMedia` 相关视频流、`SearchTimeline` 关键词搜索；
 3. 房间消息用 AES-256-GCM 加密：`localhost`/HTTPS 走浏览器 Web Crypto，局域网 HTTP 自动走 `@noble` 纯 JS 回退，服务器只转发密文；
 4. 手机/另一个浏览器能用 URL fragment 里的房间密钥解密，同步播放状态和共享队列；公开房间没有 `#k=`，密钥由房间号本地推导；
-5. 队列支持上一条/下一条/跳转/自动连播/预取，方向键和按钮都能操作；“更多这类”和搜索会把结果插到当前视频后面；收藏可以一键换成播放队列，发现面板可以预设关键词按钮，点一下自动搜索并加进队列；手机端不把纵向滑动当作切条，避免误触。
+5. 队列支持上一条/下一条/跳转/自动连播/预取，方向键和按钮都能操作；“更多这类”和搜索会把结果插到当前视频后面；队列可以管理（清理已播、清空待播、上移/下移/删除）；收藏可以一键换成播放队列，发现面板可以预设关键词按钮，点一下自动搜索并加进队列；手机端不把纵向滑动当作切条，避免误触。
 6. 播放同步允许有界漂移：小偏差靠调速追上，只有超过 4 秒才硬跳，不为了“严格一致”牺牲播放流畅度；
 7. 手机端单击视频不再暂停（只认鼠标/触控笔），播放器可全屏，全屏内保留上一条/播放/下一条，以及“更多这类”和“补充推荐”；底部为手机手势条留出安全距离；
 8. 房主可以在房间内重命名公开房间或销毁房间；销毁会通知所有客户端、关闭解析端连接并删除房间记录；
-9. MV3 service worker 用原生 WebSocket 连接代理通道，不依赖 x.com 标签页保活；
+9. 扩展在本地开发时用原生 WebSocket 连接代理通道，在托管 Site 上改用 HTTPS 轮询（`VITE_TRANSPORT=polling`，扩展按 `agentUrl` 的协议自动选择）；两种情况都不依赖 x.com 标签页保活；
 10. 账号只用用户名登录，没有密码；预设账号 **电脑**（`computer`）负责解析和视频队列，且是唯一能配对扩展的账号。电脑端在主页配对**一次**后常驻在线，自动接管之后创建的所有房间，不需要再打开房间页。
 11. 房间分三种：**单人**（只有房主一个人，不同步，电脑端提供队列）、**一起看**（邀请链接，多人同步）、**公开**（列出，密钥由房间号推导）。创建房间时网页会把房间密钥包装给电脑端公钥，服务器只保存包装后的密文。
+12. 收藏、关键词按钮和“看过”记录属于**账号**：浏览器用内置固定密钥加密后存进账号库，登录同一账号的任何设备、任何房间读到的是同一份；固定密钥只做混淆，不是机密性（见下文）。
+13. 打开带密钥的房间链接会自动连接；刷新、切回标签页或网络恢复后自动重连；播放时申请屏幕常亮，暂停即释放。
+14. 同一套前端也能部署成 Sites + D1 的托管版本：`npm run build` 打包 Worker，`npm run dev:sites` 本地预览，细节见 `SITES-DEPLOYMENT.md`。
 
 ## 目录
 
 ```
 watchtogether/
 ├── apps/
-│   ├── server/       Express 5 + Socket.IO 4 + ws 代理通道；accounts.js 管理用户名账号
-│   ├── web/          React 18 + Vite，登录/房间模式 + 播放器 + 共享队列 + 发现面板
+│   ├── server/       Express 5 + Socket.IO 4 + ws 代理通道；accounts.js 管理用户名账号，library.js 存账号资料
+│   ├── web/          React 18 + Vite：登录/房间模式 + 播放器 + 共享队列 + 发现面板 + 账号资料
+│   │                 favorites.js / topics.js / seen.js 是纯数据模块，library-sync.js 负责加密与账号库
 │   └── extension/    Chrome MV3
 │       ├── content/  x.com 内容脚本（ImmersiveMedia / SearchTimeline / xapi.js）
-│       └── src/      Agent、syndication、feed 标签页桥
-├── worker/           Cloudflare Sites Worker + D1 盲中继（账号、房间模式同样支持）
+│       └── src/      Agent、computer 全局控制器、syndication、feed/discovery 桥、seen、polling、sites-origins
+├── worker/           Cloudflare Sites Worker + D1 盲中继（账号、房间模式、资料库、管理员接口）
 ├── drizzle/          D1 迁移：0001 账号、0002 房间模式、0003 电脑端、0004 管理员、0005 个人资料库
 ├── packages/
-│   └── shared/       信封协议、Web Crypto、常量、公开房间密钥派生、轮询传输
+│   └── shared/       信封协议、Web Crypto、账号资料信封校验、看过记录的 Bloom 过滤器、轮询传输
 ├── scripts/
-│   ├── check-syndication.js
-│   ├── m0-check.js
-│   ├── m0-extension-check.js
-│   ├── m2-check.js
-│   ├── sites-check.js
-│   ├── crypto-check.js
-│   ├── queue-check.js
-│   ├── seed-queue.js
-│   └── sync-shared.js
+│   ├── m0-check.js / m0-extension-check.js / m2-check.js   端到端与扩展测试
+│   ├── sites-check.js / dev-sites.js / local-d1.js / build-sites.js   托管版本
+│   ├── queue-check.js / crypto-check.js / bridge-check.js / xapi-check.js   单元测试
+│   ├── library-check.js / discovery-check.js / playback-clock-check.js
+│   ├── check-syndication.js / seed-queue.js / sync-shared.js / configure-extension-origin.js
 └── package.json      npm workspaces
 ```
+
 
 ## 环境
 
@@ -68,17 +69,27 @@ npm run dev:server
 npm run dev:web
 ```
 
+托管版本走 Worker + D1，不使用上面三个端口：
+
+```bash
+npm run sites:check   # 在本地 D1 上跑完整检查
+npm run build         # 生成 dist/server/index.js（前端已内嵌）
+npm run dev:sites     # 本地预览 http://127.0.0.1:8787
+```
+
+托管版本的账号、房间、资料库和轮询传输细节见 `SITES-DEPLOYMENT.md`。
+
 ## 第一次跑通（单机 / 两台浏览器）
 
 1. 打开 `http://localhost:5173`，输入一个用户名登录（没有密码）。电脑端输入 `电脑`，这个预设账号负责解析 X 视频。登录后选择房间类型：**单人**（只有你），**一起看**（邀请链接，多人同步），或 **公开**（填名称后出现在主页列表里，凭 6 位房间号加入，不需要密钥）。
-2. 单人房间和一起看房间的地址会变成 `/r/ABC234#k=...`。页面立即把 `#k=` 从地址栏移除，密钥存进 `sessionStorage`；单人房间另外在 `localStorage` 保存一份（`wt:solo-key:<roomId>`），刷新或以后同一浏览器打开都能恢复。点顶栏的“邀请”可以得到带密钥的完整链接。公开房间的地址只有 `/r/ABC234`，密钥由房间号在本地推导。
+2. 单人房间和一起看房间的地址会变成 `/r/ABC234#k=...`。页面立即把 `#k=` 从地址栏移除，密钥存进 `sessionStorage`；单人房间另外在 `localStorage` 保存一份（`wt:solo-key:<roomId>`），刷新或以后同一浏览器打开都能恢复。点顶栏的“邀请”可以得到带密钥的完整链接。公开房间的地址只有 `/r/ABC234`，密钥由房间号在本地推导。只要密钥可用（邀请链接、本地保存的密钥或公开房间），打开房间页就会**自动连接**，不再需要点“加入房间”。
 3. **加载扩展**：
    - Chrome 打开 `chrome://extensions`
    - 打开右上角“开发者模式”
    - “加载已解压的扩展程序”，选择
      `C:\Users\admin\Desktop\videotogether\watchtogether\apps\extension`
    - 复制扩展卡片上的 **ID**（32 位字母）
-   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.6.0**。
+   - 如果之前已经加载过旧版扩展，点“重新加载”。已打开的 x.com 标签页会在下一次搜索/相关视频请求时由扩展自动探测并补注入 content script，不需要手动刷新；确认卡片上的版本是 **0.6.1**。
 4. 在电脑的 Chrome 里登录 <https://x.com/home>，登录一次即可。**不需要提前打开或一直保留 x.com 页面**：第一次需要登录态（相关视频、搜索、受限推文解析）时，扩展会自动在后台打开一个 x.com 标签页，不抢占当前标签页，并复用它服务所有房间。若这个后台标签页显示未登录，在里面登录一次即可；之后关掉它也没关系，下次用到时扩展会再自动打开并沿用登录状态。相关视频流（`ImmersiveMedia`）由这个标签页用你自己的登录态请求；服务器和手机都不会直接访问 x.com。
 5. 在电脑上用 **电脑** 账号登录主页，把扩展 ID 填进“电脑端”卡片，点“连接电脑端扩展”。这是一次性配对：扩展把 `{serverUrl, agentUrl, computerToken}` 存进 `chrome.storage.local`，生成一对 P-256 密钥并登记公钥，之后保持在线。卡片会显示在线状态和正在服务的房间。
 6. 用任意其他账号创建房间（单人、一起看或公开都可以）。网页把房间密钥包装给电脑端公钥后交给服务器；扩展在几秒内取回、本地解包、加入房间，房间的“解析端”变为在线。整个过程不需要在电脑上打开房间页。
@@ -90,7 +101,7 @@ npm run dev:web
    - 键盘 `↓` / `J` 下一条，`↑` / `K` 上一条；
    - 点“下一条/上一条”或队列里的胶囊跳转；手机上的纵向滑动不再切换视频，避免误触；
    - 视频播完后自动切到队列下一条；如果已经是最后一条，会自动再拉一批相关视频。
-   - 在扩展弹窗里可以看“相关视频”最近一次请求的**原始/可用条数、种子、时间**，以及“最近错误”。
+   - 在扩展弹窗里可以看到电脑端是否在线、公钥指纹、服务器和代理地址，以及每个房间一行状态：房间号、模式、解析中/等待连接、人数、最近一次解析/推荐/搜索的时间和**最近错误**。
 10. 用“发现”面板找视频：
     - 输入关键词点“搜索视频”，电脑端通过已登录的 x.com 调 `SearchTimeline`（带 `filter:videos`），结果加密回房间，插到**当前视频后面**，并直接播放第一条；
     - 点“随便看看”从内置话题里随机抽一个关键词搜索；
@@ -137,6 +148,20 @@ npm run dev:web
 - 单人房间的服务端约束按账号 id：只有 `ownerUserId` 对应的账号和电脑账号能加入。其他账号即使知道房间号和密钥也会被拒绝（`room_private`）。
 - 房间页顶栏会显示“单人”徽标，人数按 1 计；电脑端只显示解析端在线状态。
 
+### 我的房间与房间生命周期
+
+- 普通账号主页的“我的房间”列出自己创建或加入过、仍然有效的房间：房间号、模式（单人/一起看/公开）、“我创建的/我加入的”、人数和最近活动时间，点“进入”直接打开房间页。列表每 15 秒刷新，也可以手动刷新。
+- 数据来自 `GET /api/me/rooms`（Bearer token），只返回 `ownerUserId` 是本人或在 `memberUserIds` 里的房间，按最近活动排序。
+- 房间连续 30 分钟没有活动会被自动销毁：Node 服务器广播 `room:closed`，reason 为 `idle_timeout`；Worker 在下一次请求时清理，轮询端收到 `expired_or_deleted`。播放中的时间同步心跳同时上报 `activity`，所以正在播放的房间不会被清掉。
+- 电脑账号的主页不显示“我的房间”，而是显示它当前在服务的所有房间。
+
+### 管理员入口（托管版本）
+
+- 登录页有“管理员入口”，输入管理员账号和密码后拿到带 `is_admin` 标记的令牌；入口写入 `account_tokens.is_admin`。
+- 托管 Worker 目前使用固定的 `admin` / `admin` 账号密码（`POST /api/auth/admin-login`），登录后以电脑账号身份进入，额外显示“用户管理”和“房间管理”：可以新建/删除普通账号、查看所有有效房间并销毁房间。电脑账号本身不能删除。
+- **Node 开发服务器没有管理员接口**，所以这个入口只在托管 Site 上可用；本地登录会失败。默认口令只是占位，公开部署前必须改掉。
+
+
 ## 公开房间、搜索与队列
 
 ### 公开房间（主页可见，无密钥）
@@ -157,17 +182,31 @@ npm run dev:web
 - 搜索结果默认插到当前视频后面（`insertAfterId`），并自动跳到第一条播放；如果当前视频已经不在队列里，就追加到队尾。所有客户端用同一个 `insertQueue` 重放，顺序一致。
 - “更多这类”用当前视频的 ID/handle 作为种子请求相关视频，插到当前视频后面，但**不**自动切走，正在看的视频不中断。“补充推荐”仍然追加到队尾。
 
-### 收藏与关键词按钮
+### 队列管理
+
+- 队列头部的“管理队列”进入管理模式：“清理已播”丢掉当前视频之前的所有条目，“清空待播”丢掉当前视频之后的条目；单条可以“下一条”（挪到当前视频后面）、“上移/下移”和“删除”。
+- 这些操作都是加密的 `queue:edit` 事件（`action` 为 `remove` / `up` / `down` / `next` / `clear-played` / `clear-pending`），所有客户端用同一个 `editQueue` 重放，顺序一致；当前条被移走时按同一规则重新定位。
+- 播放到队列最后一条、且解析端离线时，网页会暂停并删除已经播完的这一条，避免队列卡在片尾。
+
+### 看过记录与去重
+
+- 每个账号维护一份“已经入队或播放过”的集合（本机键 `wt:seen:v1:<userId>`，最近 1000 条，同时记录推文 ID 和媒体 ID）。它和收藏、关键词按钮一样加密同步到账号库（kind 为 `seen`），换设备后不会把同一批视频再推一遍。
+- 房间里的其他观看者会收到 `seen:state` 密文事件，内容是一个 2 KB（16384 位）的 Bloom 过滤器。网页把各自的过滤器连同自己的 ID 列表放进 `feed:request` / `search:request` 的 `excludeIds` / `excludeFilters`，扩展按“账号 + 房间”过滤结果：同一账号不会重复，同房间的不同账号各按自己的历史去重。
+- 每次请求还带随机 `shuffleSeed`，让不同批次的推荐顺序不同，避免两端拿到完全一样的顺序。
+
+### 账号资料：收藏、关键词与看过
 
 - 播放器传输条里的“收藏”把当前视频存进**当前账号**（本机缓存 `localStorage` 键 `wt:favorites:v1:<userId>`，最多 300 条）。收藏连同视频变体直链一起保存，之后不经过 x.com 也能重新入队；按账号保存，所有房间共用同一份。
 - “收藏”面板里，单条收藏可以“入队”或点标题直接载入；点“用收藏当队列”会用收藏列表**替换**房间队列（`queue:set` 密文事件），选中最新一条并暂停等待播放，其他设备同步得到同样的队列。一条消息最多放得下约 40 KB 的条目，超出的收藏不会放进这一次队列。
 - “发现”面板可以维护最多 16 个关键词按钮（本机缓存 `localStorage` 键 `wt:topics:v1:<userId>`）。点一下按钮会填入关键词并立即发起搜索，结果按现有规则插到当前视频后面，不打断正在播放的视频。
-- 两者都属于**账号而不是房间**。浏览器会自动用内置固定密钥做 AES-256-GCM 加密，再上传到 `PUT /api/me/library`；数据库只保存 `{v, iv, ct, zip?}` 密文。同一账号在任何房间、任何设备看到的是同一份资料。
+- “看过”记录保存在 `wt:seen:v1:<userId>`，默认保留最近 1000 条，用于推荐去重（见上一节）。
+- 三者都属于**账号而不是房间**。浏览器自动用内置固定密钥做 AES-256-GCM 加密，必要时先 gzip，再 `PUT /api/me/library { kind, payload }`；`kind` 是 `favorites`、`topics` 或 `seen`，数据库只保存 `{v, iv, ct, zip?}` 密文。`GET /api/me/library` 一次返回全部 kind。同一账号在任何房间、任何设备看到的是同一份资料。
 - 固定密钥由口令 `123` 派生（`SHA-256("wt-library-fixed-v1|123")`），写在 `apps/web/src/library-sync.js` 里，所以换设备、清浏览器后登录同一账号即可直接读取，不需要抄密钥或手动解锁。
 - 这**不是真正的机密性**：拿到前端代码的人可以推出同一把密钥并解密数据库里的资料。它只让 D1 行在直接翻看、导出或看面板时不可读，属于混淆级保护；真正的隐私仍应依赖房间密钥和站点访问控制。
-- 打开房间时先拉取云端再与本机合并：本机有尚未同步的新条目时本地优先，否则以云端为准；本地改动约 0.9 秒防抖后上传。单条记录的密文上限为 700,000 字符，浏览器会先 gzip 再加密，正常收藏量远低于上限。
-- 旧版本用随机密钥写入、现在无法解密的记录会被忽略，并由本机资料覆盖；本机收藏和关键词仍保留在 `localStorage`，不会因为密钥方案变化而丢失。
-- 只有搜索请求/结果和“用收藏当队列”会以密文信封进入房间；资料同步走独立的账号接口，与房间密钥和房间成员无关。
+- 打开房间时先拉取云端再与本机合并：本机有尚未同步的新条目时本地优先，否则以云端为准；本地改动约 0.9 秒防抖后上传。单条记录的密文上限为 700,000 字符、请求体上限 1 MiB，浏览器会先 gzip 再加密，正常资料量远低于上限。
+- 旧版本用随机密钥写入、现在无法解密的记录会被忽略，并由本机资料覆盖；本机收藏、关键词和看过记录仍保留在 `localStorage`，不会因为密钥方案变化而丢失。
+- 账号资料相关的只有搜索请求/结果、“用收藏当队列”和 `seen:state` 会以密文信封进入房间；资料同步走独立的账号接口，与房间密钥和房间成员无关。
+- 房间页底部的“资料同步”面板显示状态、上次同步时间和“立即同步 / 重试”，不再要求开启同步或粘贴密钥；面板里同时说明固定密钥只提供防直接阅读的混淆。
 
 ### 有界同步
 
@@ -216,6 +255,8 @@ npm run dev:web
 - 电脑账号主页是只读控制台：配对扩展、看在线状态和正在服务的房间，不提供创建/加入房间的入口，避免占用观看席位。
 - 观看账号没有扩展控件，但保留“解析并载入”。它发出的解析请求同样是加密信封，由房间里的电脑端解密处理，结果加密广播回所有人。电脑端不在线时，已入队的视频仍可播放。
 - 单人房间只有房主账号和电脑账号能进入；电脑端不占观看座位，也不参与人数显示。
+- 电脑账号在房间里显示“解析台”，并且可以取消勾选“本机播放视频”（存进 `wt:hostPlayback`）：关掉后这台机器只解析和同步，不在本机解码播放，适合把电脑单纯当解析端。其他账号没有这个开关。
+- 共享状态为播放时，网页会申请屏幕常亮（Screen Wake Lock）；暂停、切到后台或房间结束就释放，回到前台再申请。浏览器不支持或拒绝时只是不会常亮，不影响播放。
 
 ### 日间 / 夜间主题
 
@@ -374,6 +415,40 @@ npm run xapi:check
 
 在 vm 里加载真实的 `apps/extension/content/xapi.js`，用假的 `fetch` / `chrome.storage.local` 覆盖：严格格式与字段乱序两种 bundle 写法、远距离 `queryId` 不误配、实时查找后写入 `wtOp:<name>`、拉取失败时使用存储的 id、超过 14 天的 id 被忽略、一次强制重试后停止、以及空结果不进入内存缓存。
 
+### 11. 账号资料（单元）
+
+不需要服务器：
+
+```bash
+npm run library:check
+```
+
+覆盖收藏/关键词的去重、上限和按账号隔离，固定密钥跨调用解密、AAD 绑定账号和 kind、gzip 标记、篡改拒绝，以及共享信封校验器。
+
+### 12. 推荐去重（单元）
+
+```bash
+node scripts/discovery-check.js
+```
+
+用假的取页函数覆盖按推文 ID / 媒体 ID 去重、重复条目合并、Bloom 过滤器和乱序洗牌。
+
+### 13. 播放时钟（单元）
+
+```bash
+node scripts/playback-clock-check.js
+```
+
+覆盖播放/暂停锚点换算、倍速，以及解析端不播放时暂停位置仍能正确写入。
+
+### 14. 托管版本（本地 D1）
+
+```bash
+npm run sites:check
+```
+
+用 `node:sqlite` 在本地模拟 D1，覆盖账号、房间模式、电脑端配对、资料库接口和真实 HTTP 轮询流程；`npm run dev:sites` 启动同一个 Worker 的本地预览。
+
 ## 实测结果（2026-11-13）
 
 M0 基线：
@@ -403,7 +478,7 @@ M2 新增：
 - 两个隔离的浏览器上下文（桌面 1440×1000 + 手机 390×844 触屏）加入同一房间。桌面拖到 55%、手机拖到 72%、手机只发指针事件（模拟只在释放时提交 range 值的浏览器）拖到 24%，两端 `currentTime` 与滑杆都对齐。
 - 复现并修复“暂停后手机拖动回弹”：手机暂停后拖到 5.5s，1.4s 后两端仍停在 5.5s，滑杆 5.5，没有回弹；再等 1.4s 仍是 5.5s。无控制台错误。
 - 声音持久化：标记 `<video>` 后切到下一条，节点未重建（`sameElement: true`），`muted` 保持 `false`，新视频继续有声播放。
-- 角色：观看端无扩展区块、保留解析表单；切到电脑端后扩展区块出现、观看端提示消失；`wt:role` 正确写入。移动端加入页 `horizontalOverflow: 0`，“加入房间”完整可见。
+- 角色：观看端无扩展区块、保留解析表单；切到电脑端后扩展区块出现、观看端提示消失；角色现在由登录账号的 `isComputer` 决定（早期的 `wt:role` 本机开关已移除）。移动端加入页 `horizontalOverflow: 0`，“加入房间”完整可见。
 - 主题：夜间/日间切换后 `html[data-theme]` 与 `wt:theme` 一致，两种主题的房间截图均无布局错位；favicon 404 已修复。
 - Web 生产构建通过（72 modules，CSS 29.85 kB / 6.28 kB gzip，JS 265.29 kB / 85.31 kB gzip）；`crypto:check`、`m0:check`、`m2:check`、`queue:check` 均通过。
 - 尚未验证：跨网络同步、直链数小时/一天后的时效、MV3 长时间保活、手机实机与 HTTPS/WSS。
@@ -471,6 +546,18 @@ M2 新增：
 - “发现”面板新增用户自己的关键词按钮：最多 16 个，保存在 `wt:topics:v1:<userId>`；点一下即填入关键词并搜索，结果插到当前视频后面，不打断播放。编辑模式可以增删按钮。
 - 新增 `apps/web/src/favorites.js` 与 `apps/web/src/topics.js` 两个无 UI 依赖的模块，以及 `npm run library:check`（28 条断言），覆盖去重、上限、按账号隔离、不安全 URL 过滤和消息打包大小。
 
+本轮新增功能（2026-11-14，我的房间、看过记录与连接体验）：
+
+- “我的房间”：普通账号主页列出自己创建或加入的有效房间（房间号、模式、人数、最近活动），每 15 秒刷新；接口是 `GET /api/me/rooms`，Node 和 Worker 都实现。
+- 房间生命周期统一为**30 分钟无活动自动销毁**（原来 Worker 是 10 分钟）。Node 广播 `room:closed`（`idle_timeout`），轮询端收到 `expired_or_deleted`；播放中的时间同步会同时上报 `activity`，正在播放的房间不会过期。
+- 进入房间页时如果密钥已就绪（邀请链接、本地保存的密钥或公开房间推导），会自动连接；刷新、切回标签页、网络恢复时会主动检查并续连，按钮文案变为“正在自动连接…”。
+- 播放时申请 Screen Wake Lock，只在实际播放中持有；暂停、切后台或离开房间即释放，失败时静默降级。
+- 扩展在房间令牌失效（401）时自动重新 `computer-join` 换取新令牌，不再需要重新配对；扩展版本随这轮改动升到 **0.6.1**。
+- “看过”记录升级为账号资料的一部分：新增 `seen` kind（同步到 `/api/me/library`），本机 `wt:seen:v1:<userId>`，入队或播放时记录推文 ID 与媒体 ID；房间内用 `seen:state` 广播 2 KB Bloom 过滤器，`feed:request` / `search:request` 带上 `excludeIds` / `excludeFilters` 和 `shuffleSeed`，扩展按“账号 + 房间”过滤，避免重复推荐。
+- 队列管理：`queue:edit` 支持 `remove` / `up` / `down` / `next` / `clear-played` / `clear-pending`，队列头部提供“管理队列”“清理已播”“清空待播”，单条可上移/下移/删除/挪到当前之后。
+- 电脑账号的“解析台”新增“本机播放视频”开关（`wt:hostPlayback`）：关闭后只解析和同步，不在本机播放。
+- 托管 Site 的管理员入口已可用：`admin` / `admin` 登录后能新建/删除普通账号、查看并销毁所有房间；Node 开发服务器没有这些接口。默认口令是占位，公开部署前必须修改。
+
 ## 配置
 
 Web 端可用（写到 `apps/web/.env.local`）：
@@ -479,6 +566,8 @@ Web 端可用（写到 `apps/web/.env.local`）：
 VITE_SERVER_URL=http://192.168.1.20:8080
 VITE_AGENT_URL=ws://192.168.1.20:8081/agent
 ```
+
+还可以设置 `VITE_TRANSPORT=polling` 改用 HTTPS 轮询而不是 Socket.IO；`npm run build` 会自动带上这个值，托管版本不需要额外配置。
 
 服务器：
 
@@ -489,16 +578,21 @@ PORT=8080 AGENT_PORT=8081 npm run start
 扩展的 `manifest.json` 当前允许：
 
 - `https://cdn.syndication.twimg.com/*`（单条解析）
-- `https://x.com/*`、`https://www.x.com/*`、`https://twitter.com/*`（相关视频 content script 与标签页查找）
+- `https://x.com/*`、`https://www.x.com/*`、`https://twitter.com/*`（相关视频 content script、标签页查找和后台标签页）
 - `https://abs.twimg.com/*`（X 的 JS bundle / 签名脚本）
 - `https://pbs.twimg.com/*`（封面图）
-- `http://localhost/*`、`http://127.0.0.1/*`（本地 WebSocket 和页面配对）
+- `http://localhost/*`、`http://127.0.0.1/*`（本地 WebSocket、代理和页面配对）
+- `https://watchtogether.flaredpond2.chatgpt.site/*`（当前托管 Site；`externally_connectable` 同样包含）
 
-部署到公网时需要把 `host_permissions` 和 `externally_connectable.matches` 改成你的 HTTPS 域名；M2 还没有做这个配置。生产还需要 Caddy/Nginx 终止 TLS，把 `/socket.io` 指到 8080，并单独暴露 8081 的 `/agent`（或改成同域反代）。
+权限只有 `storage`、`alarms`、`scripting`（`scripting` 用于给已打开的 x.com 标签页补注入 content script）。
+
+换域名时运行 `node scripts/configure-extension-origin.js https://你的域名`，它会同时更新 `host_permissions`、`externally_connectable.matches` 和扩展使用的 `src/sites-origins.js`；不要手改成通配符。托管版本用 `npm run build` 打包 Worker 和前端；自建生产环境还需要 Caddy/Nginx 终止 TLS，把 `/socket.io` 指到 8080，并单独暴露 8081 的 `/agent`（或改成同域反代）。
 
 ## 协议要点
 
 - 账号：`POST /api/auth/login { username }` → `{ user, token }`，`GET /api/auth/me` 用 `Authorization: Bearer <token>` 读取当前用户。token 是随机 bearer；Worker 只存它的 SHA-256 哈希，Node 存在内存里。创建房间和 HTTP 加入用 `Authorization` 头；Socket.IO 加入用 `sessionToken` 字段。
+- 账号资料：`GET /api/me/library` → `{ items: { [kind]: { payload, updatedAt } } }`，`PUT /api/me/library { kind, payload }`，`kind` 为 `favorites` / `topics` / `seen`，payload 是 `{ v, iv, ct, zip? }`（密文上限 700,000 字符、请求体 1 MiB）。`GET /api/me/rooms` 返回当前账号仍有效的房间。
+- 管理员（仅 Worker）：`POST /api/auth/admin-login { username, password }` 换取带 `is_admin` 的令牌；`GET/POST /api/admin/users`、`DELETE /api/admin/users/:id`、`GET /api/admin/rooms`、`DELETE /api/admin/rooms/:id` 需要管理员令牌。
 - 房间模式：`POST /api/rooms { mode: 'solo' | 'shared' | 'public', name? }`，缺省为 `shared`；`GET /api/rooms/:id` 和 `room:snapshot` 返回 `mode`、`ownerUserId`。`solo` 房间只允许房主账号和电脑账号加入。
 - 房间密钥：浏览器生成 32 字节随机数，base64url 后放在 `#k=`，不发送给服务器。公开房间不走随机密钥，而是 `publicRoomKey(roomId)`：把 `wt-public-room-v1:<ROOMID>` 补到 32 字节后 base64url，得到 43 字符密钥；因此公开房间的“密钥”可由房间号公开推导，只用于让中继看不到明文，不提供保密性。
 - 派生：
@@ -518,12 +612,13 @@ PORT=8080 AGENT_PORT=8081 npm run start
   ```
   `seq` / `serverTime` 由服务器添加；`nonce`、`ciphertext` 和 AAD 由客户端处理。
 - AAD：`v1|roomId|senderId|clientSeq`。
-- 服务器只保存每个房间最近 500 个密文信封；新加入者拿快照后按 `seq` 重放，按 `senderId + clientSeq` 去重。
-- 队列是事件溯源状态：`item`（`mode: play|append`）、`queue:add`、`queue:set`、`queue:next`、`queue:prev`、`queue:jump`、`feed:request`、`feed:items`、`search:request`、`search:items`。所有客户端按 `seq` 重放同一串事件，得到同一队列和当前条目。`queue:set` 用收藏列表整体替换队列（最多 100 条，受 64 KiB 信封限制），并带上要选中的条目。
+- 服务器只保存每个房间最近 500 个密文信封；新加入者拿快照后按 `seq` 重放，按 `senderId + clientSeq` 去重。房间连续 30 分钟没有活动（加入、离开、消息、心跳）会被服务器销毁，并向在线成员广播 `room:closed`，`reason` 为 `idle_timeout`；房主主动关闭是 `owner_closed`，房间到期或被删除是 `expired_or_deleted`。
+- 队列是事件溯源状态：`item`（`mode: play|append`）、`queue:add`、`queue:set`、`queue:next`、`queue:prev`、`queue:jump`、`queue:edit`、`feed:request`、`feed:items`、`search:request`、`search:items`、`seen:state`。所有客户端按 `seq` 重放同一串事件，得到同一队列和当前条目。`queue:set` 用收藏列表整体替换队列（最多 100 条，受 64 KiB 信封限制），并带上要选中的条目；`queue:edit` 的 `action` 是 `remove` / `up` / `down` / `next` / `clear-played` / `clear-pending`，所有端用同一个 `editQueue` 重放。
 - 插队是确定性的：`feed:items` / `search:items` 带 `insertAfterId` 和 `autoPlay`；客户端用同一个 `insertQueue(items, incoming, afterId)` 在锚点后插入，锚点已不存在时追加队尾。只有发起请求的那一端在 `autoPlay` 为真时跳到新结果的第一条。
 - 切条事件带 `fromItemId`（发送者认为的当前条目）；只有它仍匹配本地当前条目时才生效，避免两端同时触发“下一条”时跳过两条。
-- `feed:request` 由网页发出，包含 `seedId` / `seedHandle` / `cursor`；扩展通过 x.com content script 调用 `ImmersiveMedia`，把结果压成 `feed:items`（最多 12 条，带下一个 `cursor`）。
-- `search:request` 包含 `requestId` / `query` / `insertAfterId` / `autoPlay`；扩展调用 `SearchTimeline`（`product: 'Top'`，附加 `filter:videos`），结果压成 `search:items`，最多 12 条。
+- `feed:request` 由网页发出，包含 `seedId` / `seedHandle` / `cursor`，以及 `userId`、`excludeIds`、`excludeFilters`、`shuffleSeed`；扩展通过 x.com content script 调用 `ImmersiveMedia`，按账号和房间的历史过滤后压成 `feed:items`（最多 12 条，带下一个 `cursor`）。
+- `search:request` 包含 `requestId` / `query` / `insertAfterId` / `autoPlay` 和同样的去重字段；扩展调用 `SearchTimeline`（`product: 'Top'`，附加 `filter:videos`），结果压成 `search:items`，最多 12 条。
+- `seen:state` 是每个观看者广播的去重状态：`{ userId, bloom, count }`，`bloom` 为 16384 位 Bloom 过滤器的 base64url。网页把自己的和收到的过滤器一起放进后续请求；它只影响推荐结果，不改变队列。`SYNC_REQUEST` / `SYNC_STATE` 常量已保留给后续的状态补齐，目前没有发送方。
 - x.com 桥的存活检查：service worker 在搜索、相关视频和登录态解析前发送 `{type:'wt-ping'}`（2 秒超时，多个标签页并行），content script 回 `{pong, bridgeVersion, hasSearch, hasFeed, hasTweet}`。没有响应、版本过旧或缺少所需能力时，用 `chrome.scripting.executeScript` 把 `content/xapi.js` / `content/feed.js` 补注入该标签页后重试，不刷新页面。
 - `agent:fetch`（单条解析）先走公开 syndication；失败后由同一 x.com content script 用登录态调用 `TweetResultByRestId`，服务端仍然只转发加密后的 `item`。
 - 服务器端**没有** X 解析、没有 `/api/tweet/:id`、不访问 `x.com`。解析失败时客户端会提示重新点解析。
@@ -533,7 +628,7 @@ PORT=8080 AGENT_PORT=8081 npm run start
 - 相关视频依赖 X 的私有 GraphQL `ImmersiveMedia`、动态 queryId 和 `x-client-transaction-id` 签名；X 改动后可能暂时失效。失败时队列内已有条目仍可播放。若扩展弹窗显示原始 0 条，先检查 X 的“设置 → 隐私与安全 → 你看到的内容 → 显示可能包含敏感内容的媒体”是否开启，并刷新 x.com；若是 404/429/401，按弹窗错误稍后重试或重新登录。
 - 关键词搜索依赖 X 的 `SearchTimeline` 动态 queryId 和登录态；X 改接口后同样可能暂时失效。搜索是按“视频”过滤的，不保证结果与关键词语义完全相关。
 - 公开房间没有保密性：房间号就是密钥，任何人看到列表都能解密房间内容。列表只暴露房间号、名称、人数和解析端在线状态，不暴露视频内容；需要私密请用单人房间或一起看房间。服务器仍然看不到明文，但这不能阻止拿到房间号的人加入。
-- 相关视频和搜索都必须有一台电脑运行扩展，并保持一个**已登录 x.com 的标签页**；扩展更新/重载后，下一次请求会自动探测并补注入 content script，补注入失败时仍需手动刷新该标签页。单条解析遇到 `TweetTombstone` 时也依赖同一个标签页；标签页不在线时，公开接口能解析的推文仍可播放。
+- 相关视频和搜索都必须有一台电脑运行扩展，并且浏览器里要有已登录的 x.com 会话。扩展会复用已有的 x.com 标签页；没有时自动在后台打开一个不激活的 `x.com` 标签页并在后续请求中复用（不会因为内存节省被丢弃）。扩展更新/重载后，下一次请求会自动探测并补注入 content script，补注入失败时仍需手动刷新该标签页。单条解析遇到 `TweetTombstone` 时也依赖该标签页；标签页不在线时，公开接口能解析的推文仍可播放。
 - 自动连播时，两端可能同时请求下一批 feed；服务端与队列会按 ID 去重，但会增加一次 X 请求。X 限流时会提示，稍后再试。
 - 队列上限 100 条；手机端和电脑端各自维护同一份重放状态，队列没有服务端持久化。
 - **账号没有密码**：任何人输入同一个用户名都会登录同一个账号，包括 `computer`。用户名只用于标记房间和成员，不是身份凭证；房间内容的保密性只来自邀请链接里的 `#k=`。要真正的账号体系需要另加口令或邮箱验证。
@@ -546,13 +641,13 @@ PORT=8080 AGENT_PORT=8081 npm run start
 - 视频直连 `video.twimg.com`：服务器看不到视频内容，但 ISP/网络审查者仍能看到域名、SNI/IP 和视频流量。应用层加密不改变这一点。
 - MV3 service worker 可能被浏览器休眠；`chrome.alarms` 每分钟尝试恢复，WebSocket 活动也会尽量保活。扩展弹窗可以点“重新连接”。
 - 新加入的设备可能被浏览器自动播放策略拦住：网页会先静音自动播放，出现画面后点一次“开启声音”；静音也被拒绝时显示“点击开始播放”。
-- `m0-check` / `m2:check` 使用 Node 的 `ws` / `socket.io-client` 和 mock chrome API；真实扩展配对已在 Edge 手工验证，尚未覆盖所有 Chrome/Edge 版本。
+- `m0:check` / `m2:check` 使用 Node 的 `ws` / `socket.io-client` 和 mock chrome API；真实扩展配对已在 Edge 手工验证，尚未覆盖所有 Chrome/Edge 版本。
 
 ## 下一步（M3）
 
 - 用真实登录态验证 `ImmersiveMedia`（打开并刷新 x.com → 加载新版扩展 → 点“刷相关视频”）；
 - 把队列、播放状态、`agent:fetch`/`item` 的完整状态机抽到 `packages/shared`，便于单测；
-- 加入服务器侧限流、房间 TTL、agent token 过期、消息大小/频率统计；
+- 加入服务器侧限流、消息大小/频率统计（房间 30 分钟空闲 TTL 和 agent token 过期已实现）；
 - 加入密钥轮换、成员移除、可选 HMAC join proof；
 - 生产 TLS 反向代理和 Docker Compose；
 - 手机实机、跨网络、长时播放 / 直链过期 / MV3 保活验证。

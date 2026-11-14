@@ -264,9 +264,12 @@ const MAX_SEARCH_QUERY = 120;
 const SYNC_TOLERANCE_S = 1.2;
 const SYNC_HARD_SEEK_S = 4;
 const SYNC_PAUSED_TOLERANCE_S = 0.8;
-// How many seconds of the next queued video to buffer while the current one
-// plays. Enough for an immediate start without downloading whole videos.
-const PREFETCH_SECONDS = 6;
+// How many seconds of the next queued video to keep buffered. Buffering is
+// measured in media seconds rather than wall-clock time, so a slow link warms
+// the next item for as long as it takes without stealing the current one's
+// bandwidth. Ten seconds covers a channel change with time to spare.
+const PREFETCH_TARGET_SECONDS = 10;
+const PREFETCH_MIN_START_SECONDS = 4;
 
 const RANDOM_TOPICS = [
   'cats', 'dogs', 'space', 'football', 'basketball', 'music', 'anime',
@@ -404,6 +407,7 @@ function Home({ account, onLogout }) {
   const [publicError, setPublicError] = useState('');
   const [myRooms, setMyRooms] = useState([]);
   const [myRoomsError, setMyRoomsError] = useState('');
+  const [myRoomsLoaded, setMyRoomsLoaded] = useState(false);
   const [listVersion, setListVersion] = useState(0);
   const [extensionId, setExtensionId] = useState(
     () => localStorage.getItem('wt:extensionId') || '',
@@ -470,6 +474,7 @@ function Home({ account, onLogout }) {
         if (!alive) return;
         setMyRooms(Array.isArray(data.rooms) ? data.rooms : []);
         setMyRoomsError('');
+        setMyRoomsLoaded(true);
       } catch (err) {
         if (alive) setMyRoomsError(`我的房间加载失败：${err.message}`);
       }
@@ -481,6 +486,20 @@ function Home({ account, onLogout }) {
       clearInterval(timer);
     };
   }, [user.isComputer, account.token, listVersion]);
+
+  // After a fresh login, go straight back to the most recently active room.
+  // The flag is set once at login and cleared here, so deliberately returning
+  // home later in the same session never bounces the user back into a room.
+  useEffect(() => {
+    if (!myRoomsLoaded || user.isComputer) return;
+    if (sessionStorage.getItem('wt:resumeOnce') !== '1') return;
+    sessionStorage.removeItem('wt:resumeOnce');
+    if (!myRooms.length) return;
+    const latest = [...myRooms].sort(
+      (a, b) => new Date(b.lastActive || 0).getTime() - new Date(a.lastActive || 0).getTime(),
+    )[0];
+    if (latest?.roomId) location.href = `/r/${latest.roomId}`;
+  }, [myRoomsLoaded, myRooms, user.isComputer]);
 
   // The computer account home is a read-only console: the extension polls
   // /api/computer/rooms as its heartbeat, so this list shows exactly the rooms
@@ -855,6 +874,38 @@ function Home({ account, onLogout }) {
             </span>
           </div>
 
+          <form onSubmit={joinRoom} className="form-stack join-first">
+            <label className="field">
+              <span>加入房间</span>
+              <input
+                className="input"
+                value={roomId}
+                onChange={(event) => setRoomId(event.target.value.toUpperCase())}
+                placeholder="6 位房间号，例如 ABC234"
+                maxLength={6}
+                autoCapitalize="characters"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <label className="field">
+              <span>房间密钥（私人房间）</span>
+              <input
+                className="input"
+                value={roomKey}
+                onChange={(event) => setRoomKey(event.target.value)}
+                placeholder="公开房间可留空，邀请链接里是 #k= 后面那段"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <button className="btn secondary block" type="submit">加入房间</button>
+          </form>
+
+          {error ? <p className="error" role="alert">{error}</p> : null}
+
+          <div className="rule"><span>或创建新房间</span></div>
+
           <div className="mode-picker" role="radiogroup" aria-label="房间类型">
             <button
               type="button"
@@ -913,38 +964,6 @@ function Home({ account, onLogout }) {
             {busy ? null : <Icon name="arrow-right" size={17} />}
           </button>
 
-          <div className="rule"><span>或加入已有房间</span></div>
-
-          <form onSubmit={joinRoom} className="form-stack">
-            <label className="field">
-              <span>房间号</span>
-              <input
-                className="input"
-                value={roomId}
-                onChange={(event) => setRoomId(event.target.value.toUpperCase())}
-                placeholder="ABC234"
-                maxLength={6}
-                autoCapitalize="characters"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <label className="field">
-              <span>房间密钥（私人房间）</span>
-              <input
-                className="input"
-                value={roomKey}
-                onChange={(event) => setRoomKey(event.target.value)}
-                placeholder="公开房间可留空，邀请链接里是 #k= 后面那段"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <button className="btn secondary block" type="submit">加入房间</button>
-          </form>
-
-          {error ? <p className="error" role="alert">{error}</p> : null}
-
           <p className="entry-note">
             <Icon name="lock" size={14} />
             私人房间的密钥只留在链接的 # 片段里；给电脑端的只有包装后的密文
@@ -980,14 +999,23 @@ function Home({ account, onLogout }) {
                     </span>
                     <span className="public-meta"><span>{formatRelativeTime(room.lastActive)}有活动</span></span>
                   </div>
-                  <button type="button" className="btn secondary" onClick={() => { location.href = `/r/${room.roomId}`; }}>
-                    进入
+                  <button type="button" className="btn primary" onClick={() => { location.href = `/r/${room.roomId}`; }}>
+                    继续观看
                   </button>
                 </article>
               ))}
             </div>
           ) : (
-            <p className="public-empty">目前没有有效房间。创建或加入房间后会显示在这里。</p>
+            <div className="public-empty empty-cta">
+              <span>还没有有效房间。创建一个，或输入房间号加入。</span>
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => document.querySelector('.entry-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+              >
+                创建或加入
+              </button>
+            </div>
           )}
         </section>
       ) : null}
@@ -1037,7 +1065,19 @@ function Home({ account, onLogout }) {
             ))}
           </div>
         ) : (
-          <p className="public-empty">还没有公开房间。勾选“公开房间”创建一个。</p>
+          <div className="public-empty empty-cta">
+            <span>现在没有公开房间。</span>
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => {
+                setMode('public');
+                document.querySelector('.entry-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }}
+            >
+              创建一个
+            </button>
+          </div>
         )}
       </section>
 
@@ -1113,9 +1153,27 @@ function Room({ roomId, account, onLogout }) {
   const [videoAspect, setVideoAspect] = useState(16 / 9);
   const [positionMs, setPositionMs] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [buffering, setBuffering] = useState(false);
+  // Loading covers the gap before the browser has buffered enough to start a
+  // new source; buffering covers a stall after playback began. Both share the
+  // same overlay so a slow link never looks like a frozen player.
+  const [loading, setLoading] = useState(false);
+  const [debugVisible, setDebugVisible] = useState(
+    () => new URLSearchParams(window.location.search).has('debug'),
+  );
+  const [debugStats, setDebugStats] = useState(null);
+  const [qualityPref, setQualityPref] = useState(
+    () => (localStorage.getItem('wt:quality') === 'data' ? 'data' : 'auto'),
+  );
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [controlsAwake, setControlsAwake] = useState(true);
   const [queue, setQueue] = useState([]);
   const [queueCursor, setQueueCursor] = useState(-1);
   const [queueManaging, setQueueManaging] = useState(false);
+  const [queueMenuOpen, setQueueMenuOpen] = useState(false);
+  const [sideTab, setSideTab] = useState('discover');
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchBusy, setSearchBusy] = useState(false);
   const [favorites, setFavorites] = useState(() => loadFavorites(user.id));
@@ -1174,6 +1232,14 @@ function Room({ roomId, account, onLogout }) {
   const currentItemRef = useRef(null);
   const playbackRef = useRef(null);
   const offsetRef = useRef(0);
+  const clockSamplesRef = useRef([]);
+  const clockRttRef = useRef(0);
+  const bufferingRef = useRef(false);
+  const debugVisibleRef = useRef(debugVisible);
+  debugVisibleRef.current = debugVisible;
+  const controlsTimerRef = useRef(0);
+  const moreMenuRef = useRef(null);
+  const queueMenuRef = useRef(null);
   const seenRef = useRef(new Set());
   const sendChainRef = useRef(Promise.resolve());
   const seekingRef = useRef(false);
@@ -1403,7 +1469,21 @@ function Room({ roomId, account, onLogout }) {
     const t0 = Date.now();
     socket.emit('time:ping', { t0, playing: playbackRef.current?.paused === false }, (response) => {
       if (!response || !Number.isFinite(response.tServer)) return;
-      offsetRef.current = response.tServer - (t0 + Date.now()) / 2;
+      const rtt = Date.now() - t0;
+      const offset = response.tServer - (t0 + Date.now()) / 2;
+      // A single round trip can be queued behind other traffic. Keep a few
+      // recent samples and trust the fastest one, which is the least biased by
+      // jitter, instead of letting one slow reply move the whole room clock.
+      const samples = clockSamplesRef.current;
+      samples.push({ offset, rtt, at: Date.now() });
+      while (samples.length > 6) samples.shift();
+      const fresh = samples.filter((sample) => Date.now() - sample.at < 90_000);
+      const best = (fresh.length ? fresh : samples).reduce(
+        (a, b) => (b.rtt < a.rtt ? b : a),
+      );
+      clockSamplesRef.current = fresh;
+      clockRttRef.current = best.rtt;
+      offsetRef.current = best.offset;
     });
   }
 
@@ -1411,6 +1491,83 @@ function Room({ roomId, account, onLogout }) {
     const timer = setInterval(pingClock, 15_000);
     return () => clearInterval(timer);
   }, []);
+
+  // A phone that was asleep, a tab that was hidden or a reconnect can all
+  // leave the clock estimate stale. Refresh it as soon as the page is usable
+  // again instead of waiting for the next 15-second tick.
+  useEffect(() => {
+    function refreshClock() {
+      pingClock();
+    }
+    function onVisibility() {
+      if (document.visibilityState === 'visible') refreshClock();
+    }
+    window.addEventListener('online', refreshClock);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', refreshClock);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  // Phones get a picture-first player: the transport fades out after a couple
+  // of seconds of inactivity and any tap on the picture brings it back. A
+  // desktop pointer keeps the controls visible, because hover gives no signal
+  // that the user is done with them.
+  const isTouchUi = typeof window !== 'undefined'
+    && (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth <= 600);
+
+  const wakeControls = useCallback(() => {
+    setControlsAwake(true);
+    window.clearTimeout(controlsTimerRef.current);
+    if (!isTouchUi) return;
+    controlsTimerRef.current = window.setTimeout(() => {
+      if (playbackRef.current?.paused === false) setControlsAwake(false);
+    }, 2500);
+  }, [isTouchUi]);
+
+  useEffect(() => {
+    window.clearTimeout(controlsTimerRef.current);
+    if (playback?.paused !== false || moreOpen || bulkOpen) {
+      setControlsAwake(true);
+      return undefined;
+    }
+    wakeControls();
+    return () => window.clearTimeout(controlsTimerRef.current);
+  }, [playback?.paused, playback?.itemId, moreOpen, bulkOpen, wakeControls]);
+
+  useEffect(() => () => window.clearTimeout(controlsTimerRef.current), []);
+
+  useEffect(() => {
+    if (!moreOpen && !queueMenuOpen) return undefined;
+    function closeOnOutside(event) {
+      if (moreOpen && !moreMenuRef.current?.contains(event.target)) setMoreOpen(false);
+      if (queueMenuOpen && !queueMenuRef.current?.contains(event.target)) setQueueMenuOpen(false);
+    }
+    function closeOnEscape(event) {
+      if (event.key === 'Escape') {
+        setMoreOpen(false);
+        setQueueMenuOpen(false);
+      }
+    }
+    document.addEventListener('pointerdown', closeOnOutside);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutside);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [moreOpen, queueMenuOpen]);
+
+  useEffect(() => {
+    if (!bulkOpen && !drawerOpen) return undefined;
+    function closeOnEscape(event) {
+      if (event.key !== 'Escape') return;
+      if (bulkOpen) setBulkOpen(false);
+      else setDrawerOpen(false);
+    }
+    document.addEventListener('keydown', closeOnEscape);
+    return () => document.removeEventListener('keydown', closeOnEscape);
+  }, [bulkOpen, drawerOpen]);
 
   // Calls play() and, on mobile, degrades to muted autoplay when the browser
   // refuses to start a video with sound without a user gesture. Muted playback
@@ -1541,6 +1698,21 @@ function Room({ roomId, account, onLogout }) {
     }
   }
 
+  function openSideTab(next) {
+    if (next === sideTab) setDrawerOpen(open => !open);
+    else {
+      setSideTab(next);
+      setDrawerOpen(true);
+    }
+    setMoreOpen(false);
+    setQueueMenuOpen(false);
+  }
+
+  function preferredVariantIndex(item) {
+    if (qualityPref === 'data' && item?.variants?.length) return item.variants.length - 1;
+    return 0;
+  }
+
   function showItem(items, index, options = {}) {
     ({ items, index } = selectQueueItem(items, index, currentItemRef.current?.id));
     const item = items[index];
@@ -1553,9 +1725,12 @@ function Room({ roomId, account, onLogout }) {
     setQueueCursor(index);
     currentItemRef.current = item;
     setCurrentItem(item);
-    setVariantIndex(0);
+    setVariantIndex(preferredVariantIndex(item));
     setPositionMs(0);
     setDuration(0);
+    setBuffering(false);
+    bufferingRef.current = false;
+    setLoading(true);
     setVideoAspect(item.aspect || 16 / 9);
     setAutoplayBlocked(false);
     setSoundPrompt(false);
@@ -2864,9 +3039,53 @@ function Room({ roomId, account, onLogout }) {
     }
   }
 
+  // Skip ±10 s using the same shared-position path as the slider, so the other
+  // devices follow immediately. The local element seeks first for instant
+  // feedback; the sync loop then trims any remaining difference.
+  function seekBy(seconds) {
+    const current = playbackRef.current;
+    const video = videoRef.current;
+    const local = Boolean(video && localPlaybackEnabledRef.current);
+    const from = local
+      ? video.currentTime
+      : current
+        ? roomPositionMs(current, serverNow()) / 1000
+        : 0;
+    const knownDuration = local && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : duration;
+    const limit = knownDuration > 0 ? knownDuration - 0.1 : Infinity;
+    const target = Math.min(Math.max(0, from + seconds), Math.max(0, limit));
+    if (local) {
+      try {
+        video.currentTime = target;
+      } catch {
+        // Metadata may still be loading.
+      }
+    }
+    sendSeek(target);
+    wakeControls();
+  }
+
+  function chooseQuality(next) {
+    setQualityPref(next);
+    localStorage.setItem('wt:quality', next);
+    const item = currentItemRef.current;
+    if (item?.variants?.length) {
+      setVariantIndex(next === 'data' ? item.variants.length - 1 : 0);
+      setMediaError('');
+      setStatus(next === 'data' ? '已切换到流畅画质' : '已切换到最高画质');
+    }
+    setMoreOpen(false);
+  }
+
   function toggleFullscreen() {
     const player = playerRef.current;
     const doc = document;
+    // The drawer and menus would otherwise float above the fullscreen layer.
+    setDrawerOpen(false);
+    setMoreOpen(false);
+    setQueueMenuOpen(false);
     const active = doc.fullscreenElement || doc.webkitFullscreenElement;
     if (active) {
       const exit = doc.exitFullscreen || doc.webkitExitFullscreen;
@@ -2965,6 +3184,7 @@ function Room({ roomId, account, onLogout }) {
     // not a channel-change gesture: tapping or resting a thumb on the video
     // must never skip to another video.
     suppressClickRef.current = Date.now();
+    wakeControls();
   }
 
   function handleRoomClosed(message = '房间已结束') {
@@ -3092,9 +3312,19 @@ function Room({ roomId, account, onLogout }) {
     // advance the variant or cover the player.
     if (!videoRef.current?.error) return;
     setMediaError('');
-    if (currentItem && variantIndex + 1 < currentItem.variants.length) {
+    setLoading(false);
+    const variants = currentItem?.variants || [];
+    if (variantIndex + 1 < variants.length) {
       setVariantIndex((index) => index + 1);
       setStatus('当前清晰度不可用，正在尝试下一档');
+      return;
+    }
+    // In data-saving mode we started from the lowest bitrate. Before giving
+    // up, fall back to the highest variant — it is a different encode and may
+    // be the one this phone can actually decode.
+    if (qualityPref === 'data' && variantIndex > 0) {
+      setVariantIndex(0);
+      setStatus('流畅画质不可用，正在尝试最高画质');
       return;
     }
     const code = Number(videoRef.current?.error?.code) || 0;
@@ -3110,7 +3340,10 @@ function Room({ roomId, account, onLogout }) {
 
   function retryVideo() {
     setMediaError('');
-    setVariantIndex(0);
+    setLoading(true);
+    setBuffering(true);
+    bufferingRef.current = true;
+    setVariantIndex(preferredVariantIndex(currentItemRef.current));
     setMediaRetry((count) => count + 1);
     setStatus('正在重新加载视频');
   }
@@ -3259,6 +3492,33 @@ function Room({ roomId, account, onLogout }) {
         void playVideo();
         return;
       }
+      if (debugVisibleRef.current) {
+        let bufferedAhead = 0;
+        try {
+          const ranges = video.buffered;
+          if (ranges.length) bufferedAhead = Math.max(0, ranges.end(ranges.length - 1) - video.currentTime);
+        } catch {
+          // Buffered ranges can throw while the source is being replaced.
+        }
+        setDebugStats({
+          drift: delta,
+          target,
+          current: video.currentTime,
+          buffered: bufferedAhead,
+          readyState: video.readyState,
+          rate: video.playbackRate,
+          rtt: clockRttRef.current,
+          buffering: bufferingRef.current,
+        });
+      }
+      // While the element is still filling (a new item, a seek, a weak link),
+      // correcting the clock makes a stall worse: it either seeks again and
+      // throws away the ranges just downloaded, or changes rate on a frozen
+      // element. Let it settle first; the gap is corrected once frames arrive.
+      if (bufferingRef.current || video.seeking || video.readyState < 3) {
+        if (video.playbackRate !== 1) video.playbackRate = 1;
+        return;
+      }
       // Small differences are left alone: a fraction of a second is invisible
       // across two screens, and constant rate changes are more distracting
       // than the drift itself. Bigger gaps get a gentle nudge; only a real
@@ -3315,49 +3575,95 @@ function Room({ roomId, account, onLogout }) {
   }, []);
 
   const nextItem = queueCursor >= 0 ? queue[queueCursor + 1] || null : queue[0] || null;
-  // showItem always starts a new item at variant 0, so warm that exact URL.
-  const prefetchUrl = localPlaybackEnabled ? nextItem?.variants?.[0]?.url || '' : '';
+  const nextVariant = nextItem?.variants?.length
+    ? nextItem.variants[qualityPref === 'data' ? nextItem.variants.length - 1 : 0]
+    : null;
+  const prefetchUrl = localPlaybackEnabled && joined ? nextVariant?.url || '' : '';
   const prefetchRef = useRef(null);
-  const prefetchPauseRef = useRef(0);
 
-  // Buffer the first seconds of the next queued video. preload="auto" alone
-  // often stops after metadata, so play it muted offscreen and pause once a
-  // short head start is buffered; the browser keeps those ranges for the real
-  // player when the queue advances.
+  // Warm the exact variant that showItem will use next. The scheduler watches
+  // media seconds, not a fixed timer: it yields the connection whenever the
+  // visible video is still filling, stops once the next item has a useful head
+  // start, and does nothing on Save-Data or a slow mobile link.
   useEffect(() => {
     const video = prefetchRef.current;
-    if (!video || !prefetchUrl) return undefined;
+    if (!video || !prefetchUrl || !joined) return undefined;
+    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const effectiveType = String(connection?.effectiveType || '');
+    if (connection?.saveData || /(^|-)2g$/.test(effectiveType) || effectiveType === '3g') {
+      return undefined;
+    }
+    if (document.visibilityState !== 'visible') return undefined;
+
     let cancelled = false;
-    const pauseLater = () => {
-      clearTimeout(prefetchPauseRef.current);
-      prefetchPauseRef.current = setTimeout(() => {
-        if (cancelled) return;
-        video.pause();
-      }, PREFETCH_SECONDS * 1000);
-    };
-    const warm = () => {
-      if (cancelled) return;
-      video.muted = true;
-      const started = video.play();
-      if (started && typeof started.then === 'function') {
-        started.then(pauseLater).catch(() => {
-          // Muted autoplay can be blocked (data saver, low power mode);
-          // preload="auto" still fetches what the browser allows.
-        });
-      } else {
-        pauseLater();
+    let warming = false;
+    let pollTimer = 0;
+
+    function bufferedSeconds() {
+      try {
+        const ranges = video.buffered;
+        const end = ranges.length ? ranges.end(ranges.length - 1) : 0;
+        return video.duration && Number.isFinite(video.duration)
+          ? Math.min(end, video.duration)
+          : end;
+      } catch {
+        return 0;
       }
-    };
-    if (video.readyState >= 1) warm();
-    else video.addEventListener('loadedmetadata', warm, { once: true });
-    // `joined` re-runs this once the room markup (and the video node) exists.
+    }
+
+    function schedule(delay) {
+      window.clearTimeout(pollTimer);
+      pollTimer = window.setTimeout(tick, delay);
+    }
+
+    function tick() {
+      if (cancelled) return;
+      if (document.visibilityState !== 'visible') {
+        if (!video.paused) video.pause();
+        warming = false;
+        schedule(3000);
+        return;
+      }
+      if (bufferedSeconds() >= PREFETCH_TARGET_SECONDS) {
+        if (!video.paused) video.pause();
+        warming = false;
+        return;
+      }
+      const main = videoRef.current;
+      const mainStarved = !main
+        || main.readyState < 3
+        || main.seeking
+        || bufferingRef.current;
+      if (mainStarved) {
+        // The visible video gets the whole pipe while it catches up. The
+        // downloaded ranges are kept, so this picks up again automatically.
+        if (!video.paused) video.pause();
+        warming = false;
+        schedule(2500);
+        return;
+      }
+      if (!warming) {
+        warming = true;
+        video.muted = true;
+        const started = video.play();
+        if (started?.catch) started.catch(() => { warming = false; });
+      }
+      schedule(800);
+    }
+
+    // Let the current item start cleanly before the first prefetch request.
+    const startTimer = window.setTimeout(tick, PREFETCH_MIN_START_SECONDS * 1000);
     return () => {
       cancelled = true;
-      clearTimeout(prefetchPauseRef.current);
-      video.removeEventListener('loadedmetadata', warm);
-      video.pause();
+      window.clearTimeout(startTimer);
+      window.clearTimeout(pollTimer);
+      try {
+        video.pause();
+      } catch {
+        // The element may already be detached.
+      }
     };
-  }, [prefetchUrl, joined]);
+  }, [prefetchUrl, joined, queueCursor, localPlaybackEnabled]);
 
   if (!roomKey && roomInfoState === 'loading') {
     return (
@@ -3634,7 +3940,7 @@ function Room({ roomId, account, onLogout }) {
           {currentItem ? (
             <>
               <div
-                className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}`}
+                className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${isTouchUi && !controlsAwake ? ' controls-idle' : ''}`}
                 ref={playerRef}
               >
                 <div
@@ -3650,7 +3956,34 @@ function Room({ roomId, account, onLogout }) {
                     preload="metadata"
                     referrerPolicy="no-referrer"
                     onClick={onVideoClick}
-                    onCanPlay={() => setMediaError('')}
+                    onLoadStart={() => setLoading(true)}
+                    onCanPlay={() => {
+                      setMediaError('');
+                      setLoading(false);
+                      bufferingRef.current = false;
+                      setBuffering(false);
+                    }}
+                    onPlaying={() => {
+                      setLoading(false);
+                      bufferingRef.current = false;
+                      setBuffering(false);
+                    }}
+                    onWaiting={() => {
+                      bufferingRef.current = true;
+                      setBuffering(true);
+                    }}
+                    onStalled={() => {
+                      bufferingRef.current = true;
+                      setBuffering(true);
+                    }}
+                    onSeeking={() => {
+                      bufferingRef.current = true;
+                      setBuffering(true);
+                    }}
+                    onSeeked={() => {
+                      bufferingRef.current = false;
+                      setBuffering(false);
+                    }}
                     onPlay={() => {
                       const video = videoRef.current;
                       if (!video) return;
@@ -3758,9 +4091,33 @@ function Room({ roomId, account, onLogout }) {
                     </div>
                   ) : null}
 
+                  {(loading || buffering) && !mediaError && !autoplayBlocked && playback?.paused === false ? (
+                    <div className="buffer-overlay" role="status" aria-live="polite">
+                      <span className="buffer-spinner" aria-hidden="true" />
+                      <span>{loading ? '载入中' : '缓冲中'}</span>
+                    </div>
+                  ) : null}
+
+                  {debugVisible ? (
+                    <div className="player-debug" aria-hidden="true">
+                      {debugStats ? (
+                        <>
+                          <span>漂移 {debugStats.drift.toFixed(2)}s</span>
+                          <span>目标 {debugStats.target.toFixed(1)}s</span>
+                          <span>当前 {debugStats.current.toFixed(1)}s</span>
+                          <span>缓存 {debugStats.buffered.toFixed(1)}s</span>
+                          <span>就绪 {debugStats.readyState}</span>
+                          <span>速率 {debugStats.rate.toFixed(2)}</span>
+                          <span>时钟 ±{Math.round(debugStats.rtt / 2)}ms</span>
+                          <span>{debugStats.buffering ? '缓冲' : '播放'}</span>
+                        </>
+                      ) : <span>等待播放数据…</span>}
+                    </div>
+                  ) : null}
+
                 </div>
 
-                <div className="transport">
+                <div className="transport" onPointerDown={wakeControls}>
                   <input
                     ref={seekInputRef}
                     className="seek"
@@ -3783,40 +4140,6 @@ function Room({ roomId, account, onLogout }) {
                     onBlur={endSeek}
                   />
 
-                  <div className="transport-extras">
-                    <button
-                      type="button"
-                      className="text-button queue-discovery-action"
-                      onClick={requestMoreLikeThis}
-                      disabled={!agentConnected || !currentItem}
-                      title="以当前视频为种子，让电脑端找相似的视频并插到当前视频后面"
-                    >
-                      <Icon name="sparkles" size={15} />
-                      更多这类
-                    </button>
-                    <button
-                      type="button"
-                      className="text-button queue-discovery-action"
-                      onClick={() => requestFeed({ reset: true })}
-                      disabled={!agentConnected}
-                      title="让电脑端从 x.com 补充相关视频"
-                    >
-                      <Icon name="refresh" size={15} />
-                      补充推荐
-                    </button>
-                    <button
-                      type="button"
-                      className={`text-button favorite-toggle${favoriteActive ? ' active' : ''}`}
-                      onClick={favoriteCurrentItem}
-                      disabled={!currentItem}
-                      title={favoriteActive ? '取消收藏' : '收藏这个视频，右侧“收藏”里可以当队列播放'}
-                      aria-pressed={favoriteActive}
-                    >
-                      <Icon name="star" size={15} fill={favoriteActive ? 'currentColor' : 'none'} />
-                      {favoriteActive ? '已收藏' : '收藏'}
-                    </button>
-                  </div>
-
                   <div className="transport-row">
                     <div className="transport-group">
                       <button
@@ -3831,6 +4154,15 @@ function Room({ roomId, account, onLogout }) {
                       </button>
                       <button
                         type="button"
+                        className="icon-button skip-button"
+                        onClick={() => seekBy(-10)}
+                        title="快退 10 秒"
+                        aria-label="快退 10 秒"
+                      >
+                        <Icon name="rewind" size={17} />
+                      </button>
+                      <button
+                        type="button"
                         className="play-button"
                         onClick={togglePlay}
                         title={playback?.paused === false ? '暂停' : '播放'}
@@ -3840,6 +4172,15 @@ function Room({ roomId, account, onLogout }) {
                           name={playback?.paused === false ? 'pause' : 'play'}
                           size={playback?.paused === false ? 18 : 20}
                         />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-button skip-button"
+                        onClick={() => seekBy(10)}
+                        title="快进 10 秒"
+                        aria-label="快进 10 秒"
+                      >
+                        <Icon name="forward" size={17} />
                       </button>
                       <button
                         type="button"
@@ -3860,18 +4201,20 @@ function Room({ roomId, account, onLogout }) {
                     </span>
 
                     <div className="transport-group end">
-                      <span className="sync-state">
+                      <span className="sync-state" title="播放进度已同步">
                         <span className={`sync-dot ${playback?.paused ? 'paused' : 'playing'}`} />
                         {playback?.paused ? '暂停' : isSoloRoom ? '播放中' : '同步'}
                       </span>
                       <button
                         type="button"
-                        className="icon-button"
-                        onClick={toggleFullscreen}
-                        title={isFullscreen || theater ? '退出全屏（Esc）' : '全屏播放'}
-                        aria-label={isFullscreen || theater ? '退出全屏' : '全屏播放'}
+                        className={`icon-button favorite-icon${favoriteActive ? ' active' : ''}`}
+                        onClick={favoriteCurrentItem}
+                        disabled={!currentItem}
+                        title={favoriteActive ? '取消收藏' : '收藏这个视频'}
+                        aria-label={favoriteActive ? '取消收藏' : '收藏这个视频'}
+                        aria-pressed={favoriteActive}
                       >
-                        <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
+                        <Icon name="star" size={17} fill={favoriteActive ? 'currentColor' : 'none'} />
                       </button>
                       <button
                         type="button"
@@ -3882,6 +4225,106 @@ function Room({ roomId, account, onLogout }) {
                         aria-label={isMuted ? '开启声音' : '静音'}
                       >
                         <Icon name={isMuted ? 'volume-x' : 'volume-2'} size={18} />
+                      </button>
+                      <div className="menu-anchor" ref={moreMenuRef}>
+                        <button
+                          type="button"
+                          className={`icon-button${moreOpen ? ' active' : ''}`}
+                          onClick={() => setMoreOpen(open => !open)}
+                          title="更多操作"
+                          aria-label="更多操作"
+                          aria-haspopup="menu"
+                          aria-expanded={moreOpen}
+                        >
+                          <Icon name="more-horizontal" size={18} />
+                        </button>
+                        {moreOpen ? (
+                          <div className="menu-popover more-popover" role="menu" aria-label="更多播放操作">
+                            <div className="menu-group">
+                              <span className="menu-label">画质</span>
+                              <button
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={qualityPref === 'auto'}
+                                className={`menu-item${qualityPref === 'auto' ? ' active' : ''}`}
+                                onClick={() => chooseQuality('auto')}
+                              >
+                                <span>自动 · 最高清晰度</span>
+                                {qualityPref === 'auto' ? <Icon name="check" size={15} /> : null}
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={qualityPref === 'data'}
+                                className={`menu-item${qualityPref === 'data' ? ' active' : ''}`}
+                                onClick={() => chooseQuality('data')}
+                              >
+                                <span>省流量 · 流畅</span>
+                                {qualityPref === 'data' ? <Icon name="check" size={15} /> : null}
+                              </button>
+                            </div>
+                            <div className="menu-group">
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="menu-item"
+                                onClick={() => {
+                                  setMoreOpen(false);
+                                  requestMoreLikeThis();
+                                }}
+                                disabled={!agentConnected}
+                              >
+                                <Icon name="sparkles" size={15} />
+                                <span>更多这类</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="menu-item"
+                                onClick={() => {
+                                  setMoreOpen(false);
+                                  requestFeed({ reset: true });
+                                }}
+                                disabled={!agentConnected}
+                              >
+                                <Icon name="refresh" size={15} />
+                                <span>补充推荐</span>
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="menu-item"
+                                onClick={() => {
+                                  setMoreOpen(false);
+                                  setBulkOpen(true);
+                                }}
+                              >
+                                <Icon name="film" size={15} />
+                                <span>批量加入链接</span>
+                              </button>
+                            </div>
+                            <div className="menu-group">
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="menu-item"
+                                onClick={() => setDebugVisible(value => !value)}
+                              >
+                                <Icon name="activity" size={15} />
+                                <span>{debugVisible ? '隐藏播放信息' : '显示播放信息'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={toggleFullscreen}
+                        title={isFullscreen || theater ? '退出全屏（Esc）' : '全屏播放'}
+                        aria-label={isFullscreen || theater ? '退出全屏' : '全屏播放'}
+                      >
+                        <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
                       </button>
                     </div>
                   </div>
@@ -3895,28 +4338,62 @@ function Room({ roomId, account, onLogout }) {
                     <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
                   </span>
                   <div className="queue-actions">
+                    <div className="menu-anchor" ref={queueMenuRef}>
+                      <button
+                        type="button"
+                        className={`text-button queue-recommend${queueMenuOpen ? ' active' : ''}`}
+                        onClick={() => setQueueMenuOpen(open => !open)}
+                        aria-haspopup="menu"
+                        aria-expanded={queueMenuOpen}
+                      >
+                        推荐
+                        <Icon name="chevron-down" size={14} />
+                      </button>
+                      {queueMenuOpen ? (
+                        <div className="menu-popover queue-popover" role="menu" aria-label="推荐操作">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="menu-item"
+                            onClick={() => {
+                              setQueueMenuOpen(false);
+                              requestMoreLikeThis();
+                            }}
+                            disabled={!agentConnected || !currentItem}
+                          >
+                            <Icon name="sparkles" size={15} />
+                            <span>更多这类</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="menu-item"
+                            onClick={() => {
+                              setQueueMenuOpen(false);
+                              requestFeed({ reset: true });
+                            }}
+                            disabled={!agentConnected}
+                          >
+                            <Icon name="refresh" size={15} />
+                            <span>补充推荐</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="menu-item"
+                            onClick={() => {
+                              setQueueMenuOpen(false);
+                              setBulkOpen(true);
+                            }}
+                          >
+                            <Icon name="film" size={15} />
+                            <span>批量加入</span>
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
                     <button type="button" className="text-button queue-manage-action" onClick={() => setQueueManaging(value => !value)} aria-expanded={queueManaging}>
                       {queueManaging ? '完成管理' : '管理队列'}
-                    </button>
-                    <button
-                      type="button"
-                      className="text-button queue-discovery-action"
-                      onClick={requestMoreLikeThis}
-                      disabled={!agentConnected || !currentItem}
-                      title="以当前视频为种子，让电脑端找相似的视频并插到当前视频后面"
-                    >
-                      <Icon name="sparkles" size={15} />
-                      更多这类
-                    </button>
-                    <button
-                      type="button"
-                      className="text-button queue-discovery-action"
-                      onClick={() => requestFeed({ reset: true })}
-                      disabled={!agentConnected}
-                      title="以当前视频为种子，让电脑端从 x.com 补充相关视频"
-                    >
-                      <Icon name="refresh" size={15} />
-                      补充推荐
                     </button>
                   </div>
                 </div>
@@ -4015,20 +4492,99 @@ function Room({ roomId, account, onLogout }) {
           ) : (
             <div className="screen-empty">
               <span className="empty-icon"><Icon name="film" size={22} /></span>
-              <h2>{role === 'viewer' ? '等待电脑端载入视频' : '还没有视频'}</h2>
-              <p>
-                {role === 'viewer'
-                  ? isSoloRoom
-                    ? '在右侧解析台粘贴 X 视频链接，电脑端会自动解析。'
-                    : '电脑端粘贴 X 链接后，视频和进度会同步到这里。'
-                  : '在解析台粘贴 X 视频链接，电脑端会自动解析。'}
+              <p className="empty-lead">
+                {role === 'host'
+                  ? '还没有视频，粘贴一条 X 链接就能开始。'
+                  : agentConnected
+                    ? '等待电脑端载入视频。'
+                    : '解析端离线，暂时不能载入新视频；队列里的视频仍可播放。'}
               </p>
+              {role === 'host' ? (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => openSideTab('parse')}
+                >
+                  打开解析台
+                </button>
+              ) : (
+                <a className="btn secondary" href="/">查看我的房间</a>
+              )}
             </div>
           )}
         </section>
 
-        <aside className="side">
-          <section className="panel" aria-labelledby="discover-title">
+        <aside className={`side${drawerOpen ? ' drawer-open' : ''}`}>
+          <div className="side-tabs" role="tablist" aria-label="房间工具">
+            <div className="side-tab-list">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === 'discover'}
+                className={`side-tab${sideTab === 'discover' ? ' active' : ''}`}
+                onClick={() => openSideTab('discover')}
+              >
+                <Icon name="search" size={15} />
+                发现
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === 'favorites'}
+                className={`side-tab${sideTab === 'favorites' ? ' active' : ''}`}
+                onClick={() => openSideTab('favorites')}
+              >
+                <Icon name="star" size={15} />
+                收藏
+                {favorites.length ? <span className="side-tab-count">{favorites.length}</span> : null}
+              </button>
+              {role === 'host' ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sideTab === 'parse'}
+                  className={`side-tab${sideTab === 'parse' ? ' active' : ''}`}
+                  onClick={() => openSideTab('parse')}
+                >
+                  <Icon name="monitor" size={15} />
+                  解析台
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === 'chat'}
+                className={`side-tab${sideTab === 'chat' ? ' active' : ''}`}
+                onClick={() => openSideTab('chat')}
+              >
+                <Icon name="message" size={15} />
+                聊天
+                {chat.length ? <span className="side-tab-count">{chat.length}</span> : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sideTab === 'settings'}
+                className={`side-tab side-tab-settings${sideTab === 'settings' ? ' active' : ''}`}
+                onClick={() => openSideTab('settings')}
+                title="设置与高级选项"
+              >
+                <Icon name="settings" size={15} />
+                设置
+              </button>
+            </div>
+            <button
+              type="button"
+              className="icon-button side-close"
+              onClick={() => setDrawerOpen(false)}
+              title="收起面板"
+              aria-label="收起面板"
+            >
+              <Icon name="x" size={16} />
+            </button>
+          </div>
+
+          <section className="panel" aria-labelledby="discover-title" hidden={sideTab !== 'discover'}>
             <div className="panel-head">
               <h2 id="discover-title">发现</h2>
               <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
@@ -4151,7 +4707,7 @@ function Room({ roomId, account, onLogout }) {
             </p>
           </section>
 
-          <section className="panel favorites-panel" aria-labelledby="favorites-title">
+          <section className="panel favorites-panel" aria-labelledby="favorites-title" hidden={sideTab !== 'favorites'}>
             <div className="panel-head">
               <h2 id="favorites-title">收藏</h2>
               <span className="meta">{favorites.length} 条 · 本账号</span>
@@ -4207,26 +4763,35 @@ function Room({ roomId, account, onLogout }) {
                 </ol>
               </>
             ) : (
-              <p className="panel-note">
-                播放视频时点播放器里的“收藏”，就会出现在这里。
-                收藏属于当前账号，会加密保存到云端，所有设备通用。
-              </p>
+              <div className="panel-empty">
+                <p className="panel-note">播放视频时点播放器里的收藏，就会出现在这里，所有设备通用。</p>
+                <button type="button" className="btn secondary" onClick={() => openSideTab('discover')}>
+                  去发现视频
+                </button>
+              </div>
             )}
-            <p className="panel-note">
-              “用收藏当队列”会用收藏列表替换房间队列，并加密同步给房间里的其他设备。
-            </p>
+            {favorites.length ? (
+              <p className="panel-note">
+                “用收藏当队列”会用收藏列表替换房间队列，并加密同步给房间里的其他设备。
+              </p>
+            ) : null}
           </section>
 
-          <section className="panel library-panel" aria-labelledby="library-title">
+          <section className="panel settings-panel" aria-labelledby="settings-title" hidden={sideTab !== 'settings'}>
             <div className="panel-head">
-              <h2 id="library-title">资料同步</h2>
-              <span className={`library-badge ${libraryState}`}>{libraryStateLabel()}</span>
+              <h2 id="settings-title">设置</h2>
+              <span className="meta">本房间</span>
             </div>
-            <p className="panel-note">
-              收藏和关键词按钮属于当前账号，加密保存在云端，所有房间、所有设备通用。
-              为了换设备免手动解锁，使用的是内置固定密钥；它只能防止直接翻看数据库，
-              不能防住拿到本站代码的人。
-            </p>
+            <details className="settings-group" open>
+              <summary>
+                高级 · 资料同步
+                <span className={`library-badge ${libraryState}`}>{libraryStateLabel()}</span>
+              </summary>
+              <p className="panel-note">
+                收藏和关键词按钮属于当前账号，加密保存在云端，所有房间、所有设备通用。
+                为了换设备免手动解锁，使用的是内置固定密钥；它只能防止直接翻看数据库，
+                不能防住拿到本站代码的人。
+              </p>
 
             {libraryState === 'ready' ? (
               <>
@@ -4257,9 +4822,10 @@ function Room({ roomId, account, onLogout }) {
                 ) : null}
               </>
             )}
+            </details>
           </section>
 
-          <section className="panel" aria-labelledby="parse-title">
+          <section className="panel" aria-labelledby="parse-title" hidden={role !== 'host' || sideTab !== 'parse'}>
             <div className="panel-head">
               <h2 id="parse-title">{role === 'host' ? '解析台' : '载入视频'}</h2>
               <span className="agent-state">
@@ -4324,34 +4890,10 @@ function Room({ roomId, account, onLogout }) {
             {!agentConnected ? (
               <p className="panel-note">电脑端不在线，链接暂时无法解析。</p>
             ) : null}
-
-            <details className="quiet-details">
-              <summary>批量加入队列</summary>
-              <div className="form-stack">
-                <label className="field">
-                  <span>每行一条链接，最多 {MAX_FEED_BATCH} 条</span>
-                  <textarea
-                    className="input"
-                    value={bulkLinks}
-                    onChange={(event) => setBulkLinks(event.target.value)}
-                    placeholder={'https://x.com/…/status/…\nhttps://x.com/…/status/…'}
-                    rows={3}
-                  />
-                </label>
-                <button
-                  className="btn secondary block"
-                  type="button"
-                  onClick={addLinksToQueue}
-                  disabled={!agentConnected}
-                >
-                  批量解析
-                </button>
-              </div>
-            </details>
           </section>
 
           {ownerToken ? (
-            <section className="panel manage-panel" aria-labelledby="manage-title">
+            <section className="panel manage-panel" aria-labelledby="manage-title" hidden={sideTab !== 'settings'}>
               <div className="panel-head">
                 <h2 id="manage-title">房间管理</h2>
                 <span className="meta">房主</span>
@@ -4424,7 +4966,7 @@ function Room({ roomId, account, onLogout }) {
             </section>
           ) : null}
 
-          <section className="panel chat-panel" aria-labelledby="chat-title">
+          <section className="panel chat-panel" aria-labelledby="chat-title" hidden={sideTab !== 'chat'}>
             <div className="panel-head">
               <h2 id="chat-title">聊天</h2>
               <span className="meta">{chat.length ? `${chat.length} 条` : '加密'}</span>
@@ -4458,7 +5000,7 @@ function Room({ roomId, account, onLogout }) {
             </form>
           </section>
 
-          <details className="room-info">
+          <details className="room-info" hidden={sideTab !== 'settings'}>
             <summary>房间信息</summary>
             <div className="info-grid">
               <div><dt>房间</dt><dd>{roomId}</dd></div>
@@ -4491,7 +5033,122 @@ function Room({ roomId, account, onLogout }) {
             </p>
           </details>
         </aside>
+
+        {drawerOpen ? (
+          <button
+            type="button"
+            className="drawer-scrim"
+            aria-label="收起面板"
+            onClick={() => setDrawerOpen(false)}
+          />
+        ) : null}
       </main>
+
+      {!isFullscreen && !theater ? (
+      <nav className="mobile-tabbar" aria-label="房间工具">
+        <button
+          type="button"
+          className={`mobile-tab${sideTab === 'discover' && drawerOpen ? ' active' : ''}`}
+          onClick={() => openSideTab('discover')}
+          aria-expanded={drawerOpen && sideTab === 'discover'}
+        >
+          <Icon name="search" size={19} />
+          <span>发现</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab${sideTab === 'favorites' && drawerOpen ? ' active' : ''}`}
+          onClick={() => openSideTab('favorites')}
+          aria-expanded={drawerOpen && sideTab === 'favorites'}
+        >
+          <Icon name="star" size={19} />
+          <span>收藏{favorites.length ? ` · ${favorites.length}` : ''}</span>
+        </button>
+        {role === 'host' ? (
+          <button
+            type="button"
+            className={`mobile-tab${sideTab === 'parse' && drawerOpen ? ' active' : ''}`}
+            onClick={() => openSideTab('parse')}
+            aria-expanded={drawerOpen && sideTab === 'parse'}
+          >
+            <Icon name="monitor" size={19} />
+            <span>解析台</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={`mobile-tab${sideTab === 'chat' && drawerOpen ? ' active' : ''}`}
+          onClick={() => openSideTab('chat')}
+          aria-expanded={drawerOpen && sideTab === 'chat'}
+        >
+          <Icon name="message" size={19} />
+          <span>聊天{chat.length ? ` · ${chat.length}` : ''}</span>
+        </button>
+        <button
+          type="button"
+          className={`mobile-tab${sideTab === 'settings' && drawerOpen ? ' active' : ''}`}
+          onClick={() => openSideTab('settings')}
+          aria-expanded={drawerOpen && sideTab === 'settings'}
+        >
+          <Icon name="settings" size={19} />
+          <span>设置</span>
+        </button>
+      </nav>
+      ) : null}
+
+      {bulkOpen ? (
+        <div className="modal-layer" role="dialog" aria-modal="true" aria-labelledby="bulk-title">
+          <button
+            type="button"
+            className="modal-scrim"
+            aria-label="关闭批量加入"
+            onClick={() => setBulkOpen(false)}
+          />
+          <section className="bulk-dialog">
+            <div className="panel-head">
+              <h2 id="bulk-title">批量加入队列</h2>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setBulkOpen(false)}
+                aria-label="关闭"
+              >
+                <Icon name="x" size={16} />
+              </button>
+            </div>
+            <label className="field">
+              <span>每行一条 X 链接，最多 {MAX_FEED_BATCH} 条</span>
+              <textarea
+                className="input bulk-input"
+                rows={4}
+                value={bulkLinks}
+                onChange={(event) => setBulkLinks(event.target.value)}
+                placeholder={'https://x.com/...\nhttps://x.com/...'}
+                spellCheck={false}
+              />
+            </label>
+            {agentConnected ? null : (
+              <p className="panel-note">解析端离线，链接暂时无法解析；队列里已有的视频仍可播放。</p>
+            )}
+            <div className="bulk-actions">
+              <button type="button" className="btn secondary" onClick={() => setBulkOpen(false)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  addLinksToQueue();
+                  setBulkOpen(false);
+                }}
+                disabled={!agentConnected || !bulkLinks.trim()}
+              >
+                解析并加入
+              </button>
+            </div>
+          </section>
+        </div>
+      ) : null}
 
       {toastMessage && !isFullscreen && !theater ? <FloatingToast message={toastMessage} /> : null}
     </div>
@@ -4537,6 +5194,12 @@ export default function App() {
     setAccount(null);
   }
 
+  function handleLogin(next) {
+    // Home reads this once its room list arrives and reopens the latest room.
+    sessionStorage.setItem('wt:resumeOnce', '1');
+    setAccount(next);
+  }
+
   if (checking) {
     return (
       <div className="gate">
@@ -4546,7 +5209,7 @@ export default function App() {
       </div>
     );
   }
-  if (!account) return <LoginScreen onLogin={setAccount} />;
+  if (!account) return <LoginScreen onLogin={handleLogin} />;
 
   const roomId = roomIdFromPath();
   if (!roomId) return <Home account={account} onLogout={logout} />;

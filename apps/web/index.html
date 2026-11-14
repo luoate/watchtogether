@@ -11,6 +11,9 @@
     />
     <!-- video.twimg.com returns 403 when a localhost Referer is present. -->
     <meta name="referrer" content="no-referrer" />
+    <!-- Warm the CDN connection before the first video URL is resolved. -->
+    <link rel="preconnect" href="https://video.twimg.com" />
+    <link rel="dns-prefetch" href="https://video.twimg.com" />
     <title>WatchTogether · 一起看 X 视频</title>
     <script>
       try {
