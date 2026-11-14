@@ -3990,10 +3990,6 @@ function Room({ roomId, account, onLogout }) {
                       bufferingRef.current = true;
                       setBuffering(true);
                     }}
-                    onStalled={() => {
-                      bufferingRef.current = true;
-                      setBuffering(true);
-                    }}
                     onSeeking={() => {
                       bufferingRef.current = true;
                       setBuffering(true);
@@ -4043,7 +4039,16 @@ function Room({ roomId, account, onLogout }) {
                     }}
                     onTimeUpdate={(event) => {
                       if (seekingRef.current) return;
-                      setPositionMs(event.currentTarget.currentTime * 1000);
+                      const video = event.currentTarget;
+                      setPositionMs(video.currentTime * 1000);
+                      // A timeupdate proves that playback is progressing. A
+                      // prior waiting event can outlive its matching playing
+                      // event on some streamed sources, so clear stale UI then.
+                      if (!video.paused && !video.seeking && video.readyState >= 3 && bufferingRef.current) {
+                        bufferingRef.current = false;
+                        setBuffering(false);
+                        setLoading(false);
+                      }
                     }}
                     onError={onVideoError}
                   /> : (
