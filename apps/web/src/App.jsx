@@ -1511,20 +1511,29 @@ function Room({ roomId, account, onLogout }) {
   }, []);
 
   // Phones get a picture-first player: the transport fades out after a couple
-  // of seconds of inactivity and any tap on the picture brings it back. A
-  // desktop pointer keeps the controls visible, because hover gives no signal
-  // that the user is done with them.
+  // of seconds of inactivity and any tap on the picture brings it back.
+  // Fullscreen is different: the transport stays on screen until the picture
+  // is tapped, so it never disappears while the user is reaching for a button.
+  // A desktop pointer keeps the inline controls visible, because hover gives
+  // no signal that the user is done with them.
   const isTouchUi = typeof window !== 'undefined'
     && (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth <= 600);
 
   const wakeControls = useCallback(() => {
     setControlsAwake(true);
     window.clearTimeout(controlsTimerRef.current);
-    if (!isTouchUi) return;
+    // Fullscreen keeps the transport on screen until the picture is tapped;
+    // only the inline player uses the timed fade.
+    if (!isTouchUi || isFullscreen || theater) return;
     controlsTimerRef.current = window.setTimeout(() => {
       if (playbackRef.current?.paused === false) setControlsAwake(false);
     }, 2500);
-  }, [isTouchUi]);
+  }, [isTouchUi, isFullscreen, theater]);
+
+  const toggleControls = useCallback(() => {
+    window.clearTimeout(controlsTimerRef.current);
+    setControlsAwake((awake) => !awake);
+  }, []);
 
   useEffect(() => {
     window.clearTimeout(controlsTimerRef.current);
@@ -1534,7 +1543,7 @@ function Room({ roomId, account, onLogout }) {
     }
     wakeControls();
     return () => window.clearTimeout(controlsTimerRef.current);
-  }, [playback?.paused, playback?.itemId, moreOpen, bulkOpen, wakeControls]);
+  }, [playback?.paused, playback?.itemId, moreOpen, bulkOpen, isFullscreen, theater, wakeControls]);
 
   useEffect(() => () => window.clearTimeout(controlsTimerRef.current), []);
 
@@ -3167,6 +3176,13 @@ function Room({ roomId, account, onLogout }) {
 
   function onVideoClick(event) {
     if (Date.now() - suppressClickRef.current < 500) return;
+    // In fullscreen a click controls the overlay itself: hide it while the
+    // picture is visible, bring it back on the next click. Playback keeps
+    // running, so the video is never interrupted by looking for a button.
+    if (isFullscreen || theater) {
+      toggleControls();
+      return;
+    }
     // A tap on a phone is usually just a tap, not a request to pause. Only a
     // fine pointer (mouse/trackpad) toggles playback; touch users use the
     // transport buttons, which stay reachable in fullscreen.
@@ -3177,14 +3193,16 @@ function Room({ roomId, account, onLogout }) {
     void togglePlay();
   }
 
-  function onTouchStart() {
+  function onTouchStart(event) {
     // A touch on the picture is an accidental tap far more often than a
     // play/pause request. Suppress the synthetic click that follows; playback
     // is controlled by the transport buttons. Vertical swipes are deliberately
     // not a channel-change gesture: tapping or resting a thumb on the video
     // must never skip to another video.
+    if (event?.target?.closest?.('button, a, input, label, [role="button"]')) return;
     suppressClickRef.current = Date.now();
-    wakeControls();
+    if (isFullscreen || theater) toggleControls();
+    else wakeControls();
   }
 
   function handleRoomClosed(message = '房间已结束') {
@@ -3940,7 +3958,7 @@ function Room({ roomId, account, onLogout }) {
           {currentItem ? (
             <>
               <div
-                className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${isTouchUi && !controlsAwake ? ' controls-idle' : ''}`}
+                className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${!controlsAwake ? ' controls-idle' : ''}`}
                 ref={playerRef}
               >
                 <div
@@ -4449,6 +4467,28 @@ function Room({ roomId, account, onLogout }) {
                   </div>
                 ) : null}
               </div>
+
+              {topics.length ? (
+                <div className="queue-topics">
+                  <span className="queue-title">关键词</span>
+                  <div className="topic-chips">
+                    {topics.map((topic) => (
+                      <span key={topic} className="topic-chip">
+                        <button
+                          type="button"
+                          className="topic-search"
+                          onClick={() => searchTopic(topic)}
+                          disabled={!agentConnected || searchBusy}
+                          title={`搜索“${topic}”并把结果加入队列`}
+                        >
+                          <Icon name="search" size={13} />
+                          {topic}
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
 
               {prefetchUrl ? (
                 <div className="prefetch" aria-hidden="true">
