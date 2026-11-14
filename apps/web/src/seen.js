@@ -11,16 +11,29 @@ function cap(seen) {
   return seen;
 }
 
+export function cleanSeenKeys(values) {
+  const seen = new Set();
+  for (const value of Array.isArray(values) ? values : []) {
+    if (typeof value !== 'string' || (!/^\d{5,25}$/.test(value) && !value.startsWith('m:'))) continue;
+    seen.delete(value);
+    seen.add(value);
+  }
+  return cap(seen);
+}
+
+export function mergeSeenKeys(primary, secondary) {
+  return cleanSeenKeys([
+    ...(Array.isArray(primary) ? primary : [...(primary || [])]),
+    ...(Array.isArray(secondary) ? secondary : [...(secondary || [])]),
+  ]);
+}
+
 export function loadUserSeen(userId, roomId) {
   const seen = new Set();
   const key = `${STORAGE_PREFIX}${userId}`;
   try {
     const stored = JSON.parse(localStorage.getItem(key) || '[]');
-    if (Array.isArray(stored)) {
-      for (const value of stored) {
-        if (typeof value === 'string' && value) seen.add(value);
-      }
-    }
+    if (Array.isArray(stored)) for (const value of cleanSeenKeys(stored)) seen.add(value);
   } catch { /* A broken value only means this device starts without history. */ }
   // Older builds kept a room-wide list in sessionStorage. Move it into this
   // user's history once so upgrading does not immediately repeat those videos.

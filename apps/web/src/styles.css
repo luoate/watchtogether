@@ -1185,38 +1185,6 @@ textarea.input {
   padding-right: 2px;
 }
 
-.statusbar {
-  position: sticky;
-  bottom: 0;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 9px max(20px, env(safe-area-inset-right)) 9px max(20px, env(safe-area-inset-left));
-  border-top: 1px solid var(--border);
-  background: var(--bg-elevated);
-  color: var(--text-3);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
-
-.status-text {
-  min-width: 0;
-  color: var(--text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.status-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
 /* ---------- player ---------- */
 
 .player {
@@ -1346,31 +1314,6 @@ textarea.input {
 .sound-pill:hover {
   border-color: var(--accent);
   color: var(--accent);
-}
-
-/* In fullscreen the page footer (and its status line) is outside the
-   fullscreen element. Show the same confirmation inside the picture so a tap
-   on "更多这类" / "补充推荐" has visible feedback. It never takes pointer
-   events, so it cannot block the video or the transport beneath it. */
-.player-toast {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  z-index: 6;
-  width: max-content;
-  max-width: min(92%, 560px);
-  padding: 8px 14px;
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 12.5px;
-  line-height: 1.45;
-  text-align: center;
-  overflow-wrap: anywhere;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
-  transform: translateX(-50%);
-  pointer-events: none;
 }
 
 .tap-gate {
@@ -2412,23 +2355,6 @@ textarea.input {
     font-size: 11.5px;
   }
 
-  .statusbar {
-    gap: 10px;
-    padding: 8px max(12px, env(safe-area-inset-right))
-      calc(8px + env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  }
-
-  .status-meta {
-    display: none;
-  }
-
-  .status-text {
-    white-space: normal;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-  }
-
   .info-grid {
     grid-template-columns: 1fr 1fr;
   }
@@ -2563,7 +2489,7 @@ button:focus-visible {
   position: fixed;
   z-index: 1000;
   left: 50%;
-  bottom: calc(18px + env(safe-area-inset-bottom));
+  top: calc(68px + env(safe-area-inset-top));
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2580,6 +2506,7 @@ button:focus-visible {
   overflow-wrap: anywhere;
   transform: translateX(-50%);
   animation: toast-enter 180ms ease-out both;
+  pointer-events: none;
 }
 .floating-toast > span:nth-child(2) { min-width: 0; }
 .toast-indicator {
@@ -2614,6 +2541,7 @@ button:focus-visible {
   background: transparent;
   color: var(--text-2);
   font-size: 19px;
+  pointer-events: auto;
 }
 .toast-dismiss:hover { background: var(--surface-2); }
 @keyframes toast-enter {
@@ -2623,7 +2551,7 @@ button:focus-visible {
 @keyframes toast-spin { to { transform: rotate(360deg); } }
 @media (max-width: 600px) {
   .floating-toast {
-    bottom: calc(14px + env(safe-area-inset-bottom));
+    top: calc(62px + env(safe-area-inset-top));
     max-width: calc(100vw - 24px);
     padding: 10px 13px;
     font-size: 12.5px;

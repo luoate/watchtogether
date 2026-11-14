@@ -52,7 +52,7 @@ import {
   sealLibrary,
 } from './library-sync.js';
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
-import { loadUserSeen, persistUserSeen, rememberItems } from './seen.js';
+import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen, rememberItems } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
 import { useTheme } from './theme.js';
 import './styles.css';
@@ -428,7 +428,7 @@ function Home({ account, onLogout }) {
 
   useEffect(() => {
     if (!homeToast) return undefined;
-    const timer = setTimeout(() => setHomeToast(''), 4500);
+    const timer = setTimeout(() => setHomeToast(''), 2400);
     return () => clearTimeout(timer);
   }, [homeToast]);
 
@@ -1016,17 +1016,13 @@ function Room({ roomId, account, onLogout }) {
   localPlaybackEnabledRef.current = localPlaybackEnabled;
   const [participants, setParticipants] = useState([]);
   const [agentConnected, setAgentConnected] = useState(false);
-  const [status, setStatusText] = useState('');
-  // The page footer sits outside the fullscreen element, so its status line is
-  // invisible exactly where the in-player discovery buttons are used. Mirror
-  // every status change into a short toast inside the player as well. The
-  // nonce makes an identical message (for example clicking "补充推荐" twice)
-  // raise the toast again instead of being swallowed by React's equality check.
-  const [statusNonce, setStatusNonce] = useState(0);
   const [toastMessage, setToastMessage] = useState('');
   const setStatus = useCallback((message) => {
-    setStatusText(message);
-    setStatusNonce((value) => value + 1);
+    const text = String(message || '');
+    // Progress and playback state remain available to the app but do not
+    // generate repetitive popups over the room.
+    const routine = /^(正在|已连接|等待电脑端|已暂停|正在同步播放|正在播放|声音已开启|已静音)/.test(text);
+    setToastMessage(routine ? '' : text);
   }, []);
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [theme, toggleTheme] = useTheme();
@@ -1056,6 +1052,7 @@ function Room({ roomId, account, onLogout }) {
   const [searchBusy, setSearchBusy] = useState(false);
   const [favorites, setFavorites] = useState(() => loadFavorites(user.id));
   const [topics, setTopics] = useState(() => loadTopics(user.id));
+  const [seenRevision, setSeenRevision] = useState(0);
   const favoritesRef = useRef(favorites);
   favoritesRef.current = favorites;
   const topicsRef = useRef(topics);
@@ -1069,7 +1066,7 @@ function Room({ roomId, account, onLogout }) {
   const [libraryState, setLibraryState] = useState('idle');
   const [libraryError, setLibraryError] = useState('');
   const [libraryBusy, setLibraryBusy] = useState(false);
-  const librarySyncedRef = useRef({ favorites: '', topics: '' });
+  const librarySyncedRef = useRef({ favorites: '', topics: '', seen: '' });
   const libraryRunRef = useRef(0);
   const libraryBootRef = useRef('');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -1126,6 +1123,8 @@ function Room({ roomId, account, onLogout }) {
   const feedPendingRef = useRef(false);
   const autoFeedAttemptsRef = useRef(new Set());
   const autoFeedSuppressedItemRef = useRef('');
+  const refillTopicIndexRef = useRef(0);
+  const initialTopicSearchRoomRef = useRef('');
   const discoveryRequestsRef = useRef(new Set());
   const ignoredDiscoveryRef = useRef(new Set());
   const userSeenRef = useRef(null);
@@ -1280,12 +1279,10 @@ function Room({ roomId, account, onLogout }) {
   }, []);
 
   useEffect(() => {
-    if (!status) return undefined;
-    setToastMessage(status);
-    // Long error explanations need longer than a one-line confirmation.
-    const timer = setTimeout(() => setToastMessage(''), status.length > 60 ? 7000 : 4200);
+    if (!toastMessage) return undefined;
+    const timer = setTimeout(() => setToastMessage(''), toastMessage.length > 120 ? 3600 : 2400);
     return () => clearTimeout(timer);
-  }, [status, statusNonce]);
+  }, [toastMessage]);
 
   useEffect(() => {
     if (!theater) return undefined;
@@ -1495,8 +1492,7 @@ function Room({ roomId, account, onLogout }) {
     setSoundPrompt(false);
     setMediaError('');
     if (rememberItems(userSeenRef.current, [item])) {
-      persistUserSeen(user.id, userSeenRef.current);
-      scheduleSeenBroadcast(1200);
+      saveSeenHistory();
     }
     const initial = {
       itemId: item.id,
@@ -1567,6 +1563,12 @@ function Room({ roomId, account, onLogout }) {
     }, delay);
   }
 
+  function saveSeenHistory() {
+    persistUserSeen(user.id, userSeenRef.current);
+    setSeenRevision((revision) => revision + 1);
+    scheduleSeenBroadcast(1200);
+  }
+
   function requestFeed({
     reset = false,
     seedItem = null,
@@ -1580,6 +1582,19 @@ function Room({ roomId, account, onLogout }) {
     const current = currentItemRef.current;
     if (!current) {
       setStatus('先载入一条视频，再补充推荐');
+      return;
+    }
+    const savedTopics = topicsRef.current;
+    if (!seedItem && savedTopics.length && !feedPendingRef.current && !searchPendingRef.current) {
+      const topicIndex = refillTopicIndexRef.current % savedTopics.length;
+      const topic = savedTopics[topicIndex];
+      refillTopicIndexRef.current = (topicIndex + 1) % savedTopics.length;
+      setSearchQuery(topic);
+      requestSearch({
+        query: topic,
+        autoPlay,
+        insertAfterId: insertAfterId || current.id,
+      });
       return;
     }
     if (feedPendingRef.current) {
@@ -1708,6 +1723,19 @@ function Room({ roomId, account, onLogout }) {
       );
     }, 45_000);
   }
+
+  useEffect(() => {
+    if (!joined || !agentConnected || libraryState !== 'ready'
+      || roomInfo?.ownerUserId !== user.id || !topics.length
+      || initialTopicSearchRoomRef.current === roomId) return;
+    if (queueRef.current.length || currentItemRef.current) return;
+    initialTopicSearchRoomRef.current = roomId;
+    const topicIndex = Math.floor(Math.random() * topics.length);
+    const topic = topics[topicIndex];
+    refillTopicIndexRef.current = (topicIndex + 1) % topics.length;
+    setSearchQuery(topic);
+    requestSearch({ query: topic, autoPlay: true });
+  }, [joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics]);
 
   function randomSearch() {
     const topic = RANDOM_TOPICS[Math.floor(Math.random() * RANDOM_TOPICS.length)];
@@ -1879,12 +1907,14 @@ function Room({ roomId, account, onLogout }) {
       const remote = await fetchLibrary(SERVER_URL, account.token);
       if (run !== libraryRunRef.current) return;
       const remoteValues = {};
-      for (const kind of ['favorites', 'topics']) {
+      for (const kind of ['favorites', 'topics', 'seen']) {
         const record = remote?.[kind];
         if (!record?.payload) continue;
         try {
           const opened = await openLibrary(user.id, kind, record.payload);
-          remoteValues[kind] = kind === 'favorites' ? cleanFavorites(opened) : cleanTopics(opened);
+          remoteValues[kind] = kind === 'favorites'
+            ? cleanFavorites(opened)
+            : kind === 'topics' ? cleanTopics(opened) : [...cleanSeenKeys(opened)];
           if (Number(record.updatedAt)) rememberLibrarySync(kind, Number(record.updatedAt));
         } catch {
           // A record from an older, differently-keyed build cannot be read.
@@ -1905,6 +1935,13 @@ function Room({ roomId, account, onLogout }) {
         && JSON.stringify(cleanTopics(localTopics)) === librarySyncedRef.current.topics
         ? remoteValues.topics
         : mergeTopics(localTopics, remoteValues.topics || []);
+      const localSeen = [...userSeenRef.current];
+      const mergedSeen = remoteValues.seen
+        && JSON.stringify(cleanSeenKeys(localSeen)) === librarySyncedRef.current.seen
+        ? cleanSeenKeys(remoteValues.seen)
+        : mergeSeenKeys(localSeen, remoteValues.seen || []);
+      userSeenRef.current = mergedSeen;
+      persistUserSeen(user.id, mergedSeen);
       favoritesRef.current = mergedFavorites;
       topicsRef.current = mergedTopics;
       persistFavorites(user.id, mergedFavorites);
@@ -1914,7 +1951,9 @@ function Room({ roomId, account, onLogout }) {
       librarySyncedRef.current = {
         favorites: remoteValues.favorites ? JSON.stringify(remoteValues.favorites) : '',
         topics: remoteValues.topics ? JSON.stringify(remoteValues.topics) : '',
+        seen: remoteValues.seen ? JSON.stringify(remoteValues.seen) : '',
       };
+      setSeenRevision((revision) => revision + 1);
       setLibraryState('ready');
       // Create the remote record on first use, or upload entries this device
       // had before the account library existed. Only clear an earlier failure
@@ -1923,6 +1962,7 @@ function Room({ roomId, account, onLogout }) {
       void Promise.all([
         pushLibraryKind('favorites', mergedFavorites),
         pushLibraryKind('topics', mergedTopics),
+        pushLibraryKind('seen', [...mergedSeen]),
       ]).then((results) => {
         if (results.every(Boolean)) setLibraryError('');
       });
@@ -1975,13 +2015,14 @@ function Room({ roomId, account, onLogout }) {
       void Promise.all([
         pushLibraryKind('favorites', favoritesRef.current),
         pushLibraryKind('topics', topicsRef.current),
+        pushLibraryKind('seen', [...userSeenRef.current]),
       ]).then((results) => {
         if (results.every(Boolean)) setLibraryError('');
       });
     }, 900);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [favorites, topics, libraryState]);
+  }, [favorites, topics, libraryState, seenRevision]);
 
   function manageQueue(action, itemId = '') {
     sendEvent({ type: MSG.QUEUE_EDIT, action, itemId });
@@ -2101,8 +2142,7 @@ function Room({ roomId, account, onLogout }) {
     if ([MSG.ITEM, MSG.QUEUE_ADD, MSG.QUEUE_SET, MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) {
       const incoming = event.type === MSG.ITEM ? [event.item] : (Array.isArray(event.items) ? event.items : []);
       if (rememberItems(userSeenRef.current, incoming)) {
-        persistUserSeen(user.id, userSeenRef.current);
-        scheduleSeenBroadcast(1500);
+        saveSeenHistory();
       }
     }
 
@@ -3565,11 +3605,6 @@ function Room({ roomId, account, onLogout }) {
                     </div>
                   ) : null}
 
-                  {toastMessage && !mediaError && (isFullscreen || theater) ? (
-                    <div className="player-toast" role="status" aria-live="polite">
-                      {toastMessage}
-                    </div>
-                  ) : null}
                 </div>
 
                 <div className="transport">
@@ -4295,16 +4330,7 @@ function Room({ roomId, account, onLogout }) {
         </aside>
       </main>
 
-      <footer className="statusbar">
-        <span className="status-text" role="status" aria-live="polite">
-          {status || (agentConnected ? '已连接' : '等待电脑端上线')}
-        </span>
-        <span className="status-meta">
-          <Icon name="lock" size={13} />
-          端到端加密 · 视频直连 X CDN
-        </span>
-      </footer>
-      {toastMessage ? <FloatingToast message={toastMessage} busy={['\u6b63\u5728', '\u5df2\u8bf7\u6c42', '\u89e3\u6790\u4e2d', '\u641c\u7d22\u4e2d'].some(prefix => toastMessage.startsWith(prefix))} /> : null}
+      {toastMessage && !isFullscreen && !theater ? <FloatingToast message={toastMessage} /> : null}
     </div>
   );
 }
