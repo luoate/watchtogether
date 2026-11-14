@@ -167,6 +167,11 @@ async function ensureRoomAgent(room) {
       onStatus: (status) => {
         entry.status = { ...entry.status, ...status };
       },
+      onAuthError: async () => {
+        const renewed = await api(`/api/rooms/${roomId}/computer-join`, { method: 'POST', body: {} });
+        if (!renewed?.token) throw new Error(renewed?.error || 'room_token_refresh_failed');
+        return renewed.token;
+      },
     });
     entry.agent = agent;
     agents.set(roomId, entry);

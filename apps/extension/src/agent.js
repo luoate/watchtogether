@@ -11,7 +11,6 @@ const STATUS_KEY = 'wtAgentStatus';
 // their sequence and sender id by room so several can run at once.
 const LEGACY_SEQ_KEY = 'wtAgentSeq';
 const LEGACY_SENDER_KEY = 'wtAgentSenderId';
-const FATAL_CODES = new Set([4003, 4004, 4005]);
 const HISTORY_LIMIT = 1500;
 
 function mergeHistory(...histories) {
@@ -117,9 +116,10 @@ function toFeedItem(raw) {
 // One RoomAgent serves one room. The computer controller starts several of
 // them at once; the legacy single-room pairing starts exactly one.
 export class RoomAgent {
-  constructor(config, { onStatus = null, configKey = '', legacyStorage = false } = {}) {
+  constructor(config, { onStatus = null, onAuthError = null, configKey = '', legacyStorage = false } = {}) {
     this.cfg = validateConfig(config);
     this.onStatus = onStatus;
+    this.onAuthError = onAuthError;
     this.configKey = configKey;
     this.legacyStorage = legacyStorage;
     this.ws = null;
@@ -127,6 +127,8 @@ export class RoomAgent {
     this.clientSeq = 0;
     this.senderId = '';
     this.reconnectTimer = null;
+    this.reconnectStableTimer = null;
+    this.reconnectAttempts = 0;
     this.pingTimer = null;
     this.discoveryChain = Promise.resolve();
     this.searchChain = Promise.resolve();
@@ -199,6 +201,8 @@ export class RoomAgent {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    clearTimeout(this.reconnectStableTimer);
+    this.reconnectStableTimer = null;
     const old = this.ws;
     this.ws = null;
     this.cipher = null;
@@ -233,12 +237,17 @@ export class RoomAgent {
 
     socket.onopen = () => {
       if (this.ws !== socket) return;
+      clearTimeout(this.reconnectStableTimer);
+      this.reconnectStableTimer = setTimeout(() => {
+        this.reconnectStableTimer = null;
+        this.reconnectAttempts = 0;
+      }, 60_000);
       socket.send(JSON.stringify({
         type: 'agent:hello',
         roomId: this.cfg.roomId,
         roomToken: this.cfg.roomToken,
       }));
-      this.report({ connected: true, roomId: this.cfg.roomId, at: Date.now() });
+      this.report({ connected: true, roomId: this.cfg.roomId, code: 0, reason: '', at: Date.now() });
     };
 
     socket.onmessage = (event) => {
@@ -262,6 +271,8 @@ export class RoomAgent {
 
     socket.onclose = async (event) => {
       if (this.ws !== socket) return;
+      clearTimeout(this.reconnectStableTimer);
+      this.reconnectStableTimer = null;
       this.ws = null;
       this.cipher = null;
       await this.report({
@@ -280,7 +291,16 @@ export class RoomAgent {
         await this.report({ roomClosed: true });
         return;
       }
-      if (FATAL_CODES.has(event.code)) return;
+      if (event.code === 4003 && this.onAuthError) {
+        try {
+          const roomToken = await this.onAuthError();
+          if (roomToken) this.cfg.roomToken = roomToken;
+        } catch (error) {
+          await this.report({ authRefreshError: String(error?.message || error).slice(0, 200) });
+        }
+      } else if (event.code === 4003 && !this.onAuthError) {
+        return;
+      }
       this.scheduleReconnect();
     };
 
@@ -302,10 +322,13 @@ export class RoomAgent {
 
   scheduleReconnect() {
     this.clearReconnect();
+    const attempt = this.reconnectAttempts++;
+    const baseDelay = Math.min(3_000 * (2 ** Math.min(attempt, 4)), 45_000);
+    const delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect().catch(() => this.scheduleReconnect());
-    }, 3_000);
+    }, delay);
   }
 
   async reply(event) {

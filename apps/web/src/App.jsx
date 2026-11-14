@@ -1010,6 +1010,7 @@ function Room({ roomId, account, onLogout }) {
   const [roomInfoRetry, setRoomInfoRetry] = useState(0);
 
   const [joined, setJoined] = useState(false);
+  const [joinConnecting, setJoinConnecting] = useState(false);
   const [hostPlayback, setHostPlayback] = useState(() => localStorage.getItem('wt:hostPlayback') !== 'off');
   const localPlaybackEnabled = role !== 'host' || hostPlayback;
   const localPlaybackEnabledRef = useRef(localPlaybackEnabled);
@@ -1098,6 +1099,7 @@ function Room({ roomId, account, onLogout }) {
   const [computerDelivery, setComputerDelivery] = useState('');
 
   const socketRef = useRef(null);
+  const autoJoinKeyRef = useRef('');
   const membersMenuRef = useRef(null);
   const cipherRef = useRef(null);
   const videoRef = useRef(null);
@@ -2503,6 +2505,7 @@ function Room({ roomId, account, onLogout }) {
       setStatus('房间密钥尚未准备好');
       return;
     }
+    if (socketRef.current?.active) return;
 
     socketRef.current?.disconnect();
     const socket = roomConnection(SERVER_URL, {
@@ -2510,6 +2513,7 @@ function Room({ roomId, account, onLogout }) {
       reconnection: true,
     });
     socketRef.current = socket;
+    setJoinConnecting(true);
     setStatus('正在连接服务器');
 
     socket.on('connect', () => {
@@ -2531,6 +2535,7 @@ function Room({ roomId, account, onLogout }) {
               room_full: '房间已满',
             };
             setStatus(`加入失败：${messages[response?.error] || response?.error || 'unknown'}`);
+            setJoinConnecting(false);
             socket.disconnect();
           }
         },
@@ -2540,6 +2545,7 @@ function Room({ roomId, account, onLogout }) {
 
     socket.on('room:snapshot', async (snapshot) => {
       setJoined(true);
+      setJoinConnecting(false);
       setParticipants(snapshot.participants || []);
       agentConnectedRef.current = Boolean(snapshot.agentConnected);
       setAgentConnected(Boolean(snapshot.agentConnected));
@@ -2607,6 +2613,82 @@ function Room({ roomId, account, onLogout }) {
       setStatus(`连接失败：${err.message}`);
     });
   }
+
+  // Re-entering a room URL after reload is enough to reconnect. Private rooms
+  // only do this when the invitation supplied (or the user entered) a key.
+  useEffect(() => {
+    if (!keyReady || !roomKey || joined || roomClosed) return;
+    const marker = `${roomId}:${roomKey}`;
+    if (autoJoinKeyRef.current === marker) return;
+    autoJoinKeyRef.current = marker;
+    joinRoom();
+  }, [keyReady, roomKey, roomId, joined, roomClosed]);
+
+  // Socket.IO reconnects transient failures itself. Nudge it on browser wake
+  // and network restoration in case a suspended tab missed its reconnect timer.
+  useEffect(() => {
+    if (!joined || roomClosed) return undefined;
+    const reconnectIfReady = () => {
+      const socket = socketRef.current;
+      if (!document.hidden && navigator.onLine && socket?.active && !socket.connected) {
+        socket.connect();
+      }
+    };
+    document.addEventListener('visibilitychange', reconnectIfReady);
+    window.addEventListener('online', reconnectIfReady);
+    window.addEventListener('pageshow', reconnectIfReady);
+    return () => {
+      document.removeEventListener('visibilitychange', reconnectIfReady);
+      window.removeEventListener('online', reconnectIfReady);
+      window.removeEventListener('pageshow', reconnectIfReady);
+    };
+  }, [joined, roomClosed]);
+
+  // Keep the display awake only while a video is actively playing. Browsers
+  // release wake locks when the page is hidden; reacquire when it becomes
+  // visible again and keep the room socket's own reconnection as a fallback.
+  useEffect(() => {
+    if (!joined || playback?.paused !== false || !navigator.wakeLock?.request) return undefined;
+    let disposed = false;
+    let lock = null;
+    let retryTimer = null;
+    const release = () => {
+      const active = lock;
+      lock = null;
+      if (active && !active.released) void active.release().catch(() => {});
+    };
+    const acquire = async () => {
+      if (disposed || document.visibilityState !== 'visible' || lock) return;
+      try {
+        const next = await navigator.wakeLock.request('screen');
+        if (disposed || document.visibilityState !== 'visible') {
+          void next.release().catch(() => {});
+          return;
+        }
+        lock = next;
+        next.addEventListener('release', () => {
+          if (lock === next) lock = null;
+          if (!disposed && document.visibilityState === 'visible') {
+            retryTimer = setTimeout(acquire, 1000);
+          }
+        }, { once: true });
+      } catch {
+        // Unsupported or denied wake locks must not interrupt playback.
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void acquire();
+      else release();
+    };
+    void acquire();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      disposed = true;
+      clearTimeout(retryTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      release();
+    };
+  }, [joined, playback?.paused]);
 
   function sendEvent(event) {
     const cipher = cipherRef.current;
@@ -3340,8 +3422,8 @@ function Room({ roomId, account, onLogout }) {
                 joinRoom();
               }}
             >
-              <button className="btn primary block" type="submit" disabled={!keyReady}>
-                {keyReady ? '加入房间' : '正在准备密钥'}
+              <button className="btn primary block" type="submit" disabled={!keyReady || joinConnecting}>
+                {!keyReady ? '正在准备密钥' : joinConnecting ? '正在自动连接…' : '连接房间'}
               </button>
             </form>
 
