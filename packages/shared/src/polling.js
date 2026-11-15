@@ -10,6 +10,7 @@ export class PollSession {
     this.token = '';
     this.queue = Promise.resolve();
     this.controller = new AbortController();
+    this.recoveryPending = false;
     this.loop();
   }
   async request(action, data, method = 'POST') {
@@ -36,8 +37,9 @@ export class PollSession {
           this.token = snapshot.token;
           this.connected = true;
           if (this.hasJoined) {
-            this.handlers.reconnect?.();
             await this.handlers.update?.({ ...snapshot, envelopes: snapshot.envelopes.filter(e => e.seq > this.cursor) });
+            this.handlers.reconnect?.();
+            this.recoveryPending = false;
           } else {
             await this.handlers.join?.(snapshot);
             this.hasJoined = true;
@@ -46,13 +48,23 @@ export class PollSession {
         }
         const update = await this.request(`poll?after=${this.cursor}`, null, 'GET');
         if (!this.active) return;
-        if (!this.connected) { this.connected = true; this.handlers.reconnect?.(); }
+        const recovered = !this.connected;
+        this.connected = true;
         await this.handlers.update?.(update);
         this.cursor = update.envelopes.at(-1)?.seq || this.cursor;
+        if (recovered) {
+          this.handlers.reconnect?.();
+          this.recoveryPending = false;
+        }
         delay = 1000;
       } catch (error) {
         if (!this.active) return;
+        const wasConnected = this.connected;
         this.connected = false;
+        if ((wasConnected || this.hasJoined) && !this.recoveryPending) {
+          this.recoveryPending = true;
+          this.handlers.reconnecting?.(error);
+        }
         this.handlers.error?.(error);
         if (error.status === 404 || error.status === 403 || error.status === 409) {
           this.handlers.closed?.(error);
@@ -62,7 +74,14 @@ export class PollSession {
         if (error.status === 401) this.token = '';
         delay = Math.min(delay * 2, 10_000);
       }
-      await new Promise(resolve => { this.wake = resolve; this.timer = setTimeout(resolve, delay); });
+      await new Promise(resolve => {
+        this.wakeResolver = resolve;
+        this.timer = setTimeout(() => {
+          this.timer = null;
+          this.wakeResolver = null;
+          resolve();
+        }, delay);
+      });
     }
   }
   send(envelope) {
@@ -79,13 +98,20 @@ export class PollSession {
     this.queue = task.catch(() => {});
     return task;
   }
+  wake() {
+    if (!this.active) return;
+    clearTimeout(this.timer);
+    this.timer = null;
+    const wake = this.wakeResolver;
+    this.wakeResolver = null;
+    wake?.();
+  }
   close() {
     if (!this.active) return;
     this.active = false;
     this.connected = false;
     this.controller.abort();
-    clearTimeout(this.timer);
-    this.wake?.();
+    this.wake();
     if (this.token) fetch(`${this.base}/api/rooms/${this.input.roomId}/leave`, {
       method: 'POST', credentials: 'include', keepalive: true,
       headers: { Authorization: `Bearer ${this.token}` },
@@ -109,6 +135,7 @@ export function pollingRoom(base) {
     if (agent !== snapshot.agentConnected) { agent = snapshot.agentConnected; await notify('agent:status', { connected: agent }); }
   };
   const socket = {
+    active: true,
     connected: false,
     on(name, handler) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(handler); return socket; },
     off(name, handler) { listeners.set(name, (listeners.get(name) || []).filter(fn => fn !== handler)); return socket; },
@@ -116,13 +143,44 @@ export function pollingRoom(base) {
       if (stopped) return;
       if (name === 'room:join') {
         session?.close();
-        session = new PollSession(base, { ...payload, kind: 'web' }, {
-          join: async snapshot => { socket.connected = true; ack?.({ ok: true }); await notify('room:snapshot', snapshot); await metadata(snapshot); },
-          update: async snapshot => { await metadata(snapshot); for (const e of snapshot.envelopes) await notify('room:msg', e); },
-          reconnect: () => { socket.connected = true; },
-          error: error => { socket.connected = false; notify('connect_error', error); },
-        closed: error => { if (error.status === 404) notify('room:closed', { roomId: payload.roomId, reason: 'expired_or_deleted' }); else ack?.({ ok: false, error: error.message }); },
+        const current = new PollSession(base, { ...payload, kind: 'web' }, {
+          join: async snapshot => {
+            if (session !== current) return;
+            socket.connected = true;
+            ack?.({ ok: true });
+            await notify('room:snapshot', snapshot);
+            await metadata(snapshot);
+          },
+          update: async snapshot => {
+            if (session !== current) return;
+            await metadata(snapshot);
+            for (const e of snapshot.envelopes) await notify('room:msg', e);
+          },
+          reconnecting: error => {
+            if (session !== current) return;
+            socket.connected = false;
+            void notify('room:reconnecting', error);
+          },
+          reconnect: () => {
+            if (session !== current) return;
+            socket.connected = true;
+            void notify('room:recovered');
+          },
+          error: error => {
+            if (session !== current) return;
+            socket.connected = false;
+            void notify('connect_error', error);
+          },
+          closed: error => {
+            if (session !== current) return;
+            if (error.status === 404) {
+              void notify('room:closed', { roomId: payload.roomId, reason: 'expired_or_deleted' });
+            } else {
+              ack?.({ ok: false, error: error.message });
+            }
+          },
         });
+        session = current;
       } else if (name === 'room:msg') {
         return session?.send(payload).catch(error => notify('connect_error', error));
       } else if (name === 'agent:token:request') {
@@ -137,9 +195,17 @@ export function pollingRoom(base) {
         }).catch(() => {});
       }
     },
-    disconnect() { stopped = true; socket.connected = false; session?.close(); },
+    connect() {
+      if (!stopped) session?.wake();
+    },
+    disconnect() {
+      stopped = true;
+      socket.active = false;
+      socket.connected = false;
+      session?.close();
+    },
   };
-  queueMicrotask(() => { if (!stopped) { socket.connected = true; notify('connect'); } });
+  queueMicrotask(() => { if (!stopped) { socket.connected = true; void notify('connect'); } });
   return socket;
 }
 

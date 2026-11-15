@@ -14,6 +14,8 @@
     "build": "node scripts/build-sites.js",
     "build:web": "npm --workspace @wt/web run build",
     "sites:check": "node --experimental-sqlite scripts/sites-check.js",
+    "polling:check": "node scripts/polling-lifecycle-check.js",
+    "sync-state:check": "node scripts/sync-state-check.js",
     "dev:sites": "node --experimental-sqlite scripts/dev-sites.js",
     "start": "npm --workspace @wt/server run start",
     "m0:check": "node scripts/m0-check.js",

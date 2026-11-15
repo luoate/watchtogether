@@ -56,6 +56,12 @@ import {
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
 import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen, rememberItems } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
+import {
+  localPlaybackLabel,
+  localPlaybackState,
+  roomStateInfo,
+  syncStateInfo,
+} from './sync-state.js';
 import { useTheme } from './theme.js';
 import './styles.css';
 
@@ -1120,6 +1126,8 @@ function Room({ roomId, account, onLogout }) {
 
   const [joined, setJoined] = useState(false);
   const [joinConnecting, setJoinConnecting] = useState(false);
+  const [roomState, setRoomState] = useState('idle');
+  const [clockState, setClockState] = useState('unknown');
   const [hostPlayback, setHostPlayback] = useState(() => localStorage.getItem('wt:hostPlayback') !== 'off');
   const localPlaybackEnabled = role !== 'host' || hostPlayback;
   const localPlaybackEnabledRef = useRef(localPlaybackEnabled);
@@ -1234,6 +1242,7 @@ function Room({ roomId, account, onLogout }) {
   const [computerDelivery, setComputerDelivery] = useState('');
 
   const socketRef = useRef(null);
+  const joinedRef = useRef(false);
   const autoJoinKeyRef = useRef('');
   const membersMenuRef = useRef(null);
   const cipherRef = useRef(null);
@@ -1477,10 +1486,16 @@ function Room({ roomId, account, onLogout }) {
 
   function pingClock() {
     const socket = socketRef.current;
-    if (!socket || !socket.connected) return;
+    if (!socket || !socket.connected) {
+      setClockState('stale');
+      return;
+    }
     const t0 = Date.now();
     socket.emit('time:ping', { t0, playing: playbackRef.current?.paused === false }, (response) => {
-      if (!response || !Number.isFinite(response.tServer)) return;
+      if (!response || !Number.isFinite(response.tServer)) {
+        setClockState('stale');
+        return;
+      }
       const rtt = Date.now() - t0;
       const offset = response.tServer - (t0 + Date.now()) / 2;
       // A single round trip can be queued behind other traffic. Keep a few
@@ -1496,6 +1511,7 @@ function Room({ roomId, account, onLogout }) {
       clockSamplesRef.current = fresh;
       clockRttRef.current = best.rtt;
       offsetRef.current = best.offset;
+      setClockState('fresh');
     });
   }
 
@@ -2879,6 +2895,22 @@ function Room({ roomId, account, onLogout }) {
     }
   }
 
+  function retryRoomConnection() {
+    if (roomClosedRef.current) return;
+    const socket = socketRef.current;
+    if (socket?.active) {
+      setRoomState('reconnecting');
+      setJoinConnecting(true);
+      socket.connect?.();
+      pingClock();
+      return;
+    }
+    socketRef.current?.disconnect();
+    socketRef.current = null;
+    autoJoinKeyRef.current = '';
+    joinRoom();
+  }
+
   function joinRoom() {
     if (!cipherRef.current) {
       setStatus('房间密钥尚未准备好');
@@ -2893,10 +2925,14 @@ function Room({ roomId, account, onLogout }) {
     });
     socketRef.current = socket;
     setJoinConnecting(true);
+    setRoomState('connecting');
+    setClockState('stale');
     setStatus('正在连接服务器');
 
     socket.on('connect', () => {
-      setStatus('正在加入房间');
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      setRoomState(joinedRef.current ? 'restoring' : 'joining');
+      setStatus(joinedRef.current ? '正在恢复房间状态' : '正在加入房间');
       socket.emit(
         'room:join',
         {
@@ -2907,12 +2943,14 @@ function Room({ roomId, account, onLogout }) {
           sessionToken: account.token,
         },
         (response) => {
+          if (socketRef.current !== socket || roomClosedRef.current) return;
           if (!response?.ok) {
             const messages = {
               auth_required: '登录已失效，请重新登录',
               room_private: '这是单人房间，只有创建者可以进入',
               room_full: '房间已满',
             };
+            setRoomState('error');
             setStatus(`加入失败：${messages[response?.error] || response?.error || 'unknown'}`);
             setJoinConnecting(false);
             socket.disconnect();
@@ -2923,30 +2961,43 @@ function Room({ roomId, account, onLogout }) {
     });
 
     socket.on('room:snapshot', async (snapshot) => {
-      setJoined(true);
-      setJoinConnecting(false);
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      const restoring = joinedRef.current;
+      setRoomState(restoring ? 'restoring' : 'joining');
+      setJoinConnecting(true);
       setParticipants(snapshot.participants || []);
       agentConnectedRef.current = Boolean(snapshot.agentConnected);
       setAgentConnected(Boolean(snapshot.agentConnected));
       setEnvelopes(snapshot.envelopes || []);
+      const sorted = [...(snapshot.envelopes || [])].sort((a, b) => a.seq - b.seq);
+      for (const envelope of sorted) {
+        if (socketRef.current !== socket || roomClosedRef.current) return;
+        await handleEnvelope(envelope);
+      }
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      joinedRef.current = true;
+      setJoined(true);
+      setJoinConnecting(false);
+      setRoomState('connected');
+      setClockState('stale');
       setStatus(
         snapshot.agentConnected || roleRef.current === 'host'
           ? '已加入房间'
           : '已加入房间，等待电脑端上线',
       );
-      const sorted = [...(snapshot.envelopes || [])].sort((a, b) => a.seq - b.seq);
-      for (const envelope of sorted) {
-        await handleEnvelope(envelope);
-      }
+      pingClock();
+      applyPlayback(playbackRef.current);
       scheduleSeenBroadcast(500);
     });
 
     socket.on('room:msg', async (envelope) => {
+      if (socketRef.current !== socket || roomClosedRef.current) return;
       setEnvelopes((previous) => [...previous.slice(-499), envelope]);
       await handleEnvelope(envelope);
     });
 
     socket.on('presence:update', (nextParticipants) => {
+      if (socketRef.current !== socket || roomClosedRef.current) return;
       const list = Array.isArray(nextParticipants) ? nextParticipants : [];
       setParticipants(list);
       const viewers = new Map();
@@ -2971,13 +3022,32 @@ function Room({ roomId, account, onLogout }) {
     });
 
     socket.on('agent:status', (nextStatus) => {
+      if (socketRef.current !== socket || roomClosedRef.current) return;
       agentConnectedRef.current = Boolean(nextStatus?.connected);
       setAgentConnected(Boolean(nextStatus?.connected));
       const label = '电脑端';
       setStatus(nextStatus?.connected ? `${label}已连接` : `${label}已断开`);
     });
 
+    socket.on('room:reconnecting', () => {
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      setRoomState('reconnecting');
+      setClockState('stale');
+      setJoinConnecting(false);
+      setStatus('正在重连房间');
+    });
+
+    socket.on('room:recovered', () => {
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      setRoomState('connected');
+      setClockState('stale');
+      setStatus('房间连接已恢复');
+      pingClock();
+      applyPlayback(playbackRef.current);
+    });
+
     socket.on('room:closed', (payload) => {
+      if (socketRef.current !== socket) return;
       handleRoomClosed(
         payload?.reason === 'owner_closed'
           ? '房间已被房主销毁'
@@ -2988,11 +3058,21 @@ function Room({ roomId, account, onLogout }) {
     });
 
     socket.on('disconnect', () => {
-      if (roomClosedRef.current) return;
-      setStatus('与服务器断开，正在重连');
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      setClockState('stale');
+      if (joinedRef.current && socket.active !== false) {
+        setRoomState('reconnecting');
+        setStatus('正在重连房间');
+      } else if (!joinedRef.current) {
+        setRoomState('error');
+        setStatus('与服务器断开');
+      }
     });
 
     socket.on('connect_error', (err) => {
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      setClockState('stale');
+      setRoomState(joinedRef.current ? 'reconnecting' : 'error');
       setStatus(`连接失败：${err.message}`);
     });
   }
@@ -3331,8 +3411,12 @@ function Room({ roomId, account, onLogout }) {
   function handleRoomClosed(message = '房间已结束') {
     if (roomClosedRef.current) return;
     roomClosedRef.current = true;
+    joinedRef.current = false;
     setRoomClosed(true);
     setJoined(false);
+    setJoinConnecting(false);
+    setRoomState('closed');
+    setClockState('stale');
     setStatus(message);
     try {
       socketRef.current?.disconnect();
@@ -3953,6 +4037,13 @@ function Room({ roomId, account, onLogout }) {
               </button>
             </form>
 
+            {roomState === 'error' && toastMessage ? (
+              <p className="error" role="alert">
+                {toastMessage}
+                <button type="button" className="text-button" onClick={retryRoomConnection}>重试连接</button>
+              </p>
+            ) : null}
+
             {isPublicRoom ? (
               <p className="panel-note">
                 公开房间的内容不保密。服务器仍然只转发密文，但密钥由房间号推导，
@@ -3996,6 +4087,23 @@ function Room({ roomId, account, onLogout }) {
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const favoriteIds = favoriteIdSet(favorites);
   const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
+  const playbackState = localPlaybackState({
+    enabled: localPlaybackEnabled,
+    hasItem: Boolean(currentItem),
+    loading,
+    buffering,
+    autoplayBlocked,
+    mediaError,
+    paused: playback?.paused !== false,
+    videoPaused: videoRef.current?.paused !== false,
+    clockFresh: clockState === 'fresh',
+  });
+  const roomStatus = roomStateInfo(roomState);
+  const syncStatus = syncStateInfo({
+    roomState,
+    localState: playbackState,
+    sharedPaused: playback?.paused !== false,
+  });
   const senderName = (senderId) => {
     if (senderId === 'agent') return '电脑端';
     return participants.find((participant) => participant.clientId === senderId)?.name
@@ -4050,6 +4158,18 @@ function Room({ roomId, account, onLogout }) {
           </div>
         </div>
         <div className="topbar-right">
+          <span
+            className={`room-state ${roomStatus.tone}`}
+            title="房间连接状态，不代表所有成员都已同步"
+          >
+            <span className={`status-dot ${roomStatus.tone === 'ready' ? 'on' : roomStatus.tone === 'error' ? 'off' : 'pending'}`} />
+            <span>{roomStatus.label}</span>
+          </span>
+          {roomState === 'reconnecting' || roomState === 'error' ? (
+            <button type="button" className="text-button room-retry" onClick={retryRoomConnection} disabled={joinConnecting}>
+              {joinConnecting ? '重试中…' : '重试连接'}
+            </button>
+          ) : null}
           <span
             className="agent-state"
             title={agentConnected ? '电脑端解析端在线' : '电脑端解析端离线'}
@@ -4357,9 +4477,9 @@ function Room({ roomId, account, onLogout }) {
                     </span>
 
                     <div className="transport-group end">
-                      <span className="sync-state" title="播放进度已同步">
-                        <span className={`sync-dot ${playback?.paused ? 'paused' : 'playing'}`} />
-                        {playback?.paused ? '暂停' : isSoloRoom ? '播放中' : '同步'}
+                      <span className={`sync-state ${syncStatus.tone}`} title={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}>
+                        <span className={`sync-dot ${syncStatus.tone}`} />
+                        {syncStatus.label}
                       </span>
                       <button
                         type="button"
