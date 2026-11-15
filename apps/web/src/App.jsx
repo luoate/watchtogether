@@ -1266,7 +1266,7 @@ function Room({ roomId, account, onLogout }) {
   if (!userSeenRef.current) userSeenRef.current = loadUserSeen(user.id, roomId);
   const peerSeenRef = useRef(new Map());
   // Playback time accumulated on the current item; one full second marks it seen.
-  const watchProgressRef = useRef({ itemId: '', ms: 0, lastAt: 0, done: false });
+  const watchProgressRef = useRef({ itemId: '', ms: 0, lastAt: 0, lastPosition: 0, done: false });
   const seenBroadcastTimerRef = useRef(null);
   const presenceUsersRef = useRef(new Set());
   const feedRequestIdRef = useRef('');
@@ -1748,7 +1748,7 @@ function Room({ roomId, account, onLogout }) {
     setMediaError('');
     // Selecting an item is not watching it: only real playback counts, so a
     // new item always starts with an empty one-second counter.
-    watchProgressRef.current = { itemId: item.id, ms: 0, lastAt: 0, done: false };
+    watchProgressRef.current = { itemId: item.id, ms: 0, lastAt: 0, lastPosition: 0, done: false };
     const initial = {
       itemId: item.id,
       positionMs: 0,
@@ -1833,7 +1833,7 @@ function Room({ roomId, account, onLogout }) {
     if (!item) return;
     let state = watchProgressRef.current;
     if (state.itemId !== item.id) {
-      state = { itemId: item.id, ms: 0, lastAt: 0, done: false };
+      state = { itemId: item.id, ms: 0, lastAt: 0, lastPosition: 0, done: false };
       watchProgressRef.current = state;
     }
     if (state.done) return;
@@ -1842,10 +1842,16 @@ function Room({ roomId, account, onLogout }) {
       return;
     }
     const now = performance.now();
-    // Cap the gap so a throttled background tab cannot jump the counter by an
-    // arbitrary amount, and reset it whenever playback is not advancing.
-    if (state.lastAt) state.ms += Math.min(now - state.lastAt, 1000);
+    const position = video.currentTime;
+    // Count only time represented by actual media progress. This avoids
+    // counting a long stall, background-tab delay, or seek as watched time.
+    if (state.lastAt && position >= state.lastPosition) {
+      const elapsed = Math.min(now - state.lastAt, 1000);
+      const advanced = (position - state.lastPosition) * 1000;
+      state.ms += Math.min(elapsed, advanced);
+    }
     state.lastAt = now;
+    state.lastPosition = position;
     if (state.ms < 1000) return;
     state.done = true;
     if (rememberItems(userSeenRef.current, [item])) {
@@ -4020,6 +4026,7 @@ function Room({ roomId, account, onLogout }) {
                     onSeeking={() => {
                       bufferingRef.current = true;
                       setBuffering(true);
+                      watchProgressRef.current.lastAt = 0;
                     }}
                     onSeeked={() => {
                       bufferingRef.current = false;
