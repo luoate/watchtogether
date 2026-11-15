@@ -108,7 +108,10 @@ is a base64url 16,384-bit Bloom filter from `packages/shared/src/seen.js`.
 `feed:request` and `search:request` carry `userId`, `excludeIds` (up to 2,500),
 `excludeFilters` (up to 6 Bloom filters) and a random `shuffleSeed`; the
 extension applies them per account and room so the same viewer is not offered
-the same items twice and different viewers keep their own history.
+the same items twice and different viewers keep their own history. The
+extension itself keeps only pagination cursors, not a returned-item history, so
+an item that was queued but never played can be offered again after it leaves
+the queue.
 `SYNC_REQUEST` / `SYNC_STATE` exist in the shared protocol but are not sent yet.
 
 ## Computer resolver keys
@@ -196,7 +199,7 @@ which `background.js` imports; run
 editing them by hand, and never add arbitrary origins or pass a room key to a
 different API host. The current hosted origin is
 `https://watchtogether.flaredpond2.chatgpt.site`, and the manifest is at version
-0.6.1.
+0.6.2.
 
 X requests still run inside a logged-in `x.com` page on the paired computer. The
 extension reuses an existing x.com tab, opens one in the background

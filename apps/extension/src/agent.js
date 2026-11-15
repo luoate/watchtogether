@@ -11,20 +11,6 @@ const STATUS_KEY = 'wtAgentStatus';
 // their sequence and sender id by room so several can run at once.
 const LEGACY_SEQ_KEY = 'wtAgentSeq';
 const LEGACY_SENDER_KEY = 'wtAgentSenderId';
-const HISTORY_LIMIT = 1500;
-
-function mergeHistory(...histories) {
-  const ids = new Set();
-  const media = new Set();
-  for (const history of histories) {
-    for (const id of history?.ids || []) ids.add(id);
-    for (const key of history?.media || []) media.add(key);
-  }
-  return {
-    ids: [...ids].filter(Boolean).slice(-HISTORY_LIMIT),
-    media: [...media].slice(-HISTORY_LIMIT),
-  };
-}
 
 export function deriveAgentUrl(serverUrl) {
   const url = new URL(serverUrl);
@@ -349,9 +335,11 @@ export class RoomAgent {
   }
 
   async discoverForRoom(event, stream, fetchPage, seedId = '') {
-    // History is per user and per room: the same account should not be shown a
-    // video again across batches, while two accounts in one room each get
-    // their own cursor. Cross-room history travels in excludeIds/excludeFilters.
+    // Only the cursor is remembered between requests. The videos themselves
+    // are filtered by the web client's watched list and its current queue, so
+    // an item that was returned but never played can be offered again once it
+    // leaves the queue. Keeping a returned-id history here used to suppress
+    // it for the rest of the browser session even though nobody watched it.
     const userKey = /^[A-Za-z0-9_-]{1,80}$/.test(String(event.userId || ''))
       ? String(event.userId)
       : 'room';
@@ -369,21 +357,18 @@ export class RoomAgent {
     const result = await discover({
       fetchPage,
       convert: toFeedItem,
-      history: state,
       excludeIds,
       excludeFilters,
       seedId,
       cursor: explicitCursor || state.cursors?.[stream] || '',
       random,
     });
-    // Feed and search may now finish out of order. Re-read before writing and
-    // merge, so the request that finishes second does not drop the ids the other
-    // just learned (which would resurface the same videos).
+    // Feed and search may finish out of order. Re-read before writing so the
+    // request that finishes second keeps the other stream's cursor.
     const latest = (await chrome.storage.session.get(key))[key] || {};
-    const history = mergeHistory(state, latest, result.history);
     const cursors = { ...state.cursors, ...latest.cursors, [stream]: result.cursor };
     const boundedCursors = Object.fromEntries(Object.entries(cursors).slice(-50));
-    await chrome.storage.session.set({ [key]: { ...history, cursors: boundedCursors } });
+    await chrome.storage.session.set({ [key]: { cursors: boundedCursors } });
     return result;
   }
 

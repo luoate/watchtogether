@@ -1265,6 +1265,8 @@ function Room({ roomId, account, onLogout }) {
   const userSeenRef = useRef(null);
   if (!userSeenRef.current) userSeenRef.current = loadUserSeen(user.id, roomId);
   const peerSeenRef = useRef(new Map());
+  // Playback time accumulated on the current item; one full second marks it seen.
+  const watchProgressRef = useRef({ itemId: '', ms: 0, lastAt: 0, done: false });
   const seenBroadcastTimerRef = useRef(null);
   const presenceUsersRef = useRef(new Set());
   const feedRequestIdRef = useRef('');
@@ -1744,9 +1746,9 @@ function Room({ roomId, account, onLogout }) {
     setAutoplayBlocked(false);
     setSoundPrompt(false);
     setMediaError('');
-    if (rememberItems(userSeenRef.current, [item])) {
-      saveSeenHistory();
-    }
+    // Selecting an item is not watching it: only real playback counts, so a
+    // new item always starts with an empty one-second counter.
+    watchProgressRef.current = { itemId: item.id, ms: 0, lastAt: 0, done: false };
     const initial = {
       itemId: item.id,
       positionMs: 0,
@@ -1820,6 +1822,35 @@ function Room({ roomId, account, onLogout }) {
     persistUserSeen(user.id, userSeenRef.current);
     setSeenRevision((revision) => revision + 1);
     scheduleSeenBroadcast(1200);
+  }
+
+  // A video is "seen" only after one second of real playback. timeupdate fires
+  // while the element is playing, so a paused room, a seek or a stall does not
+  // count; an item that was queued but never watched stays eligible to be
+  // recommended again once it leaves the queue.
+  function notePlaybackProgress(video) {
+    const item = currentItemRef.current;
+    if (!item) return;
+    let state = watchProgressRef.current;
+    if (state.itemId !== item.id) {
+      state = { itemId: item.id, ms: 0, lastAt: 0, done: false };
+      watchProgressRef.current = state;
+    }
+    if (state.done) return;
+    if (video.paused || video.seeking || video.readyState < 2) {
+      state.lastAt = 0;
+      return;
+    }
+    const now = performance.now();
+    // Cap the gap so a throttled background tab cannot jump the counter by an
+    // arbitrary amount, and reset it whenever playback is not advancing.
+    if (state.lastAt) state.ms += Math.min(now - state.lastAt, 1000);
+    state.lastAt = now;
+    if (state.ms < 1000) return;
+    state.done = true;
+    if (rememberItems(userSeenRef.current, [item])) {
+      saveSeenHistory();
+    }
   }
 
   function requestFeed({
@@ -2392,12 +2423,8 @@ function Room({ roomId, account, onLogout }) {
       return;
     }
 
-    if ([MSG.ITEM, MSG.QUEUE_ADD, MSG.QUEUE_SET, MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) {
-      const incoming = event.type === MSG.ITEM ? [event.item] : (Array.isArray(event.items) ? event.items : []);
-      if (rememberItems(userSeenRef.current, incoming)) {
-        saveSeenHistory();
-      }
-    }
+    // Queueing an item is not watching it; notePlaybackProgress() records the
+    // seen keys once the item has actually played for a second.
 
     if (event.type === MSG.CHAT) {
       const text = String(event.text || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 500);
@@ -4040,6 +4067,7 @@ function Room({ roomId, account, onLogout }) {
                     onTimeUpdate={(event) => {
                       if (seekingRef.current) return;
                       const video = event.currentTarget;
+                      notePlaybackProgress(video);
                       setPositionMs(video.currentTime * 1000);
                       // A timeupdate proves that playback is progressing. A
                       // prior waiting event can outlive its matching playing
