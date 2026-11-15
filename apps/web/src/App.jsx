@@ -22,6 +22,8 @@ import {
 } from './computer-key.js';
 import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
+import { RoomDialog } from './RoomDialog.jsx';
+import { sendRoomEvent, queueAdmission, confirmationStillValid } from './interaction.js';
 import {
   cleanFavorites,
   favoriteIdSet,
@@ -1167,6 +1169,14 @@ function Room({ roomId, account, onLogout }) {
   );
   const [moreOpen, setMoreOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [dialogError, setDialogError] = useState('');
+  const [confirmation, setConfirmation] = useState(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [requestFeedback, setRequestFeedback] = useState(null);
+  const lastDiscoveryRef = useRef(null);
+  const feedTimeoutRef = useRef(null);
+  const actionBusyRef = useRef(false);
   const [controlsAwake, setControlsAwake] = useState(true);
   const [queue, setQueue] = useState([]);
   const [queueCursor, setQueueCursor] = useState(-1);
@@ -1572,9 +1582,8 @@ function Room({ roomId, account, onLogout }) {
   useEffect(() => {
     if (!bulkOpen && !drawerOpen) return undefined;
     function closeOnEscape(event) {
-      if (event.key !== 'Escape') return;
-      if (bulkOpen) setBulkOpen(false);
-      else setDrawerOpen(false);
+      if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+      setDrawerOpen(false);
     }
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
@@ -1859,12 +1868,13 @@ function Room({ roomId, account, onLogout }) {
     }
   }
 
-  function requestFeed({
+  async function requestFeed({
     reset = false,
     seedItem = null,
     insertAfterId = '',
     autoPlay = false,
   } = {}) {
+    if (!canRequestDiscovery()) return;
     if (!agentConnectedRef.current) {
       setStatus('电脑端扩展未连接，无法获取相关视频');
       return;
@@ -1910,7 +1920,9 @@ function Room({ roomId, account, onLogout }) {
     feedPendingRef.current = true;
     const requestId = randomId('f-');
     feedRequestIdRef.current = requestId;
-    sendEvent({
+    lastDiscoveryRef.current = { kind: 'feed', options: { seedItem: { ...feedSeedRef.current }, insertAfterId: feedInsertAfterRef.current, autoPlay: false } };
+    setRequestFeedback({ message: '等待电脑端返回相关视频…', retry: false });
+    const outcome = await sendEvent({
       type: MSG.FEED_REQUEST,
       requestId,
       seedId: feedSeedRef.current.id,
@@ -1920,15 +1932,23 @@ function Room({ roomId, account, onLogout }) {
       insertAfterId: feedInsertAfterRef.current,
       autoPlay: feedAutoPlayRef.current,
     });
+    if (feedRequestIdRef.current !== requestId) return;
+    if (!outcome.ok) {
+      clearFeedPending();
+      setRequestFeedback({ message: outcome.message, retry: true });
+      if (autoAdvanceRef.current) stopAtEnd();
+      return;
+    }
     setStatus(
       feedInsertAfterRef.current
         ? '正在找相似的视频，会插到当前视频后面'
         : '正在通过电脑端从 x.com 获取相关视频',
     );
-    setTimeout(() => {
+    clearTimeout(feedTimeoutRef.current);
+    feedTimeoutRef.current = setTimeout(() => {
       if (feedRequestIdRef.current !== requestId) return;
-      feedRequestIdRef.current = '';
-      feedPendingRef.current = false;
+      clearFeedPending();
+      setRequestFeedback({ message: '相关视频请求超时，可检查电脑端后重试', retry: true });
       if (autoAdvanceRef.current) {
         autoAdvanceRef.current = false;
         stopAtEnd();
@@ -1939,6 +1959,35 @@ function Room({ roomId, account, onLogout }) {
       );
     }, 45_000);
   }
+
+  function canRequestDiscovery() {
+    if (cipherRef.current && socketRef.current?.connected && !roomClosedRef.current) return true;
+    const message = '尚未连接房间，请恢复连接后重试';
+    setStatus(message);
+    setRequestFeedback({ message, retry: Boolean(lastDiscoveryRef.current) });
+    return false;
+  }
+
+  function clearFeedPending() {
+    clearTimeout(feedTimeoutRef.current);
+    feedTimeoutRef.current = null;
+    feedPendingRef.current = false;
+    feedRequestIdRef.current = '';
+  }
+
+  function retryDiscovery() {
+    const last = lastDiscoveryRef.current;
+    if (!last || feedPendingRef.current || searchPendingRef.current) return;
+    if (last.kind === 'search') requestSearch(last.options);
+    else requestFeed(last.options);
+  }
+
+  useEffect(() => () => {
+    clearTimeout(feedTimeoutRef.current);
+    clearTimeout(searchTimeoutRef.current);
+    feedRequestIdRef.current = '';
+    searchRequestIdRef.current = '';
+  }, []);
 
   function clearSearchPending() {
     if (searchTimeoutRef.current) {
@@ -1962,11 +2011,12 @@ function Room({ roomId, account, onLogout }) {
     requestFeed();
   }, [joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor, participants, searchBusy]);
 
-  function requestSearch({
+  async function requestSearch({
     query,
     autoPlay = false,
     insertAfterId = '',
   } = {}) {
+    if (!canRequestDiscovery()) return;
     const text = String(query || '')
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
       .trim()
@@ -1991,7 +2041,9 @@ function Room({ roomId, account, onLogout }) {
       : current?.id || '';
     const requestId = randomId('q-');
     searchRequestIdRef.current = requestId;
-    sendEvent({
+    lastDiscoveryRef.current = { kind: 'search', options: { query: text, autoPlay: false, insertAfterId: anchorId } };
+    setRequestFeedback({ message: `等待电脑端搜索“${text}”…`, retry: false });
+    const outcome = await sendEvent({
       type: MSG.SEARCH_REQUEST,
       requestId,
       query: text,
@@ -1999,6 +2051,12 @@ function Room({ roomId, account, onLogout }) {
       insertAfterId: anchorId,
       autoPlay: Boolean(autoPlay),
     });
+    if (searchRequestIdRef.current !== requestId) return;
+    if (!outcome.ok) {
+      clearSearchPending();
+      setRequestFeedback({ message: outcome.message, retry: true });
+      return;
+    }
     setStatus(`正在通过电脑端在 x.com 搜索“${text}”`);
     clearTimeout(searchTimeoutRef.current);
     searchTimeoutRef.current = setTimeout(() => {
@@ -2007,6 +2065,7 @@ function Room({ roomId, account, onLogout }) {
       searchPendingRef.current = false;
       searchRequestIdRef.current = '';
       setSearchBusy(false);
+      setRequestFeedback({ message: '搜索请求超时，可检查电脑端后重试', retry: true });
       setStatus(
         '电脑端 45 秒内没有返回搜索结果。请确认 Chrome 里已登录 x.com，'
         + '刷新该标签页后再试；扩展弹窗里有最近搜索错误。',
@@ -2108,42 +2167,71 @@ function Room({ roomId, account, onLogout }) {
       : '已从收藏移除，但浏览器本地存储不可写，刷新后可能恢复');
   }
 
-  function playFavorite(item) {
+  async function playFavorite(item) {
     if (!item) return;
-    const inQueue = queueRef.current.some((entry) => entry.id === item.id);
-    if (!inQueue && queueRef.current.length >= MAX_QUEUE_ITEMS) {
-      setStatus('队列已满，先清理一些再播放收藏');
+    if (queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'full') {
+      setStatus('队列已满，先清理一些再载入收藏');
       return;
     }
-    sendEvent({ type: MSG.QUEUE_ADD, items: [item], selectItemId: item.id });
-    setStatus(`正在载入收藏 @${item.handle || item.id}`);
+    const result = await sendEvent({ type: MSG.QUEUE_ADD, items: [item], selectItemId: item.id });
+    if (result.ok) setStatus(`已发送载入请求：@${item.handle || item.id}`);
   }
 
-  function queueFavorite(item) {
+  async function queueFavorite(item) {
     if (!item) return;
-    if (queueRef.current.length >= MAX_QUEUE_ITEMS
-      && !queueRef.current.some((entry) => entry.id === item.id)) {
-      setStatus('队列已满，先清理一些再加入收藏');
+    const admission = queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS);
+    if (admission !== 'ready') {
+      setStatus(admission === 'duplicate' ? '这个收藏已在队列中' : '队列已满，请先清理不需要的条目');
       return;
     }
-    sendEvent({ type: MSG.QUEUE_ADD, items: [item] });
-    setStatus(`已把收藏 @${item.handle || item.id} 加入队列`);
+    const result = await sendEvent({ type: MSG.QUEUE_ADD, items: [item] });
+    if (result.ok) setStatus(`已发送入队请求：@${item.handle || item.id}`);
   }
 
-  function useFavoritesAsQueue() {
-    if (!favorites.length) {
-      setStatus('还没有收藏的视频');
-      return;
-    }
+  function askQueueConfirmation(kind, itemId = '') {
+    const items = queueRef.current;
+    const currentId = currentItemRef.current?.id || '';
+    const pending = Math.max(0, items.length - queueCursorRef.current - 1);
+    const shared = isSoloRoom ? '' : '此操作会同步影响房间内所有观看者。';
+    const details = kind === 'replace'
+      ? { title: '用收藏替换队列？', message: `将用 ${favoriteQueueBatch(favorites, MAX_QUEUE_ITEMS).length} 条收藏替换当前 ${items.length} 条队列，载入第一条并暂停。${shared}` }
+      : kind === 'clear-pending'
+        ? { title: '清空待播视频？', message: `将删除当前视频后面的 ${pending} 条视频，当前播放不变。${shared}` }
+        : { title: '删除当前视频？', message: `将移除正在观看的视频，并切换到剩余队列中的视频；队列为空时停止。${shared}` };
+    setDialogError('');
+    setConfirmation({ kind, itemId, currentId, ids: items.map(item => item.id), ...details });
+  }
+
+  async function useFavoritesAsQueue(confirmed = false, validate = () => true) {
+    if (!favorites.length) { setStatus('还没有收藏的视频'); return; }
+    if (!confirmed && queueRef.current.length) { askQueueConfirmation('replace'); return; }
     const items = favoriteQueueBatch(favorites, MAX_QUEUE_ITEMS);
-    if (!items.length) {
-      setStatus('收藏体积太大，无法放进一条加密消息');
+    if (!items.length) { setStatus('收藏体积太大，无法放进一条加密消息'); return; }
+    const result = await sendEvent({ type: MSG.QUEUE_SET, items, selectItemId: items[0].id }, validate);
+    if (result.ok) setStatus(`已发送替换请求：${items.length} 条收藏${items.length < favorites.length ? '（受消息大小限制，仅使用部分收藏）' : ''}`);
+    return result;
+  }
+
+  async function confirmQueueAction() {
+    if (!confirmation || actionBusyRef.current) return;
+    if (!confirmationStillValid(confirmation, queueRef.current, currentItemRef.current?.id || '')) {
+      setConfirmation(null);
+      setStatus('队列已被更新，请检查后重新操作');
       return;
     }
-    sendEvent({ type: MSG.QUEUE_SET, items, selectItemId: items[0].id });
-    setStatus(items.length < favorites.length
-      ? `已把前 ${items.length} 条收藏设为队列（加密消息大小限制）`
-      : `已把 ${items.length} 条收藏设为队列`);
+    actionBusyRef.current = true;
+    setConfirmBusy(true);
+    try {
+      const validate = () => confirmationStillValid(confirmation, queueRef.current, currentItemRef.current?.id || '');
+      const result = confirmation.kind === 'replace'
+        ? await useFavoritesAsQueue(true, validate)
+        : await sendEvent({ type: MSG.QUEUE_EDIT, action: confirmation.kind === 'remove' ? 'remove' : 'clear-pending', itemId: confirmation.itemId }, validate);
+      if (result?.ok) setConfirmation(null);
+      else setDialogError(result?.message || '操作未发送，请重试');
+    } finally {
+      actionBusyRef.current = false;
+      setConfirmBusy(false);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2315,6 +2403,10 @@ function Room({ roomId, account, onLogout }) {
   }, [favorites, topics, libraryState, seenRevision]);
 
   function manageQueue(action, itemId = '') {
+    if (action === 'clear-pending' || (action === 'remove' && itemId === currentItemRef.current?.id)) {
+      askQueueConfirmation(action, itemId);
+      return;
+    }
     sendEvent({ type: MSG.QUEUE_EDIT, action, itemId });
   }
 
@@ -2525,9 +2617,9 @@ function Room({ roomId, account, onLogout }) {
       if (event.action === 'clear-pending') {
         for (const id of discoveryRequestsRef.current) ignoredDiscoveryRef.current.add(id);
         discoveryRequestsRef.current.clear();
-        feedPendingRef.current = false;
-        feedRequestIdRef.current = '';
+        clearFeedPending();
         clearSearchPending();
+        setRequestFeedback(null);
       }
       autoAdvanceRef.current = false;
       autoFeedSuppressedItemRef.current = currentId;
@@ -2617,8 +2709,8 @@ function Room({ roomId, account, onLogout }) {
         : '';
       const autoPlay = Boolean(event.autoPlay);
       if (isOwnRequest) {
-        feedPendingRef.current = false;
-        feedRequestIdRef.current = '';
+        clearFeedPending();
+        setRequestFeedback(null);
         if (typeof event.cursor === 'string') feedCursorRef.current = event.cursor;
       }
       const incoming = sanitizeItems(event.items);
@@ -2642,6 +2734,7 @@ function Room({ roomId, account, onLogout }) {
           return;
         }
         const rawCount = Number(event.rawCount);
+        setRequestFeedback({ message: '这批相关视频没有新内容，可再试一批或换关键词', retry: true });
         const detail = rawCount === 0
           ? 'X 返回 0 条相关视频'
           : '这批相关视频没有新内容，可能已在本房间出现或不可播放';
@@ -2711,12 +2804,13 @@ function Room({ roomId, account, onLogout }) {
       if (ignoredDiscoveryRef.current.has(event.requestId)) return;
       const isOwnRequest = !event.requestId
         || event.requestId === searchRequestIdRef.current;
-      if (isOwnRequest) clearSearchPending();
+      if (isOwnRequest) { clearSearchPending(); setRequestFeedback(null); }
       const incoming = sanitizeItems(event.items);
       const query = String(event.query || '').slice(0, MAX_SEARCH_QUERY);
       if (!incoming.length) {
         if (!isOwnRequest) return;
         const rawCount = Number(event.rawCount);
+        setRequestFeedback({ message: `“${query}”这批没有新视频，可换关键词或重试`, retry: true });
         setStatus(rawCount === 0
           ? `没有搜到“${query}”的视频。换个关键词，或确认 x.com 已登录`
           : `“${query}”这批没有新视频，已过滤本房间出现过的内容；可换个关键词再试`);
@@ -2774,10 +2868,11 @@ function Room({ roomId, account, onLogout }) {
     if (event.type === MSG.AGENT_ERROR) {
       const requestId = String(event.requestId || '');
       const isSearch = requestId && requestId === searchRequestIdRef.current;
+      const isFeed = !requestId || requestId === feedRequestIdRef.current;
+      if (!requestId || isSearch || isFeed) setRequestFeedback({ message: `电脑端解析失败：${String(event.message || 'unknown').slice(0, 300)}`, retry: true });
       if (!requestId || isSearch) clearSearchPending();
       if (!requestId || requestId === feedRequestIdRef.current) {
-        feedPendingRef.current = false;
-        feedRequestIdRef.current = '';
+        clearFeedPending();
       }
       if (autoAdvanceRef.current) stopAtEnd();
       setStatus(`电脑端解析失败：${String(event.message || 'unknown').slice(0, 300)}`);
@@ -2978,29 +3073,24 @@ function Room({ roomId, account, onLogout }) {
     };
   }, [joined, playback?.paused]);
 
-  function sendEvent(event) {
+  function sendEvent(event, validate = () => true) {
     const cipher = cipherRef.current;
     const socket = socketRef.current;
-    if (!cipher) {
-      setStatus('房间密钥尚未准备好');
-      return Promise.resolve();
-    }
-    if (!socket || !socket.connected) {
-      setStatus('尚未连接服务器');
-      return Promise.resolve();
-    }
-
-    sendChainRef.current = sendChainRef.current
-      .then(async () => {
+    const send = () => sendRoomEvent({
+      event, cipher, socket, validate,
+      isCurrent: () => socketRef.current === socket && cipherRef.current === cipher && !roomClosedRef.current,
+      seal: async () => {
         clientSeqRef.current += 1;
         sessionStorage.setItem('wt:clientSeq', String(clientSeqRef.current));
-        const envelope = await cipher.seal(clientIdRef.current, clientSeqRef.current, event);
-        socket.emit('room:msg', envelope);
-      })
-      .catch((err) => {
-        setStatus(`发送失败：${err.message}`);
-      });
-    return sendChainRef.current;
+        return cipher.seal(clientIdRef.current, clientSeqRef.current, event);
+      },
+    });
+    const result = sendChainRef.current.then(send, send).then(outcome => {
+      if (!outcome.ok) setStatus(outcome.message);
+      return outcome;
+    });
+    sendChainRef.current = result;
+    return result;
   }
 
   function broadcastPlayback(patch = {}) {
@@ -3423,26 +3513,33 @@ function Room({ roomId, account, onLogout }) {
     );
   }
 
-  function addLinksToQueue() {
+  async function addLinksToQueue() {
+    if (actionBusyRef.current) return;
     const ids = extractTweetIds(bulkLinks);
-    if (!ids.length) {
-      setStatus('没有识别到推文链接或 ID');
-      return;
+    if (!ids.length) { setDialogError('没有识别到推文链接或 ID，请检查输入'); return; }
+    if (!agentConnectedRef.current) { setDialogError('电脑端解析端不在线，请先连接扩展'); return; }
+    actionBusyRef.current = true;
+    setBulkBusy(true);
+    setDialogError('');
+    let sent = 0;
+    try {
+      for (const tweetIdValue of ids) {
+        const result = await sendEvent({ type: MSG.AGENT_FETCH, requestId: randomId('r-'), tweetId: tweetIdValue, mode: 'append' });
+        if (!result.ok) break;
+        sent++;
+      }
+      if (sent === ids.length) {
+        setBulkLinks('');
+        setBulkOpen(false);
+        setStatus(`已发送 ${sent} 条解析请求，成功解析后会加入队列`);
+      } else {
+        setBulkLinks(ids.slice(sent).join('\n'));
+        setDialogError(`已发送 ${sent} 条，其余请求未发出；输入已保留，可恢复连接后重试`);
+      }
+    } finally {
+      actionBusyRef.current = false;
+      setBulkBusy(false);
     }
-    if (!agentConnectedRef.current) {
-      setStatus('电脑端解析端不在线，请先让电脑端连接扩展');
-      return;
-    }
-    for (const tweetIdValue of ids) {
-      sendEvent({
-        type: MSG.AGENT_FETCH,
-        requestId: randomId('r-'),
-        tweetId: tweetIdValue,
-        mode: 'append',
-      });
-    }
-    setBulkLinks('');
-    setStatus(`已请求解析 ${ids.length} 条，解析成功的会依次加入队列`);
   }
 
   function sendChat(event) {
@@ -3606,6 +3703,7 @@ function Room({ roomId, account, onLogout }) {
 
   useEffect(() => {
     function onKeyDown(event) {
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
       const target = event.target;
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
@@ -4459,7 +4557,7 @@ function Room({ roomId, account, onLogout }) {
                   <div className="queue-manager">
                     <div className="queue-manager-toolbar">
                       <span className="meta">{isSoloRoom ? '修改会应用到本房间队列' : '修改会同步到房间所有设备'}</span>
-                      <button type="button" className="text-button" disabled={queueCursor <= 0} onClick={() => manageQueue('clear-played')}>清理已播</button>
+                      <button type="button" className="text-button" disabled={queueCursor <= 0} onClick={() => manageQueue('clear-played')}>清理前面的条目</button>
                       <button type="button" className="text-button" disabled={queueCursor >= queue.length - 1} onClick={() => manageQueue('clear-pending')}>清空待播</button>
                     </div>
                     <ol className="queue-manager-list">
@@ -4480,7 +4578,7 @@ function Room({ roomId, account, onLogout }) {
                               <Icon name="star" size={13} fill={favoriteIds.has(item.id) ? 'currentColor' : 'none'} />
                               {favoriteIds.has(item.id) ? '已收藏' : '收藏'}
                             </button>
-                            <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => manageQueue('next', item.id)}>下一条</button>
+                            <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => manageQueue('next', item.id)}>设为下一条</button>
                             <button type="button" className="text-button" disabled={index === 0} onClick={() => manageQueue('up', item.id)} aria-label={`上移第 ${index + 1} 条`}>上移</button>
                             <button type="button" className="text-button" disabled={index === queue.length - 1} onClick={() => manageQueue('down', item.id)} aria-label={`下移第 ${index + 1} 条`}>下移</button>
                             <button type="button" className="text-button queue-remove" onClick={() => manageQueue('remove', item.id)} aria-label={`删除第 ${index + 1} 条`}>删除</button>
@@ -4498,7 +4596,8 @@ function Room({ roomId, account, onLogout }) {
                         key={item.id}
                         className={`queue-chip ${index === queueCursor ? 'active' : ''}`}
                         onClick={() => queueJump(index)}
-                        title={item.text || item.id}
+                        title={`载入收藏（暂停等待播放）：${item.text || item.id}`}
+                        aria-label={`载入收藏 @${item.handle || item.id}`}
                       >
                         <span className="queue-index">{String(index + 1).padStart(2, '0')}</span>
                         <span className="queue-handle">@{item.handle || item.id}</span>
@@ -4664,6 +4763,10 @@ function Room({ roomId, account, onLogout }) {
             </button>
           </div>
 
+          {requestFeedback ? <div className="request-feedback" role="status">
+            <span>{requestFeedback.message}</span>
+            {requestFeedback.retry ? <button type="button" className="request-retry" onClick={retryDiscovery}>重试</button> : null}
+          </div> : null}
           <section className="panel" aria-labelledby="discover-title" hidden={sideTab !== 'discover'}>
             <div className="panel-head">
               <h2 id="discover-title">发现</h2>
@@ -4798,7 +4901,7 @@ function Room({ roomId, account, onLogout }) {
                   <button
                     type="button"
                     className="btn primary"
-                    onClick={useFavoritesAsQueue}
+                    onClick={() => useFavoritesAsQueue()}
                     title="用收藏替换房间队列，并从最新收藏开始"
                   >
                     <Icon name="star" size={15} />
@@ -4825,9 +4928,10 @@ function Room({ roomId, account, onLogout }) {
                           type="button"
                           className="text-button"
                           onClick={() => queueFavorite(item)}
+                          disabled={queue.some(entry => entry.id === item.id)}
                           title="加到这个房间队列的末尾"
                         >
-                          入队
+                          {queue.some(entry => entry.id === item.id) ? '已在队列' : '入队'}
                         </button>
                         <button
                           type="button"
@@ -5177,19 +5281,14 @@ function Room({ roomId, account, onLogout }) {
       ) : null}
 
       {bulkOpen ? (
-        <div className="modal-layer" role="dialog" aria-modal="true" aria-labelledby="bulk-title">
-          <button
-            type="button"
-            className="modal-scrim"
-            aria-label="关闭批量加入"
-            onClick={() => setBulkOpen(false)}
-          />
-          <section className="bulk-dialog">
+        <RoomDialog title="批量加入队列" onClose={() => { if (!bulkBusy) setBulkOpen(false); }}>
+          <section>
             <div className="panel-head">
               <h2 id="bulk-title">批量加入队列</h2>
               <button
                 type="button"
                 className="icon-button"
+                disabled={bulkBusy}
                 onClick={() => setBulkOpen(false)}
                 aria-label="关闭"
               >
@@ -5199,10 +5298,12 @@ function Room({ roomId, account, onLogout }) {
             <label className="field">
               <span>每行一条 X 链接，最多 {MAX_FEED_BATCH} 条</span>
               <textarea
+                data-initial-focus
                 className="input bulk-input"
                 rows={4}
                 value={bulkLinks}
-                onChange={(event) => setBulkLinks(event.target.value)}
+                disabled={bulkBusy}
+                onChange={(event) => { setDialogError(''); setBulkLinks(event.target.value); }}
                 placeholder={'https://x.com/...\nhttps://x.com/...'}
                 spellCheck={false}
               />
@@ -5210,25 +5311,33 @@ function Room({ roomId, account, onLogout }) {
             {agentConnected ? null : (
               <p className="panel-note">解析端离线，链接暂时无法解析；队列里已有的视频仍可播放。</p>
             )}
+            {dialogError ? <p className="error" role="alert">{dialogError}</p> : null}
             <div className="bulk-actions">
-              <button type="button" className="btn secondary" onClick={() => setBulkOpen(false)}>
+              <button type="button" className="btn secondary" disabled={bulkBusy} onClick={() => setBulkOpen(false)}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn primary"
-                onClick={() => {
-                  addLinksToQueue();
-                  setBulkOpen(false);
-                }}
-                disabled={!agentConnected || !bulkLinks.trim()}
+                onClick={addLinksToQueue}
+                disabled={bulkBusy || !agentConnected || !bulkLinks.trim()}
               >
-                解析并加入
+                {bulkBusy ? '正在发送…' : '解析并加入'}
               </button>
             </div>
           </section>
-        </div>
+        </RoomDialog>
       ) : null}
+      {confirmation ? <RoomDialog title={confirmation.title} onClose={() => { if (!confirmBusy) setConfirmation(null); }}>
+        <h2>{confirmation.title}</h2>
+        <p>{confirmation.message}</p>
+        {dialogError ? <p className="error" role="alert">{dialogError}</p> : null}
+        <p className="panel-note">确认前不会更改队列。若队列已变化，本次操作会取消。</p>
+        <div className="bulk-actions">
+          <button type="button" data-initial-focus className="btn secondary" disabled={confirmBusy} onClick={() => setConfirmation(null)}>取消</button>
+          <button type="button" className="btn danger" disabled={confirmBusy} onClick={confirmQueueAction}>{confirmBusy ? '正在发送…' : '确认操作'}</button>
+        </div>
+      </RoomDialog> : null}
 
       {toastMessage && !isFullscreen && !theater ? <FloatingToast message={toastMessage} /> : null}
     </div>

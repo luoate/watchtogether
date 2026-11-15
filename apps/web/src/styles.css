@@ -3125,7 +3125,8 @@ button:focus-visible {
   background: rgba(8, 7, 6, 0.62);
 }
 
-.bulk-dialog {
+.bulk-dialog,
+.confirm-dialog {
   position: relative;
   z-index: 1;
   display: flex;
@@ -3141,8 +3142,68 @@ button:focus-visible {
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.42);
 }
 
-.bulk-dialog .panel-head {
+dialog.bulk-dialog,
+dialog.confirm-dialog {
+  margin: auto;
+  color: var(--text);
+}
+
+dialog.bulk-dialog:not([open]),
+dialog.confirm-dialog:not([open]) {
+  display: none;
+}
+
+dialog.bulk-dialog::backdrop,
+dialog.confirm-dialog::backdrop {
+  background: rgba(8, 7, 6, 0.62);
+}
+
+.bulk-dialog .panel-head,
+.confirm-dialog .panel-head {
   margin-bottom: 0;
+}
+
+.confirm-dialog p {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.request-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 8px 0 0;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.request-retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--accent-strong);
+  font: inherit;
+}
+
+.request-retry:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.request-retry:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .bulk-input {
@@ -3512,5 +3573,97 @@ button:focus-visible {
 @media (max-height: 560px) and (pointer: coarse) {
   .video-frame {
     --max-video-h: min(calc(100dvh - 170px), 520px);
+  }
+}
+
+/* Keep real hit boxes (not overlapping pseudo-elements) at least 44px.
+   This comes after the compact portrait and landscape overrides above. */
+@media (pointer: coarse), (max-width: 600px) {
+  .transport-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .transport-group,
+  .transport-group.end {
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 4px;
+  }
+
+  .transport-group.end {
+    margin-left: auto;
+    justify-content: flex-end;
+  }
+
+  .transport .icon-button,
+  .transport .play-button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+
+  .transport .seek {
+    min-height: 44px;
+  }
+
+  .transport-extras {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+
+  .transport-extras .text-button,
+  .transport .menu-item,
+  .queue-actions button,
+  .queue-chip,
+  .queue-topics .topic-chip,
+  .queue-popover .menu-item,
+  .queue-manager-toolbar button,
+  .queue-manager-title,
+  .queue-manager-buttons button,
+  .confirm-dialog button:not(.modal-scrim),
+  .bulk-dialog .bulk-actions .btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .queue-head,
+  .queue-manager-row,
+  .bulk-actions {
+    flex-wrap: wrap;
+  }
+
+  .queue-actions,
+  .queue-manager-buttons {
+    max-width: 100%;
+    gap: 4px 10px;
+  }
+
+  .queue-manager-title {
+    flex-basis: 100%;
+  }
+
+  .queue-actions button,
+  .queue-manager-toolbar button,
+  .queue-manager-buttons button,
+  .bulk-actions .btn {
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .transport .icon-button:active:not(:disabled),
+  .transport .play-button:active,
+  .queue-actions .btn:active:not(:disabled),
+  .queue-manager-toolbar .btn:active:not(:disabled),
+  .queue-manager-buttons .btn:active:not(:disabled),
+  .queue-chip:active,
+  .queue-manager-title:active {
+    transform: none;
   }
 }
