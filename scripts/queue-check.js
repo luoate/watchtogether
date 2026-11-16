@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
-import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from '../apps/web/src/queue.js';
+import { autoFeedKey, editQueue, insertNext, insertQueue, moveToFront, selectQueueItem } from '../apps/web/src/queue.js';
 
 const item = (id) => ({ id, handle: id });
 const ids = (list) => list.map((entry) => entry.id);
@@ -12,6 +12,14 @@ assert.deepEqual(ids(jumped.items), ['skipped', 'target']);
 assert.equal(jumped.index, 1);
 assert.deepEqual(ids(selectQueueItem(['current', 'next'].map(item), 0, 'current').items), ['current', 'next']);
 console.log('[ok] advancing removes the played item while preserving skipped, unplayed items');
+
+const source = ['a', 'b', 'c', 'd'].map(item);
+assert.deepEqual(ids(moveToFront(source, 'd')), ['d', 'a', 'b', 'c']);
+assert.deepEqual(ids(moveToFront(source, 'b')), ['b', 'a', 'c', 'd']);
+assert.equal(moveToFront(source, 'a'), source);
+assert.equal(moveToFront(source, 'gone'), source);
+assert.deepEqual(ids(moveToFront([], 'a')), []);
+console.log('[ok] picked queue items move to the front with a stable remainder');
 
 const original = ['played', 'current', 'old-next', 'existing', 'tail'].map(item);
 const priority = insertNext(original, ['existing', 'new', 'current', 'new'].map(item), 'current');
@@ -69,6 +77,7 @@ result = insertQueue([item('a'), item('b')], [item('c'), item('d')], 'a');
 assert.deepEqual(ids(result.items), ['a', 'c', 'd', 'b']);
 assert.equal(result.added, 2);
 assert.equal(result.firstIndex, 1);
+assert.deepEqual(ids(result.accepted), ['c', 'd']);
 
 // A missing anchor falls back to the end instead of dropping the items.
 result = insertQueue([item('a')], [item('b')], 'gone');
@@ -85,11 +94,13 @@ result = insertQueue(full, [item('x')], 'f0');
 assert.equal(result.items, full);
 assert.equal(result.added, 0);
 assert.equal(result.firstIndex, -1);
+assert.deepEqual(result.accepted, []);
 
 // A queue with one free slot accepts only one of a larger batch.
 const almostFull = full.slice(0, MAX_QUEUE_ITEMS - 1);
 result = insertQueue(almostFull, [item('x'), item('y')], 'f0');
 assert.equal(result.added, 1);
+assert.deepEqual(ids(result.accepted), ['x']);
 assert.deepEqual(ids(result.items).slice(0, 3), ['f0', 'x', 'f1']);
 assert.equal(result.items.length, MAX_QUEUE_ITEMS);
 

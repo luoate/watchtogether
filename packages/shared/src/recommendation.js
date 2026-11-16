@@ -6,7 +6,10 @@
 import { mediaKey, seenKeysForItem } from './seen.js';
 
 export const RECOMMEND_MANUAL_LIMIT = 6;
-export const RECOMMEND_AUTO_LIMIT = 3;
+// The playback bar's explore shortcut asks for one explicit explore batch and
+// inserts it directly after the current video.
+export const RECOMMEND_EXPLORE_NEXT_LIMIT = 6;
+export const RECOMMEND_AUTO_LIMIT = 6;
 export const RECOMMEND_INITIAL_TOPICS = 3;
 export const RECOMMEND_INITIAL_PER_TOPIC = 3;
 export const RECOMMEND_INITIAL_LIMIT = RECOMMEND_INITIAL_TOPICS * RECOMMEND_INITIAL_PER_TOPIC;

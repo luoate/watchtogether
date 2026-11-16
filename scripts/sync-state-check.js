@@ -19,7 +19,8 @@ assert.equal(syncStateInfo({ roomState: 'reconnecting', localState: 'playing' })
 assert.equal(syncStateInfo({ roomState: 'connected', localState: 'playing', sharedPaused: false }).label, '本机已跟上');
 assert.equal(syncStateInfo({ roomState: 'connected', localState: 'clock-stale' }).label, '等待时钟');
 assert.equal(localPlaybackState({ hasItem: true, clockFresh: true, paused: false, videoPaused: false, advancing: false, drift: 0 }), 'uncertain');
-assert.equal(localPlaybackState({ hasItem: true, clockFresh: true, paused: false, videoPaused: false, advancing: true, drift: 2 }), 'catching');
+assert.equal(localPlaybackState({ hasItem: true, clockFresh: true, paused: false, videoPaused: false, advancing: true, drift: 2 }), 'playing');
+assert.equal(localPlaybackState({ hasItem: true, clockFresh: true, paused: false, videoPaused: false, advancing: true, drift: 3 }), 'catching');
 assert.equal(localPlaybackState({ hasItem: true, clockFresh: true, paused: true, videoPaused: true, drift: 0.1 }), 'paused');
 assert.equal(localPlaybackState({ hasItem: true, clockFresh: false, paused: true, videoPaused: true, drift: 0.1 }), 'clock-stale');
 console.log('sync state checks passed');

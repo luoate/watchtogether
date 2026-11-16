@@ -8,6 +8,7 @@ import {
   MSG,
   RECOMMEND_AUTO_LIMIT,
   RECOMMEND_BATCH_TTL_MS,
+  RECOMMEND_EXPLORE_NEXT_LIMIT,
   RECOMMEND_INITIAL_LIMIT,
   RECOMMEND_MANUAL_LIMIT,
   RECOMMEND_REQUEST_TTL_MS,
@@ -65,7 +66,7 @@ import {
   saveLibraryMeta,
   sealLibrary,
 } from './library-sync.js';
-import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
+import { autoFeedKey, editQueue, insertNext, insertQueue, moveToFront, selectQueueItem } from './queue.js';
 import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen, rememberItems } from './seen.js';
 import {
   acceptRecommendationAction,
@@ -82,7 +83,7 @@ import {
   saveRecommendationMemory,
 } from './recommendation-state.js';
 import { roomPositionMs } from './playback-clock.js';
-import { clockIsFresh, playbackCorrection } from './playback-sync.js';
+import { clockIsFresh, playbackCorrection, NOOP_DRIFT_MS, START_GRACE_MS } from './playback-sync.js';
 import { SYNC_PROTOCOL, RECOVERY_MS, READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, recoveryWins, freshStatus, eligiblePeers, readinessDecision, bufferedAhead, mediaReady, serialIngress } from './room-sync.js';
 import {
   peerPlaybackLabel,
@@ -1201,6 +1202,7 @@ function Room({ roomId, account, onLogout }) {
   const [confirmation, setConfirmation] = useState(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [requestFeedback, setRequestFeedback] = useState(null);
+  const [exploreNextBusy, setExploreNextBusy] = useState(false);
   const lastDiscoveryRef = useRef(null);
   const [recommendation, setRecommendation] = useState(() => createRecommendationState());
   const recommendationRef = useRef(recommendation);
@@ -1210,6 +1212,7 @@ function Room({ roomId, account, onLogout }) {
   const recommendExpiryRef = useRef(null);
   const recommendAutoRef = useRef(null);
   const recommendInitialRef = useRef(null);
+  const recommendQuickRef = useRef(null);
   const recommendAttemptsRef = useRef(new Set());
   const recommendOpsRef = useRef(new Set());
   const recommendExposureRef = useRef('');
@@ -1311,8 +1314,11 @@ function Room({ roomId, account, onLogout }) {
   const seekInputRef = useRef(null);
   const pointerActiveRef = useRef(false);
   const seekFallbackTimerRef = useRef(null);
-  const lastLocalSeekAtRef = useRef(0);
-  const lastLocalSeekAnchorRef = useRef(0);
+  // Our own latest playback anchor. A remote broadcast anchored clearly before
+  // it (a pre-seek or pre-pause position) must not yank the picture backwards.
+  const localAnchorRef = useRef({ at: 0, anchorServerMs: 0 });
+  // New items get a few seconds to settle before automatic repositioning.
+  const startGraceUntilRef = useRef(0);
   const queueRef = useRef([]);
   const queueCursorRef = useRef(-1);
   const autoFeedSuppressedItemRef = useRef('');
@@ -1540,6 +1546,8 @@ function Room({ roomId, account, onLogout }) {
     recommendPendingRef.current = '';
     recommendAutoRef.current = null;
     recommendInitialRef.current = null;
+    recommendQuickRef.current = null;
+    setExploreNextBusy(false);
     recommendAttemptsRef.current.clear();
     recommendOpsRef.current.clear();
     recommendExposureRef.current = '';
@@ -1755,6 +1763,9 @@ function Room({ roomId, account, onLogout }) {
     if (!localPlaybackEnabledRef.current) return false;
     const video = videoRef.current;
     if (!video) return false;
+    // play() on an ended element restarts it at 0. Only a deliberate click may
+    // do that; background sync must leave the last frame on screen.
+    if (video.ended && !userGesture) return false;
     if (userGesture) {
       video.muted = false;
       soundEnabledRef.current = true;
@@ -1838,6 +1849,9 @@ function Room({ roomId, account, onLogout }) {
     if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
     const video = videoRef.current;
     if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
+    // A late event from the previous <video> element can still arrive while the
+    // new source is loading; never apply the new item's timeline to it.
+    if (video.dataset.itemId !== next.itemId) return false;
     if (!next.paused && next.anchorServerMs > serverNow()) {
       video.pause();
       clearTimeout(futureStartRef.current);
@@ -1853,17 +1867,18 @@ function Room({ roomId, account, onLogout }) {
     const decision = playbackCorrection({ playback: next, now: serverNow(), currentTime: video.currentTime,
       duration: video.duration, ready: video.readyState >= (next.paused ? 1 : 3),
       blocked: seekingRef.current || video.seeking || bufferingRef.current,
-      clockFresh: fresh, sampled, force: force || followPendingRef.current }, correctionRef.current);
+      clockFresh: fresh, sampled, force: force || followPendingRef.current,
+      ended: video.ended, graceUntil: startGraceUntilRef.current }, correctionRef.current);
     correctionRef.current = decision.state;
     try {
       video.playbackRate = decision.rate;
       if (decision.action === 'seek') video.currentTime = decision.target;
-      if (decision.action === 'seek' || Math.abs(decision.delta) <= 0.4) followPendingRef.current = false;
+      if (decision.action === 'seek' || Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000) followPendingRef.current = false;
     } catch { /* Retry against the latest timeline on the next ready event/tick. */ }
     if (next.paused) {
       setAutoplayBlocked(false);
       setSoundPrompt(false);
-    } else if (video.paused && !autoplayBlockedRef.current && !seekingRef.current) {
+    } else if (video.paused && !video.ended && !autoplayBlockedRef.current && !seekingRef.current) {
       void playVideo();
     }
     if (debugVisibleRef.current) {
@@ -1878,7 +1893,7 @@ function Room({ roomId, account, onLogout }) {
         rtt: clockRttRef.current, buffering: bufferingRef.current });
     }
     sampleMedia();
-    return decision.action === 'seek' || (fresh && Math.abs(decision.delta) <= 0.4);
+    return decision.action === 'seek' || (fresh && Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000);
   }
 
   async function followRoom() {
@@ -1961,6 +1976,11 @@ function Room({ roomId, account, onLogout }) {
       updatedBy: options.updatedBy || clientIdRef.current,
     };
     playbackRef.current = initial;
+    // The element is still loading, and the clock may be mid-calibration; keep
+    // automatic corrections away for a few seconds so the opening frames do not
+    // jump back to 0.
+    startGraceUntilRef.current = serverNow() + 4000;
+    localAnchorRef.current = { at: Date.now(), anchorServerMs: initial.anchorServerMs };
     setPlayback(initial);
   }
 
@@ -2010,6 +2030,10 @@ function Room({ roomId, account, onLogout }) {
     }
     if (recommendAutoRef.current?.requestId === requestId) recommendAutoRef.current = null;
     if (recommendInitialRef.current?.requestId === requestId) recommendInitialRef.current = null;
+    if (recommendQuickRef.current?.requestId === requestId) {
+      recommendQuickRef.current = null;
+      setExploreNextBusy(false);
+    }
   }
 
   // Recommendation results go through the same item sanitizer as feed/search
@@ -2137,6 +2161,88 @@ function Room({ roomId, account, onLogout }) {
     return true;
   }
 
+  // Playback-bar shortcut: ask for one pure-explore batch and place it directly
+  // after the current video. The request never enters the shared candidate
+  // panel, so an in-flight manual batch stays untouched, and only the client
+  // that clicked inserts (everyone applies the resulting QUEUE_ADD in order).
+  function requestExploreNext() {
+    if (exploreNextBusy) return;
+    const current = currentItemRef.current;
+    if (!current) {
+      setStatus('先播放一条视频，才能把探索内容排到下一条');
+      return;
+    }
+    if (recommendPendingRef.current) {
+      setStatus('正在找推荐，请稍候');
+      return;
+    }
+    if (searchPendingRef.current) {
+      setStatus('正在搜索，等这批结果回来再探索');
+      return;
+    }
+    if (queueRef.current.length >= MAX_QUEUE_ITEMS) {
+      setStatus('队列已满，先清理一些再加入');
+      return;
+    }
+    if (!canRequestDiscovery()) return;
+    if (!agentConnectedRef.current) {
+      setStatus('电脑端扩展未连接，暂时不能探索入列');
+      return;
+    }
+
+    const seed = Math.floor(Math.random() * 0x7fffffff);
+    const sources = planRecommendationSources({
+      topics: [],
+      currentItem: null,
+      mode: 'explore',
+      seed,
+    });
+    const requestId = randomId('rc-');
+    const batchId = randomId('rb-');
+    const version = recommendClock().next();
+    const now = Date.now();
+    const request = {
+      type: MSG.RECOMMEND_REQUEST,
+      requestId,
+      batchId,
+      requester: clientIdRef.current,
+      version,
+      origin: 'quick',
+      mode: 'explore',
+      sources,
+      limit: RECOMMEND_EXPLORE_NEXT_LIMIT,
+      createdAt: now,
+      expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
+      batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+      userId: user.id,
+      ...recommendationRequestFields(seed),
+    };
+
+    recommendPendingRef.current = requestId;
+    recommendQuickRef.current = {
+      requestId,
+      batchId,
+      requester: clientIdRef.current,
+      afterItemId: current.id,
+    };
+    clearRecommendTimeout();
+    setExploreNextBusy(true);
+    setStatus(`正在找 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索内容，排到下一条…`);
+
+    void sendEvent(request).then((outcome) => {
+      if (recommendPendingRef.current !== requestId) return;
+      if (outcome.ok) return;
+      finishRecommendRequest(requestId);
+      setStatus(outcome.message);
+    });
+
+    recommendTimeoutRef.current = setTimeout(() => {
+      if (recommendPendingRef.current !== requestId) return;
+      finishRecommendRequest(requestId);
+      setStatus('探索推荐超时，请稍后重试或更新电脑端扩展');
+    }, RECOMMEND_REQUEST_TTL_MS + 5_000);
+  }
+
   // A freshly created room has no playback yet, so its first queue is built
   // from up to three saved keywords. The extension fetches a few videos for
   // each keyword; the initiating tab shuffles the combined batch and appends
@@ -2218,6 +2324,36 @@ function Room({ roomId, account, onLogout }) {
     if (!recommendationRequestIdValid(event.requestId) || !recommendationRequestIdValid(event.batchId)) return;
     recommendClock().observe(event.version);
 
+    const quick = recommendQuickRef.current;
+    if (quick && quick.requestId === event.requestId && quick.batchId === event.batchId) {
+      finishRecommendRequest(event.requestId);
+      if (replayingRef.current || quick.requester !== clientIdRef.current) return;
+      const current = currentItemRef.current;
+      if (!current) {
+        setStatus('当前没有播放中的视频，跳过这次探索入列');
+        return;
+      }
+      const items = sanitizeRecommendationItems(event.items, RECOMMEND_EXPLORE_NEXT_LIMIT)
+        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      const accepted = insertQueue(queueRef.current, items, current.id).accepted;
+      if (!accepted.length) {
+        setStatus('没有找到新的探索内容，稍后再试');
+        return;
+      }
+      // Insert after the current item, not at the tail, so the batch plays
+      // next. The playing element and its position are untouched.
+      void sendEvent({
+        type: MSG.QUEUE_ADD,
+        items: accepted,
+        afterItemId: current.id,
+      }).then((outcome) => {
+        setStatus(outcome.ok
+          ? `已把 ${accepted.length} 条探索内容排到下一条`
+          : outcome.message);
+      });
+      return;
+    }
+
     const initial = recommendInitialRef.current;
     if (initial && initial.requestId === event.requestId && initial.batchId === event.batchId) {
       finishRecommendRequest(event.requestId);
@@ -2293,6 +2429,40 @@ function Room({ roomId, account, onLogout }) {
   // of its own queue.
   function applyRecommendAction(event, { serverTime, senderId, quiet = false }) {
     const batchId = String(event.batchId || '');
+
+    if (event.action === 'accept-all') {
+      const candidates = sanitizeRecommendationItems(event.items, RECOMMEND_MANUAL_LIMIT)
+        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      if (!candidates.length) {
+        if (!quiet) setStatus('这些候选都已在队列里，或队列已满');
+        return;
+      }
+      const result = insertQueue(queueRef.current, candidates, '');
+      if (!result.added) {
+        if (!quiet) setStatus('队列已满，先清理一些再加入');
+        return;
+      }
+      let next = recommendationRef.current;
+      for (const item of result.accepted) {
+        next = acceptRecommendationAction(next, { batchId, itemId: item.id });
+      }
+      if (next !== recommendationRef.current) commitRecommendation(next);
+      const hadCurrent = Boolean(currentItemRef.current);
+      if (!hadCurrent) {
+        const index = result.items.findIndex(entry => entry.id === result.accepted[0].id);
+        showItem(result.items, index, {
+          paused: true,
+          anchorServerMs: serverTime,
+          updatedBy: senderId,
+        });
+      } else {
+        // Tail-only: the playing item, its cursor and its position never move.
+        commitQueue(result.items);
+      }
+      if (!quiet) setStatus(`已把 ${result.added} 条候选加入${hadCurrent ? '队尾' : '队列'}`);
+      return;
+    }
+
     const itemId = String(event.itemId || '');
     if (!itemId) return;
     const removeCandidate = () => {
@@ -2398,6 +2568,38 @@ function Room({ roomId, account, onLogout }) {
       // Both actions carry the item: accept needs it to queue, reject needs its
       // media key so every member records the same cooldown.
       item,
+    });
+    recommendOpsRef.current.add(event.opId);
+    if (recommendOpsRef.current.size > 200) {
+      recommendOpsRef.current.delete(recommendOpsRef.current.values().next().value);
+    }
+    applyRecommendAction(event, {
+      serverTime: serverNow(),
+      senderId: clientIdRef.current,
+    });
+    void sendEvent(event);
+  }
+
+  // One click adds every remaining candidate. Sending a single event keeps the
+  // shared batch and every viewer's queue identical without six round trips.
+  function acceptAllCandidates() {
+    const batchId = recommendationRef.current.batchId;
+    if (!batchId) return;
+    const candidates = sanitizeRecommendationItems(
+      recommendationRef.current.items,
+      RECOMMEND_MANUAL_LIMIT,
+    ).filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+    if (!candidates.length) {
+      setStatus('这批候选都已在队列里，或队列已满');
+      return;
+    }
+    const event = stampIntent({
+      type: MSG.RECOMMEND_ACTION,
+      action: 'accept-all',
+      opId: randomId('ro-'),
+      batchId,
+      placement: 'tail',
+      items: candidates,
     });
     recommendOpsRef.current.add(event.opId);
     if (recommendOpsRef.current.size > 200) {
@@ -2975,17 +3177,22 @@ function Room({ roomId, account, onLogout }) {
     const target = items[index];
     if (!target) return;
     const fromItemId = currentItemRef.current?.id || '';
-    const intent = stampIntent({ type: MSG.QUEUE_JUMP, fromItemId, toItemId: target.id, index, paused: Boolean(playbackRef.current?.paused ?? true) });
+    // Clicking the item that is already playing is a no-op; otherwise the
+    // selection would rebuild its playback record at 0s.
+    if (target.id === fromItemId) return;
+    // Move first, then select. The rest of the queue keeps its relative order,
+    // and showItem drops the previous current item just like next/prev do.
+    const moved = moveToFront(items, target.id);
+    const movedIndex = moved.findIndex(entry => entry.id === target.id);
+    const intent = stampIntent({ type: MSG.QUEUE_JUMP, fromItemId, toItemId: target.id, index, moveToFront: true, paused: Boolean(playbackRef.current?.paused ?? true) });
     // Switch locally before the encrypted round trip so the click feels direct.
     // The echoed QUEUE_JUMP is ignored by this client (fromItemId no longer
     // matches) but still moves every other viewer.
-    if (target.id !== fromItemId) {
-      showItem(items, index, {
-        paused: Boolean(playbackRef.current?.paused ?? true),
-        anchorServerMs: serverNow(),
-        updatedBy: clientIdRef.current,
-      });
-    }
+    showItem(moved, movedIndex, {
+      paused: Boolean(playbackRef.current?.paused ?? true),
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    });
     sendEvent(intent);
   }
 
@@ -3065,7 +3272,10 @@ function Room({ roomId, account, onLogout }) {
     if (event.type === MSG.QUEUE_ADD) {
       const incoming = sanitizeItems(event.items);
       if (!incoming.length) return;
-      const items = mergeQueue(queueRef.current, incoming);
+      const afterItemId = typeof event.afterItemId === 'string' ? event.afterItemId : '';
+      const items = afterItemId
+        ? insertQueue(queueRef.current, incoming, afterItemId).items
+        : mergeQueue(queueRef.current, incoming);
       let index = queueCursorRef.current;
       if (index < 0) index = 0;
       if (typeof event.selectItemId === 'string') {
@@ -3177,10 +3387,22 @@ function Room({ roomId, account, onLogout }) {
     if (event.type === MSG.QUEUE_JUMP) {
       const items = queueRef.current;
       const index = Number(event.index);
-      if (!Number.isInteger(index) || index < 0 || index >= items.length) return;
-      if (event.toItemId && items[index].id !== event.toItemId) return;
+      const move = event.moveToFront === true && typeof event.toItemId === 'string';
+      if (!move && (!Number.isInteger(index) || index < 0 || index >= items.length)) return;
+      if (move && event.toItemId === event.fromItemId) return;
+      const targetIndex = move
+        ? items.findIndex(entry => entry.id === event.toItemId)
+        : index;
+      if (targetIndex < 0) return;
+      if (event.toItemId && items[targetIndex].id !== event.toItemId) return;
       if (event.fromItemId && items[queueCursorRef.current]?.id !== event.fromItemId) return;
-      showItem(items, index, {
+      // New senders ask every client to move the picked item to the front
+      // before selecting it. Older senders keep the plain index jump.
+      const next = move ? moveToFront(items, event.toItemId) : items;
+      const nextIndex = move
+        ? next.findIndex(entry => entry.id === event.toItemId)
+        : targetIndex;
+      showItem(next, nextIndex, {
         paused: Boolean(event.paused),
         anchorServerMs: envelope.serverTime,
         updatedBy: envelope.senderId,
@@ -3249,15 +3471,13 @@ function Room({ roomId, account, onLogout }) {
       // an older broadcast can arrive after a newer local value and yank the
       // slider backwards. Local state already reflects what we sent.
       if (envelope.senderId === clientIdRef.current) return;
-      // Likewise, ignore remote playback that stopped being current before our
-      // latest local seek. This closes the race where the other device sends a
-      // pre-seek position while our seek is still in flight.
+      // Likewise, ignore remote playback anchored clearly before our own latest
+      // action (seek, pause, item change). This closes the race where the other
+      // device sends a pre-action position while ours is still in flight.
       if (seekingRef.current) return;
       const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
-      if (
-        Date.now() - lastLocalSeekAtRef.current < 2000
-        && anchorServerMs < lastLocalSeekAnchorRef.current - 100
-      ) {
+      const local = localAnchorRef.current;
+      if (Date.now() - local.at < 3000 && anchorServerMs < local.anchorServerMs - 1000) {
         return;
       }
       const next = {
@@ -3269,9 +3489,20 @@ function Room({ roomId, account, onLogout }) {
         rate: Math.min(2, Math.max(0.5, Number(event.rate) || 1)),
         updatedBy: event.updatedBy || envelope.senderId,
       };
+      // A pause broadcast delayed on the wire describes where playback was, not
+      // where it now is. Keep the pause but stay at the local frame instead of
+      // rewinding.
+      const video = videoRef.current;
+      const envelopeAge = serverNow() - (Number(envelope.serverTime) || serverNow());
+      if (next.paused && video && Number.isFinite(video.currentTime)
+        && envelopeAge > 2000 && video.currentTime > 0
+        && roomPositionMs(next, serverNow()) / 1000 < video.currentTime - 1.2) {
+        next.positionMs = Math.round(video.currentTime * 1000);
+        next.anchorServerMs = serverNow();
+      }
       playbackRef.current = next;
       setPlayback(next);
-      if (!replayingRef.current) applyPlayback(next);
+      if (!replayingRef.current) applyPlayback(next, { force: event.seek === true });
       return;
     }
 
@@ -3737,6 +3968,7 @@ function Room({ roomId, account, onLogout }) {
       ...patch,
     };
     playbackRef.current = next;
+    localAnchorRef.current = { at: Date.now(), anchorServerMs: next.anchorServerMs };
     setPlayback(next);
     applyPlayback(next);
     sendEvent({ type: MSG.PLAYBACK, ...next });
@@ -3754,11 +3986,12 @@ function Room({ roomId, account, onLogout }) {
       updatedBy: clientIdRef.current,
     };
     playbackRef.current = next;
-    lastLocalSeekAtRef.current = Date.now();
-    lastLocalSeekAnchorRef.current = next.anchorServerMs;
+    localAnchorRef.current = { at: Date.now(), anchorServerMs: next.anchorServerMs };
     setPlayback(next);
     setPositionMs(next.positionMs);
-    sendEvent({ type: MSG.PLAYBACK, ...next });
+    // An explicit seek is followed immediately by every viewer instead of
+    // waiting for the loose drift thresholds.
+    sendEvent({ type: MSG.PLAYBACK, ...next, seek: true });
   }
 
   async function togglePlay() {
@@ -4063,9 +4296,10 @@ function Room({ roomId, account, onLogout }) {
     };
   }, []);
 
-  function onLoadedMetadata() {
+  function onLoadedMetadata(event) {
     const video = videoRef.current;
     if (!video) return;
+    if (event?.currentTarget !== video || video.dataset.itemId !== currentItemRef.current?.id) return;
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       setVideoAspect(Math.min(3, Math.max(0.33, video.videoWidth / video.videoHeight)));
     }
@@ -4706,6 +4940,7 @@ function Room({ roomId, account, onLogout }) {
                   {localPlaybackEnabled ? <video
                     key={roomSyncRef.current.generation}
                     ref={videoRef}
+                    data-item-id={currentItem.id}
                     src={variant?.url || ''}
                     poster={currentItem.poster || undefined}
                     playsInline
@@ -4721,7 +4956,11 @@ function Room({ roomId, account, onLogout }) {
                       sampleMedia();
                       applyPlayback(playbackRef.current);
                     }}
-                    onPlaying={() => {
+                    onPlaying={(event) => {
+                      if (event.currentTarget.dataset.itemId !== currentItemRef.current?.id) return;
+                      // Restarting (or resuming) is not a sync problem; give the
+                      // opening frames the same quiet window as a fresh item.
+                      startGraceUntilRef.current = Math.max(startGraceUntilRef.current, serverNow() + START_GRACE_MS);
                       setLoading(false);
                       bufferingRef.current = false;
                       setBuffering(false);
@@ -4764,13 +5003,21 @@ function Room({ roomId, account, onLogout }) {
                       }
                     }}
                     onLoadedMetadata={onLoadedMetadata}
-                    onEnded={() => {
+                    onEnded={(event) => {
                       if (!localPlaybackEnabledRef.current) return;
                       if (seekingRef.current) return;
+                      const video = event.currentTarget;
                       const current = playbackRef.current;
-                      const video = videoRef.current;
                       if (!current || current.paused || !video) return;
-                      if (variant?.url && video.currentSrc && video.currentSrc !== variant.url) return;
+                      if (video.dataset.itemId !== currentItemRef.current?.id) return;
+                      // One elected viewer advances the room (or pauses it at the
+                      // end of the queue). The others hold the last frame and
+                      // follow that broadcast; racing everyone here is what made
+                      // the ending jump back to the start.
+                      const eligible = socketRef.current?.signalSupported
+                        ? eligiblePeers(participantsRef.current, peerStatusRef.current, serverNow()) : null;
+                      const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+                      if (eligible && eligible.length > 1 && eligible[0] !== self) return;
                       if (queueCursorRef.current + 1 < queueRef.current.length) {
                         queueNext(true);
                         return;
@@ -4998,6 +5245,19 @@ function Room({ roomId, account, onLogout }) {
                         aria-pressed={favoriteActive}
                       >
                         <Icon name="star" size={17} fill={favoriteActive ? 'currentColor' : 'none'} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`icon-button explore-next-button${exploreNextBusy ? ' active' : ''}`}
+                        onClick={requestExploreNext}
+                        disabled={!agentConnected || !currentItem || exploreNextBusy || queue.length >= MAX_QUEUE_ITEMS}
+                        title={exploreNextBusy
+                          ? '正在找探索内容…'
+                          : `把 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索视频排到下一条，不打断当前播放`}
+                        aria-label={`探索入列：把 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索视频排到下一条`}
+                        aria-busy={exploreNextBusy}
+                      >
+                        <Icon name="sparkles" size={17} />
                       </button>
                       <button
                         type="button"
@@ -5446,6 +5706,7 @@ function Room({ roomId, account, onLogout }) {
               queueIds={new Set(queue.map(item => item.id))}
               onRefresh={(mode) => requestRecommendation({ origin: 'manual', mode })}
               onAccept={(item, placement) => recommendCandidateAction(item, 'accept', placement)}
+              onAcceptAll={acceptAllCandidates}
               onReject={(item) => recommendCandidateAction(item, 'reject')}
               onToggleAuto={toggleAutoRefill}
             />

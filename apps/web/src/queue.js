@@ -12,6 +12,14 @@ export function selectQueueItem(items, index, previousId) {
   return { items: next, index: next.findIndex(entry => entry.id === item.id) };
 }
 
+// A picked item becomes the first entry; everything else keeps its relative
+// order. Already-first and unknown IDs leave the list untouched.
+export function moveToFront(items, itemId) {
+  const index = items.findIndex(item => item.id === itemId);
+  if (index <= 0) return items;
+  return [items[index], ...items.slice(0, index), ...items.slice(index + 1)];
+}
+
 // Only one participant refills the shared queue. Include the current item and
 // tail in the key so a failed/empty batch can be tried again on the next video,
 // while renders and playback position updates cannot repeat the same request.
@@ -30,14 +38,14 @@ export function insertQueue(current, incoming, afterId) {
     seen.add(item.id);
     fresh.push(item);
   }
-  if (!fresh.length) return { items: current, added: 0, firstIndex: -1 };
+  if (!fresh.length) return { items: current, added: 0, firstIndex: -1, accepted: [] };
   const room = Math.max(0, MAX_QUEUE_ITEMS - current.length);
   const accepted = fresh.slice(0, room);
-  if (!accepted.length) return { items: current, added: 0, firstIndex: -1 };
+  if (!accepted.length) return { items: current, added: 0, firstIndex: -1, accepted: [] };
   const found = afterId ? current.findIndex((item) => item.id === afterId) : -1;
   const at = found >= 0 ? found + 1 : current.length;
   const items = [...current.slice(0, at), ...accepted, ...current.slice(at)];
-  return { items, added: accepted.length, firstIndex: at };
+  return { items, added: accepted.length, firstIndex: at, accepted };
 }
 
 // Search results take priority, including results already elsewhere in the

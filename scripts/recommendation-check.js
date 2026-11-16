@@ -3,6 +3,7 @@ import { MSG } from '@wt/shared';
 import {
   RECOMMEND_AUTO_LIMIT,
   RECOMMEND_BATCH_TTL_MS,
+  RECOMMEND_EXPLORE_NEXT_LIMIT,
   RECOMMEND_EXPOSURE_TTL_MS,
   RECOMMEND_INITIAL_LIMIT,
   RECOMMEND_INITIAL_TOPICS,
@@ -78,6 +79,11 @@ const cold = planRecommendationSources({ topics: [], currentItem: null, mode: 'm
 assert.deepEqual(cold.map(source => source.kind), ['explore']);
 assert.equal(cold[0].queries.length, 2);
 assert.equal(cold[0].weight, 100);
+const quick = planRecommendationSources({ topics: [], currentItem: null, mode: 'explore', seed: 3 });
+assert.deepEqual(quick.map(source => source.kind), ['explore']);
+assert.equal(quick[0].weight, 100);
+assert(RECOMMEND_EXPLORE_NEXT_LIMIT >= 1 && RECOMMEND_EXPLORE_NEXT_LIMIT <= RECOMMEND_MANUAL_LIMIT);
+assert.equal(RECOMMEND_EXPLORE_NEXT_LIMIT, 6);
 assert.equal(planRecommendationSources({
   topics: ['cats'], currentItem: null, mode: 'explore', seed: 9,
 }).find(source => source.kind === 'explore').weight, 75);
@@ -146,6 +152,7 @@ assert.equal(recommendationKeys(vid('200001', 'shared-media'))[1], 'm:media:shar
 const auto = selectRecommendations([
   { kind: 'interest', topic: 'cats', weight: 100, items: many('4', 8) },
 ], { limit: RECOMMEND_AUTO_LIMIT, seed: 4 });
+assert.equal(RECOMMEND_AUTO_LIMIT, 6);
 assert.equal(auto.items.length, RECOMMEND_AUTO_LIMIT);
 assert(selectRecommendations([], { limit: 6 }).items.length === 0);
 assert(selectRecommendations([{ kind: 'bogus', items: many('5', 3) }], { limit: 3 }).items.length === 0);
@@ -272,6 +279,9 @@ assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept', pla
   ['queue', 'selection', 'playback']);
 assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept', placement: 'tail' }, 'x'), ['queue']);
 assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept', placement: 'tail' }, ''),
+  ['queue', 'selection', 'playback']);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept-all' }, 'x'), ['queue']);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept-all' }, ''),
   ['queue', 'selection', 'playback']);
 assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'reject' }, 'x'), []);
 assert.deepEqual(eventFields({ type: MSG.RECOMMEND_REQUEST }, 'x'), []);

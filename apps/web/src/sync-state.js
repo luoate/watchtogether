@@ -49,7 +49,7 @@ export function localPlaybackState({
   if (loading) return 'loading';
   if (buffering) return 'buffering';
   if (!clockFresh) return 'clock-stale';
-  if (seeking || Math.abs(drift) > 0.9) return 'catching';
+  if (seeking || Math.abs(drift) > 2.5) return 'catching';
   if (paused && videoPaused) return 'paused';
   if (videoPaused || !advancing || paused) return 'uncertain';
   return 'playing';

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Icon } from './icons.jsx';
-import { recommendationSourceLabel } from '@wt/shared';
+import { RECOMMEND_AUTO_LIMIT, recommendationSourceLabel } from '@wt/shared';
 
 // One shared candidate batch. Nothing here touches the queue or playback by
 // itself: every action is an explicit click and is broadcast to the room.
@@ -11,11 +11,13 @@ export function RecommendationPanel({
   queueIds,
   onRefresh,
   onAccept,
+  onAcceptAll,
   onReject,
   onToggleAuto,
 }) {
   const busy = state.status === 'loading';
   const items = Array.isArray(state.items) ? state.items : [];
+  const pending = items.filter(item => !queueIds.has(item.id));
   const failureNote = state.failures?.length
     ? `部分来源未返回：${state.failures.map(failure => failure.message).filter(Boolean).join('；')}`
     : '';
@@ -53,6 +55,17 @@ export function RecommendationPanel({
           >
             换口味
           </button>
+          <button
+            type="button"
+            className="text-button"
+            onClick={onAcceptAll}
+            disabled={!agentConnected || busy || !pending.length}
+            title={pending.length
+              ? `把 ${pending.length} 条尚未入列的候选一起加到队尾`
+              : '这批候选都已在队列里'}
+          >
+            全部入列
+          </button>
         </div>
       </div>
 
@@ -63,7 +76,7 @@ export function RecommendationPanel({
           disabled={!agentConnected}
           onChange={(event) => onToggleAuto(event.target.checked)}
         />
-        <span>快播完时自动补充 3 条到队尾</span>
+        <span>快播完时自动补充 {RECOMMEND_AUTO_LIMIT} 条到队尾</span>
       </label>
 
       <div className="recommend-status" role="status">

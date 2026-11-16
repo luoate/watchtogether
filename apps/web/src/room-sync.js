@@ -36,6 +36,11 @@ export function eventFields(event, currentItemId = '') {
       ? ['queue', 'selection', 'playback']
       : ['queue'];
   }
+  // Accepting the whole batch appends to the tail: only the queue changes while
+  // something is playing, and the first accepted item is selected when empty.
+  if (event.type === MSG.RECOMMEND_ACTION && event.action === 'accept-all') {
+    return currentItemId ? ['queue'] : ['queue', 'selection', 'playback'];
+  }
   return [];
 }
 export function generationOf(v) { return v ? `${v.counter}:${v.actor}` : ''; }

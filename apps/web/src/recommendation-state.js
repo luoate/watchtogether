@@ -152,10 +152,6 @@ export function acceptRecommendationSettings(state, event) {
   };
 }
 
-export function recommendationLimit(origin) {
-  return origin === 'auto' ? 3 : 6;
-}
-
 // ---------------------------------------------------------------------------
 // Session-scoped exposure/rejection memory
 // ---------------------------------------------------------------------------
