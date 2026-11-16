@@ -71,6 +71,44 @@ try {
 }
 assert(shortKeyRejected, 'short room key was accepted');
 
+// Both engines retain the exact history shape and enforce channel separation.
+async function rejects(task, message) {
+  let rejected = false;
+  try { await task(); } catch { rejected = true; }
+  assert(rejected, message);
+}
+for (const sealing of [webCrypto, fallback]) {
+  const history = await sealing.seal('legacy', 9, event);
+  assert(JSON.stringify(Object.keys(history)) === JSON.stringify([
+    'v', 'roomId', 'senderId', 'clientSeq', 'nonce', 'ciphertext',
+  ]), 'history wire format changed');
+  for (const slot of ['status', 'request', 'response']) {
+    const options = { channel: 'signal', slot, sessionId: 'session-a' };
+    const signal = await sealing.seal('signal-client', 10, event, options);
+    for (const opening of [webCrypto, fallback]) {
+      assert(JSON.stringify(await opening.open(history)) === JSON.stringify(event), 'history compatibility failed');
+      assert(JSON.stringify(await opening.open(signal, { channel: 'signal' })) === JSON.stringify(event), 'signal interoperability failed');
+      await rejects(() => opening.open(signal), 'default history open accepted a signal');
+      await rejects(() => opening.open(history, { channel: 'signal' }), 'signal open accepted history');
+      await rejects(() => opening.open({ ...history, ...options }, { channel: 'signal' }), 'history relabeled as signal accepted');
+      const stripped = { ...signal };
+      delete stripped.channel; delete stripped.slot; delete stripped.sessionId;
+      await rejects(() => opening.open(stripped), 'signal relabeled as history accepted');
+      for (const change of [
+        { slot: slot === 'status' ? 'request' : 'status' },
+        { sessionId: 'session-b' }, { sessionId: '' }, { slot: 'invalid' },
+        { channel: 'history' }, { senderId: 'other' }, { clientSeq: 11 },
+      ]) await rejects(() => opening.open({ ...signal, ...change }, { channel: 'signal' }), 'tampered signal metadata accepted');
+      await rejects(() => opening.open(signal, { ...options, sessionId: 'other' }), 'expected session mismatch accepted');
+      await rejects(() => opening.open(signal, { ...options, slot: 'invalid' }), 'expected slot mismatch accepted');
+    }
+  }
+  for (const options of [{ channel: 'signal' }, { channel: 'signal', slot: 'status', sessionId: '' }]) {
+    await rejects(() => sealing.seal('client', 1, event, options), 'invalid signal metadata sealed');
+  }
+}
+console.log('[ok] history compatibility and signal AAD/channel isolation across both engines');
+
 console.log('[ok] LAN fallback and Web Crypto produce interoperable envelopes');
 console.log('[ok] cross-room, tampered ciphertext, and short keys are rejected');
 

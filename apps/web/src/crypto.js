@@ -10,6 +10,8 @@
 import {
   b64urlDecode,
   b64urlEncode,
+  cipherAad,
+  cipherMetadata,
   createCipher as createWebCryptoCipher,
   randomBytes,
 } from '@wt/shared';
@@ -19,10 +21,6 @@ import { sha256 } from '@noble/hashes/sha2.js';
 
 const te = new TextEncoder();
 const td = new TextDecoder();
-
-function aad(roomId, senderId, clientSeq) {
-  return te.encode(`v1|${roomId}|${senderId}|${clientSeq}`);
-}
 
 export function hasWebCrypto() {
   return Boolean(globalThis.crypto?.subtle);
@@ -42,31 +40,35 @@ export function createNobleCipher(roomKeyB64, roomId) {
   );
 
   return {
-    async seal(senderId, clientSeq, event) {
+    async seal(senderId, clientSeq, event, options) {
+      const metadata = cipherMetadata(options);
+      const additionalData = cipherAad({ roomId, senderId, clientSeq, ...metadata }, options);
       const nonce = randomBytes(12);
       const plaintext = te.encode(JSON.stringify(event));
-      const ciphertext = gcm(aesKey, nonce, aad(roomId, senderId, clientSeq))
+      const ciphertext = gcm(aesKey, nonce, additionalData)
         .encrypt(plaintext);
       return {
         v: 1,
         roomId,
         senderId,
         clientSeq,
+        ...metadata,
         nonce: b64urlEncode(nonce),
         ciphertext: b64urlEncode(ciphertext),
       };
     },
 
-    async open(envelope) {
+    async open(envelope, options) {
       if (!envelope || envelope.v !== 1 || envelope.roomId !== roomId) {
         throw new Error('envelope room mismatch');
       }
       if (typeof envelope.senderId !== 'string' || !Number.isInteger(envelope.clientSeq)) {
         throw new Error('invalid envelope');
       }
+      const additionalData = cipherAad(envelope, options);
       const nonce = b64urlDecode(envelope.nonce);
       const ciphertext = b64urlDecode(envelope.ciphertext);
-      const plaintext = gcm(aesKey, nonce, aad(roomId, envelope.senderId, envelope.clientSeq))
+      const plaintext = gcm(aesKey, nonce, additionalData)
         .decrypt(ciphertext);
       return JSON.parse(td.decode(plaintext));
     },

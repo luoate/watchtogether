@@ -31,6 +31,10 @@ const AGENT_PORT = Number(process.env.AGENT_PORT || 8081);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const MAX_CIPHERTEXT_CHARS = Math.ceil(MAX_ENVELOPE_BYTES * 1.4) + 128;
+const SIGNAL_TTL_MS = 10_000;
+const SIGNAL_INTERVAL_MS = 250;
+const SIGNAL_SMALL_MAX_CHARS = 16_384;
+const SIGNAL_SLOTS = new Set(['status', 'request', 'response']);
 
 const rooms = new Map();
 const app = express();
@@ -83,6 +87,7 @@ function createRoom({ visibility = 'private', mode = '', name = '', ownerUserId 
     lastActive: Date.now(),
     seq: 0,
     envelopes: [],
+    signals: new Map(),
     participants: new Map(),
     agents: new Set(),
     agentTokens: new Set(),
@@ -218,8 +223,8 @@ function closeRoom(room, reason = 'owner_closed') {
   }, 100).unref?.();
 }
 
-function validateEnvelope(input, roomId) {
-  if (!input || typeof input !== 'object') return null;
+function validateEnvelope(input, roomId, signal = false) {
+  if (!input || typeof input !== 'object' || (!signal && input.channel === 'signal')) return null;
   if (input.v !== 1 || input.roomId !== roomId) return null;
   if (!isValidClientId(input.senderId)) return null;
   if (!Number.isInteger(input.clientSeq) || input.clientSeq < 0) return null;
@@ -237,6 +242,19 @@ function validateEnvelope(input, roomId) {
     nonce: input.nonce,
     ciphertext: input.ciphertext,
   };
+}
+
+function clearParticipantSignals(room, clientId) {
+  for (const [key, signal] of room.signals) {
+    if (signal.senderId === clientId) room.signals.delete(key);
+  }
+}
+
+function signalsOf(room) {
+  const now = Date.now();
+  // Keep expired sequence watermarks until the participant leaves so replay
+  // cannot revive a signal after its TTL.
+  return [...room.signals.values()].filter(signal => signal.expiresAt > now);
 }
 
 function appendEnvelope(room, envelope) {
@@ -550,6 +568,15 @@ io.on('connection', (socket) => {
       if (old) old.disconnect(true);
     }
 
+    // A socket can switch rooms; do not leave its previous signal identity live.
+    const previous = rooms.get(socket.data.roomId);
+    if (previous && previous.participants.get(socket.data.clientId)?.socketId === socket.id) {
+      previous.participants.delete(socket.data.clientId);
+      clearParticipantSignals(previous, socket.data.clientId);
+      socket.leave(previous.id);
+      io.to(previous.id).emit('presence:update', participantsOf(previous));
+    }
+    clearParticipantSignals(room, clientId);
     const participant = {
       clientId,
       sessionId: String(payload.sessionId || '').slice(0, 64),
@@ -564,12 +591,15 @@ io.on('connection', (socket) => {
     room.memberUserIds.add(user.id);
     socket.data.roomId = room.id;
     socket.data.clientId = clientId;
+    socket.data.sessionId = participant.sessionId;
     socket.join(room.id);
     room.lastActive = Date.now();
 
     socket.emit('room:snapshot', {
       roomId: room.id,
       envelopes: room.envelopes,
+      signalSupported: true,
+      signals: signalsOf(room),
       participants: participantsOf(room),
       capacity: ROOM_CAPACITY,
       mode: room.mode,
@@ -578,6 +608,31 @@ io.on('connection', (socket) => {
       serverTime: Date.now(),
     });
     io.to(room.id).emit('presence:update', participantsOf(room));
+    return reply({ ok: true });
+  });
+
+  socket.on('room:signal', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    const room = rooms.get(socket.data.roomId);
+    const participant = room?.participants.get(socket.data.clientId);
+    if (!room || !isRoomLive(room) || participant?.socketId !== socket.id
+      || participant.sessionId !== socket.data.sessionId) return reply({ ok: false, error: 'not_in_room' });
+    const envelope = validateEnvelope(payload, room.id, true);
+    if (!envelope || payload.channel !== 'signal' || !SIGNAL_SLOTS.has(payload.slot)
+      || typeof payload.sessionId !== 'string' || !payload.sessionId || payload.sessionId !== socket.data.sessionId
+      || payload.senderId !== socket.data.clientId || !Number.isSafeInteger(payload.clientSeq)
+      || (payload.slot !== 'response' && payload.ciphertext.length > SIGNAL_SMALL_MAX_CHARS)) {
+      return reply({ ok: false, error: 'bad_signal' });
+    }
+    const key = `${socket.id}:${payload.slot}`;
+    const previous = room.signals.get(key);
+    if (previous && payload.clientSeq <= previous.clientSeq) return reply({ ok: true });
+    const now = Date.now();
+    if (previous && now - previous.serverTime < SIGNAL_INTERVAL_MS) return reply({ ok: false, error: 'signal_rate_limited' });
+    const stored = { ...envelope, channel: 'signal', slot: payload.slot, sessionId: payload.sessionId,
+      serverTime: now, expiresAt: now + SIGNAL_TTL_MS };
+    room.signals.set(key, stored);
+    io.to(room.id).emit('room:signal', stored);
     return reply({ ok: true });
   });
 
@@ -626,6 +681,7 @@ io.on('connection', (socket) => {
     const participant = room.participants.get(socket.data.clientId);
     if (participant && participant.socketId === socket.id) {
       room.participants.delete(socket.data.clientId);
+      clearParticipantSignals(room, socket.data.clientId);
       io.to(room.id).emit('presence:update', participantsOf(room));
     }
     if (viewerCount(room) === 0) room.lastActive = Date.now();

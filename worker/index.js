@@ -4,6 +4,10 @@ import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES
 import { LIBRARY_BODY_MAX_BYTES, cleanLibraryPayload, isLibraryKind } from '../packages/shared/src/library.js';
 
 const LEASE_MS = 90_000;
+const SIGNAL_TTL_MS = 10_000;
+const SIGNAL_INTERVAL_MS = 250;
+const SIGNAL_SMALL_MAX_CHARS = 16_384;
+const SIGNAL_SLOTS = new Set(['status', 'request', 'response']);
 const ROOM_IDLE_MS = 30 * 60_000;
 const ROOM_PRUNE_INTERVAL_MS = 60_000;
 const COMPUTER_ONLINE_MS = 60_000;
@@ -87,8 +91,8 @@ async function body(request, maxBytes = 128 * 1024) {
 // Mirrors sealLibrary() in apps/web/src/library-sync.js. The Worker never
 // inspects the ciphertext; shared validation only enforces the envelope shape.
 
-export function validateEnvelope(input, roomId, senderId) {
-  if (!input || input.v !== 1 || input.roomId !== roomId || input.senderId !== senderId || !isValidClientId(senderId)
+export function validateEnvelope(input, roomId, senderId, signal = false) {
+  if (!input || (!signal && input.channel === 'signal') || input.v !== 1 || input.roomId !== roomId || input.senderId !== senderId || !isValidClientId(senderId)
     || !Number.isSafeInteger(input.clientSeq) || input.clientSeq < 0
     || typeof input.nonce !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(input.nonce)
     || typeof input.ciphertext !== 'string' || input.ciphertext.length < 16
@@ -169,15 +173,28 @@ const touchComputer = (db, now = Date.now()) => run(
 
 async function state(db, room, after = 0) {
   const cutoff = Date.now() - LEASE_MS;
-  const [people, agents, envelopes] = await db.batch([
+  const [people, agents, envelopes, signals] = await db.batch([
+    // Cleanup is scoped to this room, never a global scan on polling traffic.
+    // Expired payloads retain their watermark until their session expires.
+
     statement(db, "SELECT client_id AS clientId, session_id AS sessionId, name, user_id AS userId, username, is_computer AS isComputer, joined_at AS joinedAt FROM sessions WHERE room_id = ? AND kind = 'web' AND last_seen > ? ORDER BY joined_at", room.id, cutoff),
     statement(db, "SELECT COUNT(*) AS count FROM sessions WHERE room_id = ? AND kind = 'agent' AND last_seen > ?", room.id, cutoff),
     statement(db, 'SELECT seq, sender_id AS senderId, client_seq AS clientSeq, nonce, ciphertext, server_time AS serverTime FROM (SELECT * FROM envelopes WHERE room_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq', room.id, after, ENVELOPE_LOG_LIMIT),
+    statement(db, `SELECT s.client_id AS senderId, s.session_id AS sessionId, g.slot, g.client_seq AS clientSeq,
+      g.nonce, g.ciphertext, g.server_time AS serverTime, g.expires_at AS expiresAt
+      FROM room_signals g JOIN sessions s ON s.token_hash = g.token_hash
+      WHERE s.room_id = ? AND s.kind = 'web' AND s.last_seen > ? AND g.expires_at > ?`, room.id, cutoff, Date.now()),
+    statement(db, `UPDATE room_signals SET ciphertext = '', nonce = '' WHERE expires_at <= ? AND ciphertext <> ''
+      AND token_hash IN (SELECT token_hash FROM sessions WHERE room_id = ?)`, Date.now(), room.id),
+    statement(db, `DELETE FROM room_signals WHERE token_hash IN
+      (SELECT token_hash FROM sessions WHERE room_id = ? AND last_seen <= ?)`, room.id, cutoff),
   ]);
   return {
     roomId: room.id, participants: people.results.map(p => ({ ...p, isComputer: Boolean(p.isComputer) })), capacity: ROOM_CAPACITY,
     agentConnected: agents.results[0].count > 0, serverTime: Date.now(),
     envelopes: envelopes.results.map(e => ({ v: 1, roomId: room.id, ...e })),
+    signalSupported: true,
+    signals: signals.results.map(e => ({ v: 1, channel: 'signal', roomId: room.id, ...e })),
   };
 }
 
@@ -423,7 +440,7 @@ export async function api(request, env) {
       ? AS capacity FROM rooms r WHERE r.visibility = 'public' AND r.last_active > ? ORDER BY participants DESC, lastActive DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, ROOM_CAPACITY, now - ROOM_IDLE_MS);
     return json({ rooms: rooms.map(room => ({ ...room, agentConnected: Boolean(room.agentConnected) })) });
   }
-  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|activity|agent-token|computer-key|computer-join|leave))?$/.exec(path);
+  const match = /^\/api\/rooms\/([A-Z0-9]{6})(?:\/(join|poll|messages|signals|activity|agent-token|computer-key|computer-join|leave))?$/.exec(path);
   if (!match) fail('not_found', 404);
   const [, id, action] = match;
   const room = await roomFor(db, id);
@@ -541,6 +558,32 @@ export async function api(request, env) {
     }
     return json({ serverTime: now });
   }
+  if (action === 'signals' && request.method === 'POST') {
+    if (session.kind !== 'web') fail('web_only', 403);
+    const e = validateEnvelope(await body(request), id, session.client_id, true);
+    if (e.channel !== 'signal' || !SIGNAL_SLOTS.has(e.slot)
+      || typeof e.sessionId !== 'string' || !e.sessionId || e.sessionId !== session.session_id
+      || (e.slot !== 'response' && e.ciphertext.length > SIGNAL_SMALL_MAX_CHARS)) fail('bad_signal');
+    const now = Date.now();
+    // The WHERE on the upsert is the concurrency boundary: old sequences and
+    // bursts never refresh TTL. Slots have independent rate limits.
+    const result = await run(db, `INSERT INTO room_signals
+      (token_hash, slot, client_seq, nonce, ciphertext, server_time, expires_at)
+      SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS(SELECT 1 FROM sessions
+        WHERE token_hash = ? AND room_id = ? AND kind = 'web' AND client_id = ? AND session_id = ? AND last_seen > ?)
+      ON CONFLICT(token_hash, slot) DO UPDATE SET client_seq = excluded.client_seq,
+        nonce = excluded.nonce, ciphertext = excluded.ciphertext,
+        server_time = excluded.server_time, expires_at = excluded.expires_at
+      WHERE excluded.client_seq > room_signals.client_seq AND excluded.server_time - room_signals.server_time >= ?`,
+    session.token_hash, e.slot, e.clientSeq, e.nonce, e.ciphertext, now, now + SIGNAL_TTL_MS,
+    session.token_hash, id, e.senderId, e.sessionId, now - LEASE_MS, SIGNAL_INTERVAL_MS);
+    if (!result.meta.changes) {
+      const previous = await first(db, 'SELECT client_seq FROM room_signals WHERE token_hash = ? AND slot = ?', session.token_hash, e.slot);
+      if (!previous) fail('session_expired', 401);
+      if (e.clientSeq > previous.client_seq) fail('signal_rate_limited', 429);
+    }
+    return json({ ok: true });
+  }
   if (action === 'messages' && request.method === 'POST') {
     const e = validateEnvelope(await body(request), id, session.client_id);
     const now = Date.now();
@@ -565,6 +608,7 @@ export async function api(request, env) {
   }
   if (action === 'leave' && request.method === 'POST') {
     const now = Date.now();
+    await run(db, 'DELETE FROM room_signals WHERE token_hash = ?', session.token_hash);
     await run(db, 'UPDATE sessions SET last_seen = ? WHERE token_hash = ?', now - LEASE_MS - 1, session.token_hash);
     const people = await first(db, "SELECT COUNT(*) AS count FROM sessions WHERE room_id = ? AND kind = 'web' AND is_computer = 0 AND last_seen > ?", id, now - LEASE_MS);
     if (!Number(people?.count)) await run(db, 'UPDATE rooms SET last_active = ? WHERE id = ?', now, id);

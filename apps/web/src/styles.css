@@ -1611,6 +1611,17 @@ textarea.input {
 .transport-group.end {
   justify-self: end;
   gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.transport-group.end > .btn {
+  min-height: 44px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.pending { animation: none; }
 }
 
 .timecode {

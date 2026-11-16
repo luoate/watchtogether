@@ -85,7 +85,7 @@ try {
   assert.equal((await request('/api/rooms/public')).data.rooms[0].participants, 3);
   const takeover = await join('client-1', viewer.token);
   assert.equal((await request(`${prefix}/poll`, null, one.data.token)).status, 401);
-  const token = takeover.data.token;
+  let token = takeover.data.token;
   assert.equal((await request(`${prefix}/poll`)).status, 401);
   const envelope = { v: 1, roomId: id, senderId: 'client-1', clientSeq: 1, nonce: 'abcdefgh', ciphertext: 'abcdefghijklmnop' };
   assert.equal((await request(`${prefix}/messages`, { ...envelope, senderId: 'client-2' }, token)).status, 400);
@@ -95,6 +95,45 @@ try {
   const messages = (await request(`${prefix}/poll`, null, two.data.token)).data.envelopes;
   assert.equal(messages.length, 1);
   assert.equal((await request(`${prefix}/poll?after=${messages[0].seq}`, null, token)).data.envelopes.length, 0);
+  // Exercise the actual signal HTTP route and SQL, not a transport mock.
+  assert.equal(takeover.data.signalSupported, true);
+  const signal = { ...envelope, channel: 'signal', slot: 'status', sessionId: 'test', clientSeq: 7 };
+  const historyBefore = db.sqlite.prepare('SELECT * FROM envelopes').all();
+  const activeBefore = db.sqlite.prepare('SELECT last_active FROM rooms WHERE id = ?').get(id).last_active;
+  const seenBefore = db.sqlite.prepare('SELECT last_seen FROM sessions WHERE client_id = ?').get('client-1').last_seen;
+  assert.equal((await request(`${prefix}/signals`, signal)).status, 401);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, senderId: 'client-2' }, token)).status, 400);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, sessionId: 'spoof' }, token)).status, 400);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, slot: 'other' }, token)).status, 400);
+  assert.equal((await request(`${prefix}/messages`, signal, token)).status, 400);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, ciphertext: 'A'.repeat(16_385) }, token)).status, 400);
+  assert.equal((await request(`${prefix}/signals`, signal, token)).status, 200);
+  const firstSignal = (await request(`${prefix}/poll`, null, two.data.token)).data.signals[0];
+  assert.equal(firstSignal.sessionId, 'test');
+  assert.equal(firstSignal.expiresAt - firstSignal.serverTime, 10_000);
+  assert.equal(firstSignal.seq, undefined);
+  assert.equal((await request(`${prefix}/signals`, signal, token)).status, 200);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, clientSeq: 8 }, token)).status, 429);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, slot: 'request' }, token)).status, 200);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, slot: 'response', ciphertext: 'A'.repeat(20_000) }, token)).status, 200);
+  const saved = db.sqlite.prepare("SELECT * FROM room_signals WHERE slot = 'status'").get();
+  assert.equal(saved.expires_at, firstSignal.expiresAt);
+  db.sqlite.prepare("UPDATE room_signals SET expires_at = ?, server_time = ? WHERE slot = 'status'").run(Date.now() - 1, Date.now() - 10_001);
+  assert.equal((await request(`${prefix}/signals`, signal, token)).status, 200);
+  assert.equal((await request(`${prefix}/poll`, null, two.data.token)).data.signals.some(s => s.slot === 'status'), false);
+  assert.equal(db.sqlite.prepare('SELECT last_active FROM rooms WHERE id = ?').get(id).last_active, activeBefore);
+  assert.equal(db.sqlite.prepare('SELECT last_seen FROM sessions WHERE client_id = ?').get('client-1').last_seen, seenBefore);
+  assert.deepEqual(db.sqlite.prepare('SELECT * FROM envelopes').all(), historyBefore);
+  const replacement = await join('client-1', viewer.token);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, clientSeq: 100 }, token)).status, 401);
+  assert.equal((await request(`${prefix}/poll`, null, two.data.token)).data.signals.length, 0);
+  assert.equal((await request(`${prefix}/signals`, signal, replacement.data.token)).status, 200);
+  await request(`${prefix}/leave`, {}, replacement.data.token);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM room_signals').get().n, 0);
+  console.log('[ok] Signal route: session identity, spoof rejection, slot limits, rate/sequence/TTL, takeover/leave, unchanged history and idle lease');
+  // Restore the original test's active page credential.
+  const restored = await join('client-1', viewer.token);
+  token = restored.data.token;
   assert.equal((await request(`${prefix}/join`, { kind: 'agent', clientId: 'agent-1', roomToken: 'bad' })).status, 403);
   // A viewer's page session cannot pair the resolver.
   assert.equal((await request(`${prefix}/agent-token`, {}, token)).status, 403);
@@ -105,6 +144,8 @@ try {
   const grant = (await request(`${prefix}/agent-token`, {}, computerPage.data.token)).data.token;
   const agent = await request(`${prefix}/join`, { kind: 'agent', clientId: 'agent-1', roomToken: grant });
   assert.equal(agent.status, 200);
+  assert.equal((await request(`${prefix}/signals`, { ...signal, senderId: 'agent-1' }, agent.data.token)).status, 403);
+  assert.equal((await request(`${prefix}/messages`, { ...signal, senderId: 'agent-1' }, agent.data.token)).status, 400);
   assert.equal((await request(`${prefix}/poll`, null, token)).data.agentConnected, true);
   db.sqlite.prepare('UPDATE sessions SET last_seen = ? WHERE kind = ?').run(Date.now() - 100_000, 'agent');
   assert.equal((await request(`${prefix}/poll`, null, token)).data.agentConnected, false);

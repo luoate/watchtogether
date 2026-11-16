@@ -56,7 +56,10 @@ import {
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
 import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen, rememberItems } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
+import { clockIsFresh, playbackCorrection } from './playback-sync.js';
+import { SYNC_PROTOCOL, RECOVERY_MS, READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, recoveryWins, freshStatus, eligiblePeers, readinessDecision, bufferedAhead, mediaReady, serialIngress } from './room-sync.js';
 import {
+  peerPlaybackLabel,
   localPlaybackLabel,
   localPlaybackState,
   roomStateInfo,
@@ -269,9 +272,6 @@ const MAX_SEARCH_QUERY = 120;
 // happens only when the two devices have really drifted apart.
 // Watchability comes first: keep a generous window before correcting, then
 // nudge gently. Only a real desync (stall, channel change) is worth a seek.
-const SYNC_TOLERANCE_S = 1.2;
-const SYNC_HARD_SEEK_S = 4;
-const SYNC_PAUSED_TOLERANCE_S = 0.8;
 // How many seconds of the next queued video to keep buffered. Buffering is
 // measured in media seconds rather than wall-clock time, so a slow link warms
 // the next item for as long as it takes without stealing the current one's
@@ -1252,6 +1252,17 @@ function Room({ roomId, account, onLogout }) {
   const playbackRef = useRef(null);
   const offsetRef = useRef(0);
   const clockSamplesRef = useRef([]);
+  const clockSampleAtRef = useRef(0);
+  const clockPingRef = useRef(0);
+  const clockTimersRef = useRef(new Set());
+  const correctionRef = useRef({});
+  const followPendingRef = useRef(false);
+  const replayingRef = useRef(false);
+  const mediaProgressRef = useRef({ position: 0, at: 0 });
+  const [mediaSample, setMediaSample] = useState({ paused: true, seeking: false, advancing: false, drift: Infinity });
+  const [following, setFollowing] = useState(false);
+  const autoplayBlockedRef = useRef(false);
+  autoplayBlockedRef.current = autoplayBlocked;
   const clockRttRef = useRef(0);
   const bufferingRef = useRef(false);
   const debugVisibleRef = useRef(debugVisible);
@@ -1263,11 +1274,10 @@ function Room({ roomId, account, onLogout }) {
   const sendChainRef = useRef(Promise.resolve());
   const seekingRef = useRef(false);
   const seekValueRef = useRef(0);
+  const seekCommittedRef = useRef({ value: null, at: 0 });
   const seekInputRef = useRef(null);
   const pointerActiveRef = useRef(false);
-  const seekBroadcastTimerRef = useRef(null);
   const seekFallbackTimerRef = useRef(null);
-  const lastSeekBroadcastRef = useRef(0);
   const lastLocalSeekAtRef = useRef(0);
   const lastLocalSeekAnchorRef = useRef(0);
   const queueRef = useRef([]);
@@ -1307,6 +1317,23 @@ function Room({ roomId, account, onLogout }) {
   const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
   const sessionIdRef = useRef(getOrCreate('wt:sessionId', () => randomId('s-')));
   const clientSeqRef = useRef(Number(sessionStorage.getItem('wt:clientSeq') || 0));
+
+  const roomSyncRef = useRef(createRoomState());
+  const intentClockRef = useRef(null);
+  if (!intentClockRef.current) intentClockRef.current = createIntentClock(`${clientIdRef.current}/${sessionIdRef.current}`);
+  const signalIngressRef = useRef(serialIngress());
+  const peerStatusRef = useRef(new Map());
+  const signalSeenRef = useRef(new Map());
+  const participantsRef = useRef(participants);
+  participantsRef.current = participants;
+  const recoveryRef = useRef(null);
+  const waitRef = useRef(null);
+  const futureStartRef = useRef(0);
+  const completedAdvancesRef = useRef(new Set());
+  const signalBusyRef = useRef(false);
+  const statusSentRef = useRef({ at: 0, key: '' });
+  const expectedSourceRef = useRef('');
+  const [, setPeerStatusTick] = useState(0);
 
   useEffect(() => {
     roleRef.current = role;
@@ -1471,6 +1498,9 @@ function Room({ roomId, account, onLogout }) {
   }, [roomKey, roomId]);
 
   useEffect(() => () => {
+    clearTimeout(futureStartRef.current);
+    waitRef.current = null;
+    recoveryRef.current = null;
     if (seenBroadcastTimerRef.current) clearTimeout(seenBroadcastTimerRef.current);
     socketRef.current?.disconnect();
   }, []);
@@ -1485,15 +1515,33 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function pingClock() {
+    return new Promise(resolve => {
+    const id = ++clockPingRef.current;
     const socket = socketRef.current;
     if (!socket || !socket.connected) {
+      clockSampleAtRef.current = 0;
       setClockState('stale');
+      resolve(false);
       return;
     }
     const t0 = Date.now();
-    socket.emit('time:ping', { t0, playing: playbackRef.current?.paused === false }, (response) => {
-      if (!response || !Number.isFinite(response.tServer)) {
+    const timer = setTimeout(() => {
+      clockTimersRef.current.delete(timer);
+      if (id === clockPingRef.current && socket === socketRef.current) {
+        clockSampleAtRef.current = 0;
         setClockState('stale');
+      }
+      resolve(false);
+    }, 5500);
+    clockTimersRef.current.add(timer);
+    socket.emit('time:ping', { t0, playing: playbackRef.current?.paused === false }, (response) => {
+      clearTimeout(timer);
+      clockTimersRef.current.delete(timer);
+      if (id !== clockPingRef.current || socket !== socketRef.current || !socket.connected || Date.now() - t0 >= 5500) { resolve(false); return; }
+      if (!response || !Number.isFinite(response.tServer)) {
+        clockSampleAtRef.current = 0;
+        setClockState('stale');
+        resolve(false);
         return;
       }
       const rtt = Date.now() - t0;
@@ -1511,13 +1559,22 @@ function Room({ roomId, account, onLogout }) {
       clockSamplesRef.current = fresh;
       clockRttRef.current = best.rtt;
       offsetRef.current = best.offset;
+      clockSampleAtRef.current = Date.now();
       setClockState('fresh');
+      resolve(true);
+      applyPlayback(playbackRef.current);
+    });
     });
   }
 
   useEffect(() => {
     const timer = setInterval(pingClock, 15_000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      clockPingRef.current += 1;
+      for (const pending of clockTimersRef.current) clearTimeout(pending);
+      clockTimersRef.current.clear();
+    };
   }, []);
 
   // A phone that was asleep, a tab that was hidden or a reconnect can all
@@ -1679,43 +1736,76 @@ function Room({ roomId, account, onLogout }) {
     }
   }
 
-  function applyPlayback(next) {
-    if (!localPlaybackEnabledRef.current) return;
+  function sampleMedia() {
     const video = videoRef.current;
-    if (!video || !next) return;
-    const base = next.paused
-      ? next.positionMs / 1000
-      : (next.positionMs + (serverNow() - next.anchorServerMs) * next.rate) / 1000;
-    const durationValue = Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : null;
-    const target = Math.max(0, durationValue ? Math.min(base, durationValue - 0.05) : base);
+    if (!video) return;
+    const now = Date.now();
+    const previous = mediaProgressRef.current;
+    const advancing = !video.paused && !video.seeking && video.currentTime > previous.position + 0.01;
+    mediaProgressRef.current = { position: video.currentTime, at: advancing && Math.abs(video.currentTime - previous.position) < 2 ? now : previous.at };
+    setMediaSample({ paused: video.paused, seeking: video.seeking,
+      advancing: !video.paused && now - mediaProgressRef.current.at < 2500 && document.visibilityState === 'visible',
+      drift: playbackRef.current ? roomPositionMs(playbackRef.current, serverNow()) / 1000 - video.currentTime : Infinity });
+  }
 
-    // A remote seek while paused does not always emit timeupdate in background
-    // tabs. Drive the slider from the shared state so the other device visibly
-    // follows immediately instead of waiting for the next media event.
-    setPositionMs(target * 1000);
-    try {
-      if (Math.abs(video.currentTime - target) > 0.08) video.currentTime = target;
-    } catch {
-      // Metadata may not be ready yet; onLoadedMetadata will retry.
+  function applyPlayback(next, { sampled = false, force = false } = {}) {
+    if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
+    const video = videoRef.current;
+    if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
+    if (!next.paused && next.anchorServerMs > serverNow()) {
+      video.pause();
+      clearTimeout(futureStartRef.current);
+      futureStartRef.current = setTimeout(() => {
+        if (playbackRef.current === next && !roomClosedRef.current) applyPlayback(next);
+      }, Math.min(2000, Math.max(0, next.anchorServerMs - serverNow())));
+      return false;
     }
+    if (next.paused && !video.paused) video.pause();
+    const now = Date.now();
+    const fresh = clockIsFresh(clockSampleAtRef.current, now) && socketRef.current?.connected;
+    if (!fresh) setClockState('stale');
+    const decision = playbackCorrection({ playback: next, now: serverNow(), currentTime: video.currentTime,
+      duration: video.duration, ready: video.readyState >= (next.paused ? 1 : 3),
+      blocked: seekingRef.current || video.seeking || bufferingRef.current,
+      clockFresh: fresh, sampled, force: force || followPendingRef.current }, correctionRef.current);
+    correctionRef.current = decision.state;
     try {
-      video.playbackRate = next.rate || 1;
-    } catch {
-      // Ignore unsupported rates.
-    }
+      video.playbackRate = decision.rate;
+      if (decision.action === 'seek') video.currentTime = decision.target;
+      if (decision.action === 'seek' || Math.abs(decision.delta) <= 0.4) followPendingRef.current = false;
+    } catch { /* Retry against the latest timeline on the next ready event/tick. */ }
     if (next.paused) {
-      if (!video.paused) video.pause();
-      // Hide the "enable sound" prompt while the room is paused. The element
-      // stays muted; the next autoplay attempt re-detects it via playVideo().
       setAutoplayBlocked(false);
       setSoundPrompt(false);
-      setStatus('已暂停');
-    } else if (video.paused) {
-      setStatus(isSoloRoom ? '正在播放' : '正在同步播放');
+    } else if (video.paused && !autoplayBlockedRef.current && !seekingRef.current) {
       void playVideo();
     }
+    if (debugVisibleRef.current) {
+      let buffered = 0;
+      try {
+        for (let i = 0; i < video.buffered.length; i++) {
+          if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) buffered = video.buffered.end(i) - video.currentTime;
+        }
+      } catch { /* Source may have changed. */ }
+      setDebugStats({ drift: decision.delta, target: decision.target, current: video.currentTime,
+        buffered, readyState: video.readyState, rate: video.playbackRate,
+        rtt: clockRttRef.current, buffering: bufferingRef.current });
+    }
+    sampleMedia();
+    return decision.action === 'seek' || (fresh && Math.abs(decision.delta) <= 0.4);
+  }
+
+  async function followRoom() {
+    if (following || seekingRef.current) return;
+    setFollowing(true);
+    const item = currentItemRef.current;
+    try {
+      const fresh = await pingClock();
+      if (!fresh || item !== currentItemRef.current) { setStatus('暂时无法校准时钟，请稍后重试'); return; }
+      followPendingRef.current = true;
+      const applied = applyPlayback(playbackRef.current, { force: true });
+      setStatus(applied ? '已跟上房间进度' : '等待媒体就绪后自动跟进');
+    } finally { setFollowing(false); }
   }
 
   function commitQueue(items) {
@@ -1724,10 +1814,6 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function clearSeekTimers() {
-    if (seekBroadcastTimerRef.current) {
-      clearTimeout(seekBroadcastTimerRef.current);
-      seekBroadcastTimerRef.current = null;
-    }
     if (seekFallbackTimerRef.current) {
       clearTimeout(seekFallbackTimerRef.current);
       seekFallbackTimerRef.current = null;
@@ -1750,6 +1836,12 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function showItem(items, index, options = {}) {
+    clearTimeout(futureStartRef.current);
+    expectedSourceRef.current = "";
+    correctionRef.current = {};
+    followPendingRef.current = false;
+    seekCommittedRef.current = { value: null, at: 0 };
+    mediaProgressRef.current = { position: 0, at: 0 };
     ({ items, index } = selectQueueItem(items, index, currentItemRef.current?.id));
     const item = items[index];
     if (!item) return;
@@ -1776,6 +1868,7 @@ function Room({ roomId, account, onLogout }) {
     watchProgressRef.current = { itemId: item.id, ms: 0, lastAt: 0, lastPosition: 0, done: false };
     const initial = {
       itemId: item.id,
+      generation: options.generation || roomSyncRef.current.generation,
       positionMs: 0,
       paused: Boolean(options.paused),
       anchorServerMs: Number(options.anchorServerMs) || serverNow(),
@@ -2456,7 +2549,17 @@ function Room({ roomId, account, onLogout }) {
       return;
     }
     autoAdvanceRef.current = false;
-    const paused = auto ? false : Boolean(playbackRef.current?.paused ?? true);
+    const eligible = auto && socketRef.current?.signalSupported ? eligiblePeers(participantsRef.current, peerStatusRef.current, serverNow()) : null;
+    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+    if (auto && eligible?.length > 1 && eligible[0] !== self) return;
+    const coordinate = auto && eligible?.length > 1 && playbackRef.current?.paused === false;
+    const paused = coordinate ? true : Boolean(playbackRef.current?.paused ?? true);
+    const intent = stampIntent({ type: MSG.QUEUE_NEXT, fromItemId: current.id, toItemId: target.id, paused });
+    if (coordinate) {
+      intent.advance = { advanceId: generationOf(intent.version), generation: intent.generation,
+        eligible, coordinator: self, deadline: serverNow() + READY_MS };
+      waitRef.current = intent.advance;
+    }
     // Start locally before the encrypted round trip so the next video uses the
     // prefetched buffer immediately. The echoed QUEUE_NEXT is ignored here
     // (fromItemId no longer matches) but still advances every other viewer.
@@ -2465,12 +2568,7 @@ function Room({ roomId, account, onLogout }) {
       anchorServerMs: serverNow(),
       updatedBy: clientIdRef.current,
     });
-    sendEvent({
-      type: MSG.QUEUE_NEXT,
-      fromItemId: current.id,
-      toItemId: target.id,
-      paused,
-    });
+    sendEvent(intent);
   }
 
   function queuePrev() {
@@ -2495,6 +2593,7 @@ function Room({ roomId, account, onLogout }) {
     if (!target) return;
     autoAdvanceRef.current = false;
     const fromItemId = currentItemRef.current?.id || '';
+    const intent = stampIntent({ type: MSG.QUEUE_JUMP, fromItemId, toItemId: target.id, index, paused: Boolean(playbackRef.current?.paused ?? true) });
     // Switch locally before the encrypted round trip so the click feels direct.
     // The echoed QUEUE_JUMP is ignored by this client (fromItemId no longer
     // matches) but still moves every other viewer.
@@ -2505,13 +2604,7 @@ function Room({ roomId, account, onLogout }) {
         updatedBy: clientIdRef.current,
       });
     }
-    sendEvent({
-      type: MSG.QUEUE_JUMP,
-      fromItemId,
-      toItemId: target.id,
-      index,
-      paused: Boolean(playbackRef.current?.paused ?? true),
-    });
+    sendEvent(intent);
   }
 
   async function handleEnvelope(envelope) {
@@ -2528,6 +2621,17 @@ function Room({ roomId, account, onLogout }) {
       return;
     }
 
+    if (event.type === MSG.PLAYBACK && event.advanceId) {
+      if (envelope.senderId === clientIdRef.current && !replayingRef.current) return;
+      if (!replayingRef.current && (completedAdvancesRef.current.has(event.advanceId) || waitRef.current?.advanceId !== event.advanceId)) return;
+    }
+    intentClockRef.current.observe(event.version);
+    if (!acceptIntent(roomSyncRef.current, event, { local: envelope.senderId === clientIdRef.current, currentItemId: currentItemRef.current?.id || '' })) return;
+    if (event.type === MSG.PLAYBACK && event.advanceId) {
+      completedAdvancesRef.current.add(event.advanceId);
+      if (completedAdvancesRef.current.size > 100) completedAdvancesRef.current.delete(completedAdvancesRef.current.values().next().value);
+    }
+    if (eventFields(event, currentItemRef.current?.id || '').some(field => field !== 'queue') && envelope.senderId !== clientIdRef.current) waitRef.current = event.advance || null;
     if (event.type === MSG.SEEN_STATE) {
       const senderUserId = String(event.userId || '');
       if (!senderUserId || !/^[A-Za-z0-9_-]{1,80}$/.test(senderUserId)) return;
@@ -2869,6 +2973,7 @@ function Room({ roomId, account, onLogout }) {
       }
       const next = {
         itemId: event.itemId,
+        generation: event.generation || roomSyncRef.current.generation,
         positionMs: Math.max(0, Number(event.positionMs) || 0),
         paused: Boolean(event.paused),
         anchorServerMs,
@@ -2877,7 +2982,7 @@ function Room({ roomId, account, onLogout }) {
       };
       playbackRef.current = next;
       setPlayback(next);
-      applyPlayback(next);
+      if (!replayingRef.current) applyPlayback(next);
       return;
     }
 
@@ -2924,6 +3029,9 @@ function Room({ roomId, account, onLogout }) {
       reconnection: true,
     });
     socketRef.current = socket;
+    clockSampleAtRef.current = 0;
+    clockSamplesRef.current = [];
+    clockPingRef.current += 1;
     setJoinConnecting(true);
     setRoomState('connecting');
     setClockState('stale');
@@ -2960,8 +3068,15 @@ function Room({ roomId, account, onLogout }) {
       pingClock();
     });
 
-    socket.on('room:snapshot', async (snapshot) => {
+    const ingress = serialIngress();
+    socket.on('room:signal', envelope => {
+      void signalIngressRef.current(() => socketRef.current === socket && !roomClosedRef.current ? handleSignal(envelope) : undefined);
+    });
+    socket.on('room:snapshot', (snapshot) => {
+      void ingress(async () => {
       if (socketRef.current !== socket || roomClosedRef.current) return;
+      socket.signalSupported = snapshot.signalSupported === true;
+      for (const signal of snapshot.signals || []) void signalIngressRef.current(() => handleSignal(signal));
       const restoring = joinedRef.current;
       setRoomState(restoring ? 'restoring' : 'joining');
       setJoinConnecting(true);
@@ -2969,16 +3084,22 @@ function Room({ roomId, account, onLogout }) {
       agentConnectedRef.current = Boolean(snapshot.agentConnected);
       setAgentConnected(Boolean(snapshot.agentConnected));
       setEnvelopes(snapshot.envelopes || []);
+      replayingRef.current = true;
       const sorted = [...(snapshot.envelopes || [])].sort((a, b) => a.seq - b.seq);
+      try {
       for (const envelope of sorted) {
         if (socketRef.current !== socket || roomClosedRef.current) return;
         await handleEnvelope(envelope);
       }
+      } finally { replayingRef.current = false; }
+      if (socketRef.current !== socket || roomClosedRef.current) return;
+      await requestRecovery();
       if (socketRef.current !== socket || roomClosedRef.current) return;
       joinedRef.current = true;
       setJoined(true);
       setJoinConnecting(false);
       setRoomState('connected');
+      clockSampleAtRef.current = 0;
       setClockState('stale');
       setStatus(
         snapshot.agentConnected || roleRef.current === 'host'
@@ -2988,12 +3109,15 @@ function Room({ roomId, account, onLogout }) {
       pingClock();
       applyPlayback(playbackRef.current);
       scheduleSeenBroadcast(500);
+      }).catch(() => { replayingRef.current = false; setStatus('房间状态恢复失败，请重试连接'); });
     });
 
-    socket.on('room:msg', async (envelope) => {
+    socket.on('room:msg', (envelope) => {
+      void ingress(async () => {
       if (socketRef.current !== socket || roomClosedRef.current) return;
       setEnvelopes((previous) => [...previous.slice(-499), envelope]);
       await handleEnvelope(envelope);
+      }).catch(() => setStatus('房间消息恢复失败'));
     });
 
     socket.on('presence:update', (nextParticipants) => {
@@ -3040,10 +3164,11 @@ function Room({ roomId, account, onLogout }) {
     socket.on('room:recovered', () => {
       if (socketRef.current !== socket || roomClosedRef.current) return;
       setRoomState('connected');
+      setJoinConnecting(false);
+      clockSampleAtRef.current = 0;
       setClockState('stale');
       setStatus('房间连接已恢复');
-      pingClock();
-      applyPlayback(playbackRef.current);
+      void ingress(async () => { await requestRecovery(); pingClock(); applyPlayback(playbackRef.current); });
     });
 
     socket.on('room:closed', (payload) => {
@@ -3153,7 +3278,139 @@ function Room({ roomId, account, onLogout }) {
     };
   }, [joined, playback?.paused]);
 
+  function stampIntent(event) {
+    const fields = eventFields(event, currentItemRef.current?.id || '');
+    if (!fields.length || event.version) return event;
+    if (fields.some(field => field !== 'queue')) {
+      clearTimeout(futureStartRef.current);
+      waitRef.current = null;
+    }
+    const version = intentClockRef.current.next();
+    const generation = fields.includes('selection') ? generationOf(version) : roomSyncRef.current.generation;
+    const next = { ...event, version, generation };
+    acceptIntent(roomSyncRef.current, next, { local: true, currentItemId: currentItemRef.current?.id || '' });
+    return next;
+  }
+
+  async function sendSignal(event, slot) {
+    const socket = socketRef.current;
+    const cipher = cipherRef.current;
+    if (!socket?.connected || !socket.signalSupported || !cipher || roomClosedRef.current) return false;
+    try {
+      const payload = { ...event, protocol: SYNC_PROTOCOL };
+      // Base64 ciphertext + IV/AAD/envelope overhead must fit the 64KiB wire cap.
+      if (new TextEncoder().encode(JSON.stringify(payload)).length > 46000) return false;
+      const seq = ++clientSeqRef.current;
+      sessionStorage.setItem('wt:clientSeq', String(seq));
+      const envelope = await cipher.seal(clientIdRef.current, seq, payload, { channel: 'signal', slot, sessionId: sessionIdRef.current });
+      if (socket !== socketRef.current || roomClosedRef.current) return false;
+      return await new Promise(resolve => {
+        let finished = false;
+        const finish = ok => { if (finished) return; finished = true; clearTimeout(timer); resolve(ok); };
+        const timer = setTimeout(() => { socket.signalSupported = false; finish(false); }, 1800);
+        const result = socket.emit('room:signal', envelope, ack => {
+          if (!ack?.ok) socket.signalSupported = false;
+          finish(Boolean(ack?.ok));
+        });
+        if (result?.then) result.then(ack => { if (ack && !ack.ok) socket.signalSupported = false; finish(ack?.ok !== false); }, () => { socket.signalSupported = false; finish(false); });
+      });
+    } catch { return false; }
+  }
+
+  function recoveryBundle() {
+    return { items: queueRef.current, index: queueCursorRef.current,
+      playback: playbackRef.current && { ...playbackRef.current, generation: roomSyncRef.current.generation },
+      generation: roomSyncRef.current.generation, versions: { ...roomSyncRef.current.versions } };
+  }
+
+  async function requestRecovery() {
+    if (!socketRef.current?.signalSupported) return;
+    const pending = { requestId: randomId('sync-'), revision: roomSyncRef.current.revision, best: null };
+    recoveryRef.current = pending;
+    await sendSignal({ type: 'SYNC_REQUEST', requestId: pending.requestId, targetClient: clientIdRef.current, targetSession: sessionIdRef.current }, 'request');
+    await new Promise(resolve => setTimeout(resolve, RECOVERY_MS));
+    if (recoveryRef.current !== pending || roomClosedRef.current) return;
+    recoveryRef.current = null;
+    const state = pending.best;
+    if (state && recoveryWins(roomSyncRef.current, state, pending.revision, MAX_QUEUE_ITEMS)) {
+      const items = sanitizeItems(state.items, MAX_QUEUE_ITEMS);
+      if (items.length !== state.items.length) return;
+      if (state.playback && (typeof state.playback.paused !== 'boolean' || !Number.isFinite(state.playback.rate) || state.playback.rate < 0.5 || state.playback.rate > 2 || state.playback.positionMs < 0)) return;
+      Object.values(state.versions).forEach(v => intentClockRef.current.observe(v));
+      roomSyncRef.current.versions = state.versions;
+      roomSyncRef.current.generation = state.generation;
+      if (!state.playback) { commitQueue([]); queueCursorRef.current = -1; setQueueCursor(-1); currentItemRef.current = null; setCurrentItem(null); playbackRef.current = null; setPlayback(null); return; }
+      showItem(items, state.index, { paused: true, generation: state.generation });
+      playbackRef.current = state.playback;
+      setPlayback(state.playback);
+    } else if (!currentItemRef.current) setStatus('恢复窗口结束，房间播放状态未知');
+  }
+
+  async function handleSignal(envelope) {
+    if (!envelope || !cipherRef.current || envelope.expiresAt <= serverNow() || envelope.expiresAt > envelope.serverTime + 10000) return;
+    const key = `${envelope.senderId}/${envelope.sessionId}/${envelope.slot}`;
+    if ((signalSeenRef.current.get(key) || 0) >= envelope.clientSeq) return;
+    try {
+      const event = await cipherRef.current.open(envelope, { channel: 'signal' });
+      if (event.protocol !== SYNC_PROTOCOL || envelope.expiresAt <= serverNow()) return;
+      signalSeenRef.current.set(key, envelope.clientSeq);
+      if (signalSeenRef.current.size > 200) signalSeenRef.current.delete(signalSeenRef.current.keys().next().value);
+      if (event.type === 'STATUS' && envelope.slot === 'status') {
+        peerStatusRef.current.set(envelope.senderId, { status: event, serverTime: envelope.serverTime, expiresAt: envelope.expiresAt, sessionId: envelope.sessionId });
+        setPeerStatusTick(n => n + 1);
+      } else if (event.type === 'SYNC_REQUEST' && envelope.slot === 'request' && joinedRef.current && !replayingRef.current
+        && event.targetClient === envelope.senderId && event.targetSession === envelope.sessionId) {
+        const response = { type: 'SYNC_STATE', requestId: event.requestId, targetClient: event.targetClient, targetSession: event.targetSession, state: recoveryBundle() };
+        if (new TextEncoder().encode(JSON.stringify(response)).length > 46000) {
+          void sendSignal({ ...response, state: undefined, unavailable: 'too-large' }, 'response');
+        } else void sendSignal(response, 'response');
+      } else if (event.type === 'SYNC_STATE' && envelope.slot === 'response') {
+        const pending = recoveryRef.current;
+        if (!pending || event.requestId !== pending.requestId || event.targetClient !== clientIdRef.current || event.targetSession !== sessionIdRef.current) return;
+        if (recoveryWins(roomSyncRef.current, event.state, pending.revision, MAX_QUEUE_ITEMS)
+          && (!pending.best || recoveryWins({ ...roomSyncRef.current, versions: pending.best.versions }, event.state, pending.revision, MAX_QUEUE_ITEMS))) pending.best = event.state;
+      }
+    } catch { /* Ephemeral corruption must not poison durable replay. */ }
+  }
+
+  function publishStatus() {
+    if (!joinedRef.current || replayingRef.current || signalBusyRef.current || !socketRef.current?.signalSupported || roomClosedRef.current) return;
+    const video = videoRef.current;
+    const state = roomSyncRef.current;
+    const now = serverNow();
+    const event = { type: 'STATUS', enabled: localPlaybackEnabledRef.current, visible: !document.hidden,
+      restored: !recoveryRef.current, generation: state.generation, itemId: currentItemRef.current?.id || '',
+      playbackVersion: state.versions.playback, positionMs: (video?.currentTime || 0) * 1000, sampleAt: now,
+      clockFresh: clockIsFresh(clockSampleAtRef.current, Date.now()), paused: video?.paused ?? true,
+      buffering: bufferingRef.current, gesture: autoplayBlockedRef.current, error: Boolean(video?.error),
+      bufferedAhead: video ? bufferedAhead(video) : 0,
+      ready: localPlaybackEnabledRef.current && !document.hidden && mediaReady(video, expectedSourceRef.current, autoplayBlockedRef.current, roomPositionMs(playbackRef.current, now) / 1000) };
+    const key = JSON.stringify({ ...event, positionMs: 0, sampleAt: 0, bufferedAhead: 0 });
+    const last = statusSentRef.current;
+    if (now - last.at < 500 || (key === last.key && now - last.at < 3000)) return;
+    statusSentRef.current = { at: now, key };
+    signalBusyRef.current = true;
+    void sendSignal(event, 'status').finally(() => { signalBusyRef.current = false; });
+  }
+
+  function tickCoordination() {
+    const wait = waitRef.current;
+    if (!wait || roomClosedRef.current || !localPlaybackEnabledRef.current || document.hidden || replayingRef.current) return;
+    if (wait.generation !== roomSyncRef.current.generation) { waitRef.current = null; return; }
+    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+    const expiredFallback = serverNow() >= wait.deadline + 5000
+      && wait.eligible.filter(key => participantsRef.current.some(p => `${p.clientId}/${p.sessionId}` === key)).sort()[0] === self;
+    if (expiredFallback || readinessDecision(wait, peerStatusRef.current, participantsRef.current, serverNow(), self)) {
+      waitRef.current = null;
+      completedAdvancesRef.current.add(wait.advanceId);
+      if (completedAdvancesRef.current.size > 100) completedAdvancesRef.current.delete(completedAdvancesRef.current.values().next().value);
+      broadcastPlayback({ paused: false, positionMs: 0, advanceId: wait.advanceId,
+        anchorServerMs: serverNow() + Math.min(1000, Math.max(250, clockRttRef.current * 2)) });
+    }
+  }
+
   function sendEvent(event, validate = () => true) {
+    event = stampIntent(event);
     const cipher = cipherRef.current;
     const socket = socketRef.current;
     const send = () => sendRoomEvent({
@@ -3166,7 +3423,13 @@ function Room({ roomId, account, onLogout }) {
       },
     });
     const result = sendChainRef.current.then(send, send).then(outcome => {
-      if (!outcome.ok) setStatus(outcome.message);
+      if (!outcome.ok) {
+        setStatus(outcome.message);
+        if (event.advance && waitRef.current?.advanceId === event.advance.advanceId) {
+          waitRef.current = null;
+          void requestRecovery();
+        }
+      }
       return outcome;
     });
     sendChainRef.current = result;
@@ -3177,8 +3440,10 @@ function Room({ roomId, account, onLogout }) {
     const video = videoRef.current;
     const current = playbackRef.current;
     if (!current || !currentItemRef.current) return;
+    const intent = stampIntent({ type: MSG.PLAYBACK });
     const next = {
       ...current,
+      ...intent,
       positionMs: Math.round(video && localPlaybackEnabledRef.current
         ? video.currentTime * 1000 : roomPositionMs(current, serverNow())),
       anchorServerMs: serverNow(),
@@ -3187,14 +3452,17 @@ function Room({ roomId, account, onLogout }) {
     };
     playbackRef.current = next;
     setPlayback(next);
+    applyPlayback(next);
     sendEvent({ type: MSG.PLAYBACK, ...next });
   }
 
   function sendSeek(positionSeconds) {
     const current = playbackRef.current;
     if (!current) return;
+    const intent = stampIntent({ type: MSG.PLAYBACK });
     const next = {
       ...current,
+      ...intent,
       positionMs: Math.round(Math.max(0, positionSeconds) * 1000),
       anchorServerMs: serverNow(),
       updatedBy: clientIdRef.current,
@@ -3409,6 +3677,9 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function handleRoomClosed(message = '房间已结束') {
+    clearTimeout(futureStartRef.current);
+    waitRef.current = null;
+    recoveryRef.current = null;
     if (roomClosedRef.current) return;
     roomClosedRef.current = true;
     joinedRef.current = false;
@@ -3450,26 +3721,11 @@ function Room({ roomId, account, onLogout }) {
     const value = Number(event.target.value);
     if (!Number.isFinite(value)) return;
     if (seekingRef.current && value === seekValueRef.current) return;
+    if (!seekingRef.current && value === seekCommittedRef.current.value && Date.now() - seekCommittedRef.current.at < 100) return;
     seekingRef.current = true;
     seekValueRef.current = value;
     setPositionMs(value * 1000);
-    try {
-      if (videoRef.current) videoRef.current.currentTime = value;
-    } catch {
-      // Metadata may not be ready yet.
-    }
-
-    const now = Date.now();
-    if (now - lastSeekBroadcastRef.current > 240) {
-      lastSeekBroadcastRef.current = now;
-      sendSeek(value);
-    } else {
-      if (seekBroadcastTimerRef.current) clearTimeout(seekBroadcastTimerRef.current);
-      seekBroadcastTimerRef.current = setTimeout(() => {
-        seekBroadcastTimerRef.current = null;
-        if (seekingRef.current) sendSeek(seekValueRef.current);
-      }, 240);
-    }
+    // Preview the slider only; commit the media seek on release.
 
     // Some mobile browsers fire only one change event on release, and some
     // fire a trailing change after pointerup. Commit from a timer if no
@@ -3489,17 +3745,18 @@ function Room({ roomId, account, onLogout }) {
     const inputValue = Number(seekInputRef.current?.value);
     if (Number.isFinite(inputValue)) seekValueRef.current = inputValue;
     const value = seekValueRef.current;
+    seekCommittedRef.current = { value, at: Date.now() };
     seekingRef.current = false;
     pointerActiveRef.current = false;
     clearSeekTimers();
     try {
       if (videoRef.current) videoRef.current.currentTime = value;
+      correctionRef.current = { lastSeekAt: serverNow() };
     } catch {
       // Metadata may not be ready yet.
     }
     setPositionMs(value * 1000);
     sendSeek(value);
-    lastSeekBroadcastRef.current = Date.now();
   }
 
   useEffect(() => {
@@ -3693,6 +3950,11 @@ function Room({ roomId, account, onLogout }) {
 
   useEffect(() => {
     const timer = setInterval(() => {
+      if (!clockIsFresh(clockSampleAtRef.current, Date.now())) setClockState('stale');
+      sampleMedia();
+      publishStatus();
+      tickCoordination();
+      setPeerStatusTick(n => n + 1);
       if (seekingRef.current) return;
       const video = videoRef.current;
       const current = playbackRef.current;
@@ -3703,71 +3965,7 @@ function Room({ roomId, account, onLogout }) {
       }
       if (!video || !current || !item || current.itemId !== item.id) return;
 
-      const target = current.paused
-        ? current.positionMs / 1000
-        : (current.positionMs + (serverNow() - current.anchorServerMs) * current.rate) / 1000;
-      const delta = target - video.currentTime;
-
-      if (current.paused) {
-        if (Math.abs(delta) > SYNC_PAUSED_TOLERANCE_S) {
-          try {
-            video.currentTime = target;
-          } catch {
-            // Metadata may still be loading.
-          }
-        }
-        if (!video.paused) video.pause();
-        if (video.playbackRate !== 1) video.playbackRate = 1;
-        return;
-      }
-      if (video.paused) {
-        void playVideo();
-        return;
-      }
-      if (debugVisibleRef.current) {
-        let bufferedAhead = 0;
-        try {
-          const ranges = video.buffered;
-          if (ranges.length) bufferedAhead = Math.max(0, ranges.end(ranges.length - 1) - video.currentTime);
-        } catch {
-          // Buffered ranges can throw while the source is being replaced.
-        }
-        setDebugStats({
-          drift: delta,
-          target,
-          current: video.currentTime,
-          buffered: bufferedAhead,
-          readyState: video.readyState,
-          rate: video.playbackRate,
-          rtt: clockRttRef.current,
-          buffering: bufferingRef.current,
-        });
-      }
-      // While the element is still filling (a new item, a seek, a weak link),
-      // correcting the clock makes a stall worse: it either seeks again and
-      // throws away the ranges just downloaded, or changes rate on a frozen
-      // element. Let it settle first; the gap is corrected once frames arrive.
-      if (bufferingRef.current || video.seeking || video.readyState < 3) {
-        if (video.playbackRate !== 1) video.playbackRate = 1;
-        return;
-      }
-      // Small differences are left alone: a fraction of a second is invisible
-      // across two screens, and constant rate changes are more distracting
-      // than the drift itself. Bigger gaps get a gentle nudge; only a real
-      // desync (channel change, buffering stall) is worth a hard seek.
-      if (Math.abs(delta) < SYNC_TOLERANCE_S) {
-        if (video.playbackRate !== 1) video.playbackRate = 1;
-      } else if (Math.abs(delta) < SYNC_HARD_SEEK_S) {
-        const nudge = Math.min(0.06, Math.max(-0.06, delta * 0.08));
-        video.playbackRate = 1 + nudge;
-      } else {
-        try {
-          video.currentTime = target;
-        } catch {
-          // Metadata may still be loading.
-        }
-        video.playbackRate = 1;
-      }
+      applyPlayback(current, { sampled: true });
     }, 1000);
     return () => clearInterval(timer);
   }, []);
@@ -4084,6 +4282,7 @@ function Room({ roomId, account, onLogout }) {
   }
 
   const variant = currentItem?.variants?.[variantIndex] || null;
+  expectedSourceRef.current = variant?.url ? new URL(variant.url, location.href).href : '';
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const favoriteIds = favoriteIdSet(favorites);
   const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
@@ -4095,8 +4294,11 @@ function Room({ roomId, account, onLogout }) {
     autoplayBlocked,
     mediaError,
     paused: playback?.paused !== false,
-    videoPaused: videoRef.current?.paused !== false,
-    clockFresh: clockState === 'fresh',
+    videoPaused: mediaSample.paused,
+    advancing: mediaSample.advancing,
+    seeking: mediaSample.seeking,
+    drift: mediaSample.drift,
+    clockFresh: clockState === 'fresh' && clockIsFresh(clockSampleAtRef.current, Date.now()),
   });
   const roomStatus = roomStateInfo(roomState);
   const syncStatus = syncStateInfo({
@@ -4148,7 +4350,7 @@ function Room({ roomId, account, onLogout }) {
                       <li key={person.clientId}>
                         <span className={`status-dot ${person.isComputer ? 'on' : ''}`} />
                         <strong>{person.name || person.username || '成员'}</strong>
-                        {person.isComputer ? <span className="meta">电脑端</span> : null}
+                        <span className="member-playback-status">{person.clientId === clientIdRef.current ? '本机' : peerPlaybackLabel(peerStatusRef.current.get(person.clientId), serverNow(), person)}</span>
                       </li>
                     ))}
                   </ul>
@@ -4218,11 +4420,12 @@ function Room({ roomId, account, onLogout }) {
                   onTouchStart={onTouchStart}
                 >
                   {localPlaybackEnabled ? <video
+                    key={roomSyncRef.current.generation}
                     ref={videoRef}
                     src={variant?.url || ''}
                     poster={currentItem.poster || undefined}
                     playsInline
-                    preload="metadata"
+                    preload={waitRef.current?.generation === roomSyncRef.current.generation ? 'auto' : 'metadata'}
                     referrerPolicy="no-referrer"
                     onClick={onVideoClick}
                     onLoadStart={() => setLoading(true)}
@@ -4231,11 +4434,15 @@ function Room({ roomId, account, onLogout }) {
                       setLoading(false);
                       bufferingRef.current = false;
                       setBuffering(false);
+                      sampleMedia();
+                      applyPlayback(playbackRef.current);
                     }}
                     onPlaying={() => {
                       setLoading(false);
                       bufferingRef.current = false;
                       setBuffering(false);
+                      sampleMedia();
+                      applyPlayback(playbackRef.current);
                     }}
                     onWaiting={() => {
                       bufferingRef.current = true;
@@ -4249,8 +4456,12 @@ function Room({ roomId, account, onLogout }) {
                     onSeeked={() => {
                       bufferingRef.current = false;
                       setBuffering(false);
+                      sampleMedia();
+                      applyPlayback(playbackRef.current);
                     }}
+                    onPause={sampleMedia}
                     onPlay={() => {
+                      sampleMedia();
                       const video = videoRef.current;
                       if (!video) return;
                       setIsMuted(video.muted);
@@ -4292,6 +4503,7 @@ function Room({ roomId, account, onLogout }) {
                     onTimeUpdate={(event) => {
                       if (seekingRef.current) return;
                       const video = event.currentTarget;
+                      sampleMedia();
                       notePlaybackProgress(video);
                       setPositionMs(video.currentTime * 1000);
                       // A timeupdate proves that playback is progressing. A
@@ -4477,6 +4689,7 @@ function Room({ roomId, account, onLogout }) {
                     </span>
 
                     <div className="transport-group end">
+                      <button type="button" className="btn secondary" onClick={followRoom} disabled={following || roomState !== 'connected' || !localPlaybackEnabled || !currentItem} title="校准时钟并跟上房间进度">{following ? '校准中…' : '跟上进度'}</button>
                       <span className={`sync-state ${syncStatus.tone}`} title={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}>
                         <span className={`sync-dot ${syncStatus.tone}`} />
                         {syncStatus.label}

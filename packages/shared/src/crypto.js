@@ -44,8 +44,34 @@ export function generateRoomKey() {
   return randomToken(32);
 }
 
-function aad(roomId, senderId, clientSeq) {
-  return te.encode(`v1|${roomId}|${senderId}|${clientSeq}`);
+// History AAD must stay byte-for-byte compatible with v1 clients.
+export function cipherMetadata(options) {
+  if (options === undefined) return {};
+  if (options?.channel !== 'signal' || !['status', 'request', 'response'].includes(options.slot)
+    || typeof options.sessionId !== 'string' || !options.sessionId.trim()) {
+    throw new Error('invalid signal metadata');
+  }
+  return { channel: 'signal', slot: options.slot, sessionId: options.sessionId };
+}
+
+export function cipherAad(envelope, options) {
+  const { roomId, senderId, clientSeq } = envelope;
+  if (options === undefined) {
+    if (envelope.channel !== undefined || envelope.slot !== undefined || envelope.sessionId !== undefined) {
+      throw new Error('envelope channel mismatch');
+    }
+    return te.encode(`v1|${roomId}|${senderId}|${clientSeq}`);
+  }
+  if (options?.channel !== 'signal' || envelope.channel !== 'signal') {
+    throw new Error('envelope channel mismatch');
+  }
+  const metadata = cipherMetadata(envelope);
+  if ((options.slot !== undefined && options.slot !== metadata.slot)
+    || (options.sessionId !== undefined && options.sessionId !== metadata.sessionId)) {
+    throw new Error('signal metadata mismatch');
+  }
+  return te.encode(JSON.stringify([1, roomId, senderId, clientSeq,
+    metadata.channel, metadata.slot, metadata.sessionId]));
 }
 
 export async function createCipher(roomKeyB64, roomId) {
@@ -67,14 +93,16 @@ export async function createCipher(roomKeyB64, roomId) {
   );
 
   return {
-    async seal(senderId, clientSeq, event) {
+    async seal(senderId, clientSeq, event, options) {
+      const metadata = cipherMetadata(options);
+      const additionalData = cipherAad({ roomId, senderId, clientSeq, ...metadata }, options);
       const nonce = randomBytes(12);
       const plaintext = te.encode(JSON.stringify(event));
       const ciphertext = await crypto.subtle.encrypt(
         {
           name: 'AES-GCM',
           iv: nonce,
-          additionalData: aad(roomId, senderId, clientSeq),
+          additionalData,
         },
         aesKey,
         plaintext,
@@ -84,25 +112,27 @@ export async function createCipher(roomKeyB64, roomId) {
         roomId,
         senderId,
         clientSeq,
+        ...metadata,
         nonce: b64urlEncode(nonce),
         ciphertext: b64urlEncode(new Uint8Array(ciphertext)),
       };
     },
 
-    async open(envelope) {
+    async open(envelope, options) {
       if (!envelope || envelope.v !== 1 || envelope.roomId !== roomId) {
         throw new Error('envelope room mismatch');
       }
       if (typeof envelope.senderId !== 'string' || !Number.isInteger(envelope.clientSeq)) {
         throw new Error('invalid envelope');
       }
+      const additionalData = cipherAad(envelope, options);
       const nonce = b64urlDecode(envelope.nonce);
       const ciphertext = b64urlDecode(envelope.ciphertext);
       const plaintext = await crypto.subtle.decrypt(
         {
           name: 'AES-GCM',
           iv: nonce,
-          additionalData: aad(roomId, envelope.senderId, envelope.clientSeq),
+          additionalData,
         },
         aesKey,
         ciphertext,

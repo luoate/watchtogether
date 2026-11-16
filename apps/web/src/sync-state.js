@@ -1,3 +1,18 @@
+import { freshStatus } from './room-sync.js';
+
+export function peerPlaybackLabel(record, now, participant) {
+  if (!freshStatus(record, now, participant)) return '状态未知';
+  const s = record.status;
+  if (!s.enabled) return '本机不播放';
+  if (!s.visible || !s.restored) return '状态未知';
+  if (s.error) return '媒体错误';
+  if (s.gesture) return '需要点击播放';
+  if (s.buffering) return '缓冲中';
+  if (!s.clockFresh) return '等待时钟';
+  if (!s.ready) return '正在追赶进度';
+  return s.paused ? '已暂停（采样）' : '播放中（采样）';
+}
+
 export const ROOM_STATE_LABELS = {
   idle: { label: '未连接', tone: 'idle' },
   connecting: { label: '连接中', tone: 'pending' },
@@ -23,6 +38,9 @@ export function localPlaybackState({
   paused = true,
   videoPaused = true,
   clockFresh = false,
+  advancing = false,
+  seeking = false,
+  drift = Infinity,
 } = {}) {
   if (!hasItem) return 'empty';
   if (!enabled) return 'disabled';
@@ -31,7 +49,9 @@ export function localPlaybackState({
   if (loading) return 'loading';
   if (buffering) return 'buffering';
   if (!clockFresh) return 'clock-stale';
-  if (paused || videoPaused) return 'paused';
+  if (seeking || Math.abs(drift) > 0.9) return 'catching';
+  if (paused && videoPaused) return 'paused';
+  if (videoPaused || !advancing || paused) return 'uncertain';
   return 'playing';
 }
 
@@ -45,7 +65,9 @@ export function localPlaybackLabel(state) {
     buffering: '缓冲中',
     'clock-stale': '等待时钟',
     paused: '已暂停',
-    playing: '本机播放中',
+    playing: '本机已跟上',
+    catching: '正在追赶进度',
+    uncertain: '等待播放进度',
   }[state] || '等待播放';
 }
 
@@ -59,8 +81,8 @@ export function syncStateInfo({
     return { label: room.label, tone: room.tone, detail: '房间连接状态' };
   }
   const playback = localPlaybackLabel(localState);
-  if (localState === 'playing') {
-    return { label: sharedPaused ? '暂停' : '同步', tone: 'ready', detail: '房间连接正常，本机播放时钟有效' };
+  if (localState === 'playing' || localState === 'paused') {
+    return { label: playback, tone: 'ready', detail: '仅表示本机相对房间时间线的状态，不代表其他成员' };
   }
   return { label: playback, tone: localState === 'error' ? 'error' : 'pending', detail: '本机播放状态' };
 }

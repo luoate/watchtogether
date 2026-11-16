@@ -16,6 +16,8 @@
     "sites:check": "node --experimental-sqlite scripts/sites-check.js",
     "polling:check": "node scripts/polling-lifecycle-check.js",
     "sync-state:check": "node scripts/sync-state-check.js",
+    "room-sync:check": "node scripts/room-sync-check.js",
+    "playback-sync:check": "node scripts/playback-sync-check.js",
     "dev:sites": "node --experimental-sqlite scripts/dev-sites.js",
     "start": "npm --workspace @wt/server run start",
     "m0:check": "node scripts/m0-check.js",

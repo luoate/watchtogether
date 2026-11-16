@@ -46,6 +46,7 @@ export class PollSession {
           }
           this.cursor = snapshot.envelopes.at(-1)?.seq || this.cursor;
         }
+        if (!this.active) return;
         const update = await this.request(`poll?after=${this.cursor}`, null, 'GET');
         if (!this.active) return;
         const recovered = !this.connected;
@@ -74,6 +75,7 @@ export class PollSession {
         if (error.status === 401) this.token = '';
         delay = Math.min(delay * 2, 10_000);
       }
+      if (!this.active) return;
       await new Promise(resolve => {
         this.wakeResolver = resolve;
         this.timer = setTimeout(() => {
@@ -84,7 +86,13 @@ export class PollSession {
       });
     }
   }
-  send(envelope) {
+  send(envelope, action = 'messages') {
+    // Signals are ephemeral: one attempt, independent of history's retry queue.
+    if (action === 'signals') {
+      if (!this.active) return Promise.reject(new Error('disconnected'));
+      return this.request('signals', envelope);
+    }
+    if (action !== 'messages') return Promise.reject(new Error('invalid send action'));
     const task = this.queue.then(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         if (!this.active) throw new Error('disconnected');
@@ -99,7 +107,6 @@ export class PollSession {
     return task;
   }
   wake() {
-    if (!this.active) return;
     clearTimeout(this.timer);
     this.timer = null;
     const wake = this.wakeResolver;
@@ -126,10 +133,29 @@ export function pollingRoom(base) {
   let stopped = false;
   let presence = '';
   let agent;
+  const signalSequences = new Map();
   const notify = async (name, value) => {
     for (const handler of [...(listeners.get(name) || [])]) await handler(value);
   };
+  const signals = async snapshot => {
+    for (const envelope of snapshot.signals || []) {
+      if (envelope.channel !== 'signal' || typeof envelope.senderId !== 'string'
+        || typeof envelope.sessionId !== 'string' || !envelope.sessionId.trim()
+        || !['status', 'request', 'response'].includes(envelope.slot)
+        || !Number.isInteger(envelope.clientSeq)
+        || !Number.isFinite(envelope.expiresAt)
+        || (Number.isFinite(snapshot.serverTime) && envelope.expiresAt <= snapshot.serverTime)) continue;
+      const key = JSON.stringify([envelope.senderId, envelope.sessionId, envelope.slot]);
+      if (signalSequences.has(key) && envelope.clientSeq <= signalSequences.get(key)) continue;
+      signalSequences.delete(key);
+      signalSequences.set(key, envelope.clientSeq);
+      // Keep replay memory bounded, without letting repeated snapshots refresh it.
+      if (signalSequences.size > 1024) signalSequences.delete(signalSequences.keys().next().value);
+      await notify('room:signal', envelope);
+    }
+  };
   const metadata = async snapshot => {
+    socket.signalSupported = snapshot.signalSupported === true;
     const next = JSON.stringify(snapshot.participants);
     if (next !== presence) { presence = next; await notify('presence:update', snapshot.participants); }
     if (agent !== snapshot.agentConnected) { agent = snapshot.agentConnected; await notify('agent:status', { connected: agent }); }
@@ -137,24 +163,51 @@ export function pollingRoom(base) {
   const socket = {
     active: true,
     connected: false,
+    signalSupported: false,
     on(name, handler) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(handler); return socket; },
     off(name, handler) { listeners.set(name, (listeners.get(name) || []).filter(fn => fn !== handler)); return socket; },
     emit(name, payload, ack) {
+      if (name === 'room:signal') {
+        const task = stopped || !session
+          ? Promise.reject(new Error('disconnected'))
+          : session.send(payload, 'signals');
+        return task.then(result => {
+          ack?.(result);
+          return result;
+        }, error => {
+          if (error.status === 404) socket.signalSupported = false;
+          try { ack?.({ ok: false, error: error.message }); } catch { /* Preserve the send failure. */ }
+          throw error;
+        });
+      }
+      if (name === 'room:msg') {
+        const task = stopped || !session
+          ? Promise.reject(new Error('disconnected'))
+          : session.send(payload);
+        return task.catch(async error => {
+          try { await notify('connect_error', error); } catch { /* Preserve the send failure. */ }
+          throw error;
+        });
+      }
       if (stopped) return;
       if (name === 'room:join') {
         session?.close();
+        signalSequences.clear();
+        socket.signalSupported = false;
         const current = new PollSession(base, { ...payload, kind: 'web' }, {
           join: async snapshot => {
             if (session !== current) return;
             socket.connected = true;
             ack?.({ ok: true });
-            await notify('room:snapshot', snapshot);
             await metadata(snapshot);
+            await notify('room:snapshot', snapshot);
+            await signals(snapshot);
           },
           update: async snapshot => {
             if (session !== current) return;
             await metadata(snapshot);
             for (const e of snapshot.envelopes) await notify('room:msg', e);
+            await signals(snapshot);
           },
           reconnecting: error => {
             if (session !== current) return;
@@ -181,8 +234,6 @@ export function pollingRoom(base) {
           },
         });
         session = current;
-      } else if (name === 'room:msg') {
-        return session?.send(payload).catch(error => notify('connect_error', error));
       } else if (name === 'agent:token:request') {
         const reply = typeof payload === 'function' ? payload : ack;
         session?.request('agent-token').then(reply).catch(error => reply?.({ ok: false, error: error.message }));

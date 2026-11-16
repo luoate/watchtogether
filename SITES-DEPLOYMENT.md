@@ -185,6 +185,49 @@ Agent pairing grants last 24 hours; the global computer controller simply asks
 `computer-join` for a fresh grant when it reconnects or when a room rejects an
 expired token with 401, so a paired extension does not need to be paired again.
 
+## Ephemeral encrypted signals (stage 2)
+
+Apply `drizzle/0006_room_signals.sql` before publishing the updated Worker.
+It adds a three-slot `room_signals` table bound to the web session's token hash
+with cascading deletion and a takeover cleanup trigger. This is separate from
+`envelopes`; it never allocates history sequence numbers or updates room activity
+or session heartbeats.
+
+Both backends accept the existing opaque envelope fields
+`{ v: 1, roomId, senderId, clientSeq, nonce, ciphertext }` extended with
+`{ channel: 'signal', slot: 'status' | 'request' | 'response', sessionId }`.
+`senderId` and the nonempty `sessionId` must exactly match the authenticated,
+currently joined web session (the page's joined session ID, not its bearer token
+or token hash). Agents cannot publish signals. Status/request ciphertext is
+limited to 16,384 base64url characters; response uses the existing envelope cap.
+Unknown fields are never relayed. No plaintext playback state is accepted or
+interpreted by either server.
+
+- Node accepts `room:signal(payload, ack)` and acknowledges `{ ok: true }` or
+  `{ ok: false, error }`; accepted updates fan out only to web sockets as
+  `room:signal`. Its `room:snapshot` adds `signalSupported: true` and `signals`.
+- Worker accepts `POST /api/rooms/:id/signals` with the room web-session Bearer
+  credential and returns `{ ok: true }`; errors use the normal HTTP `{ error }`
+  response (`429 signal_rate_limited` for a newer update within 250 ms).
+  Join/poll snapshots add `signalSupported: true` and `signals` independently
+  of the history cursor.
+
+Each accepted signal is server-stamped with `serverTime` and
+`expiresAt = serverTime + 10000`. Only the latest update per authenticated
+session and slot is kept. Slots have independent 250 ms minimum write intervals.
+An equal/older `clientSeq` is acknowledged but ignored, without TTL refresh;
+sequence watermarks survive payload expiry until the session ends, so replay
+cannot revive an expired signal. Reads exclude expired signals and inactive
+sessions. Takeover and leave remove the session's signals, and room/session
+removal cascades; Worker maintenance clears expired ciphertext and expired-session
+rows. History endpoints reject `channel: 'signal'` instead of silently inserting
+it into durable room history. Signals do not keep an otherwise idle room alive.
+
+Run `npm run sites:check` for actual Worker HTTP/SQL authorization, spoofing,
+slot limits, rate/sequence/TTL and lifecycle tests. Run
+`node scripts/node-signals-check.js` for a short-lived Node Socket.IO integration
+check; it starts an isolated child service and shuts it down in `finally`.
+
 ## Extension
 
 Reload `apps/extension` from Chrome's extension manager after updating. Sign in
