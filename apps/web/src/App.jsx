@@ -4590,7 +4590,10 @@ function Room({ roomId, account, onLogout }) {
   // Warm the exact variant that showItem will use next. The scheduler watches
   // media seconds, not a fixed timer: it reduces speculative loading whenever
   // the visible video is still filling, stops once the next item has a useful head
-  // start, and does nothing on Save-Data or a slow mobile link.
+  // start, and does nothing on Save-Data or a slow mobile link. A solo room has
+  // one player, so it starts prefetching earlier and with a smaller head: the
+  // bytes are only for the local screen, not for a room of viewers sharing one
+  // connection budget.
   useEffect(() => {
     const video = prefetchRef.current;
     if (!video || !prefetchUrl || !joined) return undefined;
@@ -4600,6 +4603,9 @@ function Room({ roomId, account, onLogout }) {
       return undefined;
     }
     if (document.visibilityState !== 'visible') return undefined;
+
+    const minStartSeconds = isSoloRoom ? 1.5 : PREFETCH_MIN_START_SECONDS;
+    const headSeconds = isSoloRoom ? 2 : 8;
 
     let cancelled = false;
     let warming = false;
@@ -4636,8 +4642,8 @@ function Room({ roomId, account, onLogout }) {
       const main = videoRef.current;
       const mainStarved = !main
         || main.paused
-        || main.currentTime < PREFETCH_MIN_START_SECONDS
-        || bufferedAhead(main) < 8
+        || main.currentTime < minStartSeconds
+        || bufferedAhead(main) < headSeconds
         || main.readyState < 3
         || main.seeking
         || bufferingRef.current;
@@ -4660,7 +4666,7 @@ function Room({ roomId, account, onLogout }) {
     }
 
     // Let the current item start cleanly before the first prefetch request.
-    const startTimer = window.setTimeout(tick, PREFETCH_MIN_START_SECONDS * 1000);
+    const startTimer = window.setTimeout(tick, minStartSeconds * 1000);
     return () => {
       cancelled = true;
       window.clearTimeout(startTimer);
@@ -4672,7 +4678,7 @@ function Room({ roomId, account, onLogout }) {
         // The element may already be detached.
       }
     };
-  }, [prefetchUrl, joined, queueCursor, localPlaybackEnabled]);
+  }, [prefetchUrl, joined, queueCursor, localPlaybackEnabled, isSoloRoom]);
 
   if (!roomKey && roomInfoState === 'loading') {
     return (
@@ -4998,13 +5004,13 @@ function Room({ roomId, account, onLogout }) {
                   onTouchStart={onTouchStart}
                 >
                   {localPlaybackEnabled ? <video
-                    key={roomSyncRef.current.generation}
+                    key={isSoloRoom ? undefined : roomSyncRef.current.generation}
                     ref={videoRef}
                     data-item-id={currentItem.id}
                     src={variant?.url || ''}
                     poster={currentItem.poster || undefined}
                     playsInline
-                    preload={waitRef.current?.generation === roomSyncRef.current.generation ? 'auto' : 'metadata'}
+                    preload={isSoloRoom ? 'auto' : (waitRef.current?.generation === roomSyncRef.current.generation ? 'auto' : 'metadata')}
                     referrerPolicy="no-referrer"
                     onClick={onVideoClick}
                     onLoadStart={() => setLoading(true)}
