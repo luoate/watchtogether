@@ -26,6 +26,16 @@ export function eventFields(event, currentItemId = '') {
   if (event.type === MSG.ITEM) return !currentItemId || event.mode !== 'append' ? selection : ['queue'];
   if (event.type === MSG.QUEUE_EDIT) return event.action === 'remove' && event.itemId === currentItemId ? selection : ['queue'];
   if ([MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) return !currentItemId || event.autoPlay ? selection : ['queue'];
+  // Accepting a candidate both removes it from the shared batch and inserts it
+  // into the queue. "Next" also changes the selected item and playback anchor,
+  // so it carries the same three fields as a queue jump; a tail insert only
+  // changes the queue. Requests, results and settings deliberately stay
+  // outside the queue/selection/playback clocks.
+  if (event.type === MSG.RECOMMEND_ACTION && event.action === 'accept') {
+    return event.placement === 'next' || !currentItemId
+      ? ['queue', 'selection', 'playback']
+      : ['queue'];
+  }
   return [];
 }
 export function generationOf(v) { return v ? `${v.counter}:${v.actor}` : ''; }

@@ -2,6 +2,16 @@ import { createCipher, randomId } from './crypto.js';
 import { PollingAgent } from './polling.js';
 import { discover, mulberry32 } from './discovery.js';
 import { BloomFilter } from './seen.js';
+import {
+  RECOMMEND_AUTO_LIMIT,
+  RECOMMEND_BATCH_TTL_MS,
+  RECOMMEND_MANUAL_LIMIT,
+  RECOMMEND_MAX_SOURCES,
+  RECOMMEND_REQUEST_TTL_MS,
+  recommendationRandom,
+  recommendationSeed,
+  selectRecommendations,
+} from './recommendation.js';
 import { resolveTweet } from './syndication.js';
 import { fetchRelatedFromTab, fetchTweetFromTab, searchVideosFromTab } from './feed.js';
 
@@ -118,6 +128,7 @@ export class RoomAgent {
     this.pingTimer = null;
     this.discoveryChain = Promise.resolve();
     this.searchChain = Promise.resolve();
+    this.recommendRequests = new Set();
     this.stopped = false;
     this.status = { connected: false, roomId: this.cfg.roomId };
   }
@@ -546,6 +557,161 @@ export class RoomAgent {
     }
   }
 
+  async recommendSource(source, context) {
+    const kind = source.kind;
+    const queries = kind === 'related'
+      ? ['']
+      : (Array.isArray(source.queries) ? source.queries : [])
+        .map(query => String(query || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120))
+        .filter(Boolean)
+        .slice(0, 2);
+    if (kind === 'related' && !/^\d{5,25}$/.test(String(source.seedId || ''))) {
+      throw new Error('推荐缺少种子视频');
+    }
+    if (!queries.length) throw new Error('推荐来源没有关键词');
+
+    const pools = [];
+    let rawCount = 0;
+    for (const query of queries) {
+      if (Date.now() >= context.deadline - 4_000) throw new Error('推荐请求剩余时间不足');
+      const seed = recommendationSeed(context.shuffleSeed, kind, query, source.seedId || '');
+      const random = recommendationRandom(seed);
+      const fetchPage = kind === 'related'
+        ? cursor => fetchRelatedFromTab({
+          seedId: String(source.seedId),
+          seedHandle: String(source.seedHandle || ''),
+          cursor,
+        })
+        : cursor => searchVideosFromTab({ query, cursor });
+      const result = await discover({
+        fetchPage,
+        convert: toFeedItem,
+        excludeIds: context.excludeIds,
+        excludeFilters: context.excludeFilters,
+        seedId: kind === 'related' ? String(source.seedId) : '',
+        cursor: '',
+        random,
+      });
+      rawCount += result.rawCount;
+      for (const item of result.items) context.excludeIds.push(item.id);
+      pools.push({
+        kind,
+        topic: kind === 'related' ? '' : query,
+        weight: context.weight / queries.length,
+        items: result.items,
+      });
+    }
+    return { pools, rawCount };
+  }
+
+  async handleRecommend(event) {
+    const requestId = String(event.requestId || '').slice(0, 80);
+    const batchId = String(event.batchId || '').slice(0, 80);
+    if (!/^[A-Za-z0-9_-]{3,80}$/.test(requestId) || !/^[A-Za-z0-9_-]{3,80}$/.test(batchId)) {
+      await this.replyError(requestId, 'invalid recommendation request');
+      return;
+    }
+    if (this.recommendRequests.has(requestId)) return;
+    const now = Date.now();
+    const expiresAt = Number(event.expiresAt) || 0;
+    // Replayed history from before this connection must not trigger new
+    // upstream work. A request that is still live is allowed to answer.
+    if (expiresAt && expiresAt <= now) return;
+    this.recommendRequests.add(requestId);
+    if (this.recommendRequests.size > 100) {
+      this.recommendRequests.delete(this.recommendRequests.values().next().value);
+    }
+
+    const origin = event.origin === 'auto' ? 'auto' : 'manual';
+    const requestedLimit = Number(event.limit);
+    const limit = origin === 'auto'
+      ? RECOMMEND_AUTO_LIMIT
+      : Math.min(RECOMMEND_MANUAL_LIMIT, Math.max(1, Math.floor(requestedLimit) || RECOMMEND_MANUAL_LIMIT));
+    const deadline = Math.min(
+      expiresAt || now + RECOMMEND_REQUEST_TTL_MS,
+      now + RECOMMEND_REQUEST_TTL_MS,
+    );
+    const shuffleSeed = Number(event.shuffleSeed) || now;
+    const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
+      .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id))
+      .slice(-2500);
+    const excludeFilters = (Array.isArray(event.excludeFilters) ? event.excludeFilters : [])
+      .filter(value => typeof value === 'string')
+      .slice(0, 6)
+      .map(value => BloomFilter.fromBase64(value))
+      .filter(Boolean);
+    // Local recommendation cooldowns travel in their own filter so they never
+    // push out the six room-member seen filters above.
+    if (typeof event.cooldownBloom === 'string') {
+      const cooldown = BloomFilter.fromBase64(event.cooldownBloom);
+      if (cooldown) excludeFilters.push(cooldown);
+    }
+
+    const sources = (Array.isArray(event.sources) ? event.sources : [])
+      .filter(source => source && ['interest', 'related', 'explore'].includes(source.kind))
+      .slice(0, RECOMMEND_MAX_SOURCES);
+    const pools = [];
+    const failures = [];
+    let rawCount = 0;
+    for (const source of sources) {
+      if (Date.now() >= deadline - 8_000) {
+        failures.push({ kind: source.kind, message: '剩余时间不足，未再获取新来源' });
+        break;
+      }
+      const weight = Math.max(1, Math.round(Number(source.weight) || 1));
+      try {
+        const result = await this.recommendSource(source, {
+          shuffleSeed,
+          deadline,
+          weight,
+          excludeIds,
+          excludeFilters,
+        });
+        pools.push(...result.pools);
+        rawCount += result.rawCount;
+      } catch (error) {
+        failures.push({ kind: source.kind, message: String(error?.message || error).slice(0, 200) });
+      }
+    }
+
+    const selected = selectRecommendations(pools, { limit, seed: shuffleSeed });
+    const requester = /^[A-Za-z0-9_-]{3,64}$/.test(String(event.requester || ''))
+      ? String(event.requester)
+      : '';
+    const version = event.version && Number.isSafeInteger(event.version.counter)
+      && event.version.counter > 0 && typeof event.version.actor === 'string'
+      && event.version.actor.length <= 160
+      ? { counter: event.version.counter, actor: event.version.actor }
+      : undefined;
+    const batchExpiresAt = Math.min(
+      Number(event.batchExpiresAt) || now + RECOMMEND_BATCH_TTL_MS,
+      now + RECOMMEND_BATCH_TTL_MS,
+    );
+
+    await this.reply({
+      type: 'recommend:items',
+      requestId,
+      batchId,
+      requester,
+      version,
+      origin,
+      items: selected.items,
+      failures: failures.slice(0, 6),
+      rawCount,
+      batchExpiresAt,
+    });
+    await this.report({
+      connected: this.isConnected(),
+      roomId: this.cfg.roomId,
+      at: Date.now(),
+      lastRecommendAt: Date.now(),
+      lastRecommendRequestId: requestId,
+      lastRecommendCount: selected.items.length,
+      lastRecommendRawCount: rawCount,
+      lastRecommendError: failures.length ? failures.map(failure => failure.message).join('；').slice(0, 300) : '',
+    });
+  }
+
   async onEnvelope(envelope) {
     if (!this.cipher || !envelope) return;
     let event;
@@ -569,6 +735,13 @@ export class RoomAgent {
     if (event?.type === 'search:request') {
       this.searchChain = this.searchChain.then(() => this.handleSearch(event)).catch(() => {});
       await this.searchChain;
+      return;
+    }
+    if (event?.type === 'recommend:request') {
+      // Recommendations share the feed chain so several sources never flood
+      // x.com at once. Manual search keeps its own chain and stays available.
+      this.discoveryChain = this.discoveryChain.then(() => this.handleRecommend(event)).catch(() => {});
+      await this.discoveryChain;
     }
   }
 }

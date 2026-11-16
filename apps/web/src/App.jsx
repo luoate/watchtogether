@@ -5,9 +5,14 @@ import {
   MAX_FEED_BATCH,
   MAX_QUEUE_ITEMS,
   MSG,
+  RECOMMEND_AUTO_LIMIT,
+  RECOMMEND_BATCH_TTL_MS,
+  RECOMMEND_MANUAL_LIMIT,
+  RECOMMEND_REQUEST_TTL_MS,
   ROOM_CAPACITY,
   buildSeenBloom,
   generateRoomKey,
+  planRecommendationSources,
   publicRoomKey,
   randomId,
   seenExclusionIds,
@@ -23,6 +28,7 @@ import {
 import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
 import { RoomDialog } from './RoomDialog.jsx';
+import { RecommendationPanel } from './RecommendationPanel.jsx';
 import { sendRoomEvent, queueAdmission, confirmationStillValid } from './interaction.js';
 import {
   cleanFavorites,
@@ -55,6 +61,20 @@ import {
 } from './library-sync.js';
 import { autoFeedKey, editQueue, insertNext, insertQueue, selectQueueItem } from './queue.js';
 import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen, rememberItems } from './seen.js';
+import {
+  acceptRecommendationAction,
+  acceptRecommendationRequest,
+  acceptRecommendationResult,
+  acceptRecommendationSettings,
+  createRecommendationState,
+  failRecommendation,
+  loadRecommendationMemory,
+  recommendationCooldownBloom,
+  recommendationRequestIdValid,
+  recordRecommendationExposure,
+  recordRecommendationRejection,
+  saveRecommendationMemory,
+} from './recommendation-state.js';
 import { roomPositionMs } from './playback-clock.js';
 import { clockIsFresh, playbackCorrection } from './playback-sync.js';
 import { SYNC_PROTOCOL, RECOVERY_MS, READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, recoveryWins, freshStatus, eligiblePeers, readinessDecision, bufferedAhead, mediaReady, serialIngress } from './room-sync.js';
@@ -1184,6 +1204,22 @@ function Room({ roomId, account, onLogout }) {
   const [requestFeedback, setRequestFeedback] = useState(null);
   const lastDiscoveryRef = useRef(null);
   const feedTimeoutRef = useRef(null);
+  const [recommendation, setRecommendation] = useState(() => createRecommendationState());
+  const recommendationRef = useRef(recommendation);
+  recommendationRef.current = recommendation;
+  const recommendPendingRef = useRef('');
+  const recommendTimeoutRef = useRef(null);
+  const recommendExpiryRef = useRef(null);
+  const recommendAutoRef = useRef(null);
+  const recommendAttemptsRef = useRef(new Set());
+  const recommendOpsRef = useRef(new Set());
+  const recommendExposureRef = useRef('');
+  const recommendMemoryRef = useRef(null);
+  if (recommendMemoryRef.current === null) {
+    recommendMemoryRef.current = loadRecommendationMemory(user.id, roomId);
+  }
+  const autoRefillSupportedRef = useRef(true);
+  const recommendScopeRef = useRef(`${user.id}:${roomId}`);
   const actionBusyRef = useRef(false);
   const [controlsAwake, setControlsAwake] = useState(true);
   const [queue, setQueue] = useState([]);
@@ -1320,6 +1356,7 @@ function Room({ roomId, account, onLogout }) {
 
   const roomSyncRef = useRef(createRoomState());
   const intentClockRef = useRef(null);
+  const recommendClockRef = useRef(null);
   if (!intentClockRef.current) intentClockRef.current = createIntentClock(`${clientIdRef.current}/${sessionIdRef.current}`);
   const signalIngressRef = useRef(serialIngress());
   const peerStatusRef = useRef(new Map());
@@ -1499,11 +1536,77 @@ function Room({ roomId, account, onLogout }) {
 
   useEffect(() => () => {
     clearTimeout(futureStartRef.current);
+    clearTimeout(recommendTimeoutRef.current);
+    clearTimeout(recommendExpiryRef.current);
     waitRef.current = null;
     recoveryRef.current = null;
     if (seenBroadcastTimerRef.current) clearTimeout(seenBroadcastTimerRef.current);
     socketRef.current?.disconnect();
   }, []);
+
+  // Candidate batches and their cooldowns belong to one account in one room.
+  // Switching either starts from a clean slate; history replay then rebuilds
+  // only the batches that are still alive.
+  useEffect(() => {
+    const scope = `${user.id}:${roomId}`;
+    if (recommendScopeRef.current === scope) return;
+    recommendScopeRef.current = scope;
+    recommendPendingRef.current = '';
+    recommendAutoRef.current = null;
+    recommendAttemptsRef.current.clear();
+    recommendOpsRef.current.clear();
+    recommendExposureRef.current = '';
+    autoRefillSupportedRef.current = true;
+    recommendClockRef.current = null;
+    clearRecommendTimeout();
+    clearTimeout(recommendExpiryRef.current);
+    recommendExpiryRef.current = null;
+    recommendMemoryRef.current = loadRecommendationMemory(user.id, roomId);
+    commitRecommendation(createRecommendationState());
+  }, [roomId, user.id]);
+
+  // If the requesting tab leaves before the extension answers, peers would stay
+  // on "正在找" forever. The requester keeps its own sealed-event timeout (which
+  // also turns off auto refill for an outdated extension); everyone else clears
+  // the stale loading state just after the request TTL.
+  useEffect(() => {
+    clearTimeout(recommendExpiryRef.current);
+    recommendExpiryRef.current = null;
+    const state = recommendation;
+    if (state.status !== 'loading' || !state.expiresAt) return undefined;
+    if (state.requester === clientIdRef.current) return undefined;
+    const requestId = state.requestId;
+    recommendExpiryRef.current = setTimeout(() => {
+      recommendExpiryRef.current = null;
+      const current = recommendationRef.current;
+      if (current.status !== 'loading' || current.requestId !== requestId) return;
+      if (current.expiresAt > Date.now()) return;
+      updateRecommendation(latest => failRecommendation(
+        latest,
+        requestId,
+        '推荐请求超时，可以重新换一批',
+        { status: 'empty' },
+      ));
+    }, Math.max(0, state.expiresAt + 5_000 - Date.now()));
+    return () => {
+      clearTimeout(recommendExpiryRef.current);
+      recommendExpiryRef.current = null;
+    };
+  }, [recommendation.status, recommendation.expiresAt, recommendation.requestId, recommendation.requester]);
+
+  // Seeing the candidate list counts as an exposure. Merely receiving a batch
+  // in a closed drawer does not, so the same items can still appear later.
+  useEffect(() => {
+    const state = recommendationRef.current;
+    if (!state.items.length || !state.batchId || sideTab !== 'discover') return;
+    if (window.innerWidth <= 1020 && !drawerOpen) return;
+    const key = `${state.batchId}:${state.items.map(item => item.id).join(',')}`;
+    if (recommendExposureRef.current === key) return;
+    recommendExposureRef.current = key;
+    saveRecommendationMemoryState(
+      recordRecommendationExposure(recommendMemoryRef.current, state.items, Date.now()),
+    );
+  }, [recommendation.items, recommendation.batchId, sideTab, drawerOpen]);
 
   useEffect(() => {
     const list = chatListRef.current;
@@ -1917,6 +2020,347 @@ function Room({ roomId, account, onLogout }) {
     };
   }
 
+  function recommendClock() {
+    if (!recommendClockRef.current) recommendClockRef.current = createIntentClock(clientIdRef.current);
+    return recommendClockRef.current;
+  }
+
+  function commitRecommendation(next) {
+    recommendationRef.current = next;
+    setRecommendation(next);
+    return next;
+  }
+
+  function updateRecommendation(updater) {
+    const next = updater(recommendationRef.current);
+    return next === recommendationRef.current ? next : commitRecommendation(next);
+  }
+
+  function clearRecommendTimeout() {
+    if (recommendTimeoutRef.current) {
+      clearTimeout(recommendTimeoutRef.current);
+      recommendTimeoutRef.current = null;
+    }
+  }
+
+  function finishRecommendRequest(requestId = '') {
+    if (!requestId || recommendPendingRef.current === requestId) {
+      recommendPendingRef.current = '';
+      clearRecommendTimeout();
+    }
+    if (recommendAutoRef.current?.requestId === requestId) recommendAutoRef.current = null;
+  }
+
+  // Recommendation results go through the same item sanitizer as feed/search
+  // results. The source tag is only a short label; never trust it as markup.
+  function sanitizeRecommendationItems(list, limit) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of Array.isArray(list) ? list : []) {
+      const item = sanitizeItem(raw);
+      if (!item || seen.has(item.id)) continue;
+      const kind = ['interest', 'related', 'explore'].includes(raw?.recommendSource?.kind)
+        ? raw.recommendSource.kind
+        : '';
+      if (kind) {
+        item.recommendSource = {
+          kind,
+          topic: String(raw.recommendSource.topic || '')
+            .replace(/[\u0000-\u001f\u007f]/g, ' ')
+            .slice(0, 40),
+        };
+      }
+      seen.add(item.id);
+      out.push(item);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  function recommendationRequestFields(seed) {
+    return {
+      ...seenRequestFields(),
+      shuffleSeed: seed,
+      cooldownBloom: recommendationCooldownBloom(recommendMemoryRef.current),
+    };
+  }
+
+  function saveRecommendationMemoryState(memory) {
+    recommendMemoryRef.current = memory;
+    saveRecommendationMemory(user.id, roomId, memory);
+  }
+
+  // One request in flight. The extension performs the upstream work; every
+  // client receives the same encrypted batch and no client re-shuffles it.
+  async function requestRecommendation({ origin = 'manual', mode = 'mixed' } = {}) {
+    const automatic = origin === 'auto';
+    if (automatic && (!recommendationRef.current.autoRefill || !autoRefillSupportedRef.current)) return false;
+    if (recommendPendingRef.current) {
+      if (!automatic) setStatus('正在找一批推荐，请稍候');
+      return false;
+    }
+    if (feedPendingRef.current || searchPendingRef.current) {
+      if (!automatic) setStatus('正在搜索，等这批结果回来再推荐');
+      return false;
+    }
+    if (!canRequestDiscovery()) return false;
+    if (!agentConnectedRef.current) {
+      setStatus(automatic ? '电脑端扩展未连接，暂时不能自动补充' : '电脑端扩展未连接，无法随机推荐');
+      return false;
+    }
+
+    const seed = Math.floor(Math.random() * 0x7fffffff);
+    const sources = planRecommendationSources({
+      topics: topicsRef.current,
+      currentItem: currentItemRef.current,
+      mode,
+      seed,
+    });
+    const requestId = randomId('rc-');
+    const batchId = randomId('rb-');
+    const version = recommendClock().next();
+    const now = Date.now();
+    const request = {
+      type: MSG.RECOMMEND_REQUEST,
+      requestId,
+      batchId,
+      requester: clientIdRef.current,
+      version,
+      origin: automatic ? 'auto' : 'manual',
+      mode,
+      sources,
+      limit: automatic ? RECOMMEND_AUTO_LIMIT : RECOMMEND_MANUAL_LIMIT,
+      createdAt: now,
+      expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
+      batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+      userId: user.id,
+      ...recommendationRequestFields(seed),
+    };
+
+    recommendPendingRef.current = requestId;
+    clearRecommendTimeout();
+    if (automatic) {
+      recommendAutoRef.current = { requestId, batchId, requester: clientIdRef.current };
+    } else {
+      updateRecommendation(state => acceptRecommendationRequest(state, request, { now }));
+      setStatus(mode === 'explore' ? '正在换一批不同口味的推荐…' : '正在随机找一批推荐…');
+    }
+
+    const outcome = await sendEvent(request);
+    if (recommendPendingRef.current !== requestId) return false;
+    if (!outcome.ok) {
+      finishRecommendRequest(requestId);
+      if (automatic) setStatus(outcome.message);
+      else updateRecommendation(state => failRecommendation(state, requestId, outcome.message));
+      return false;
+    }
+
+    recommendTimeoutRef.current = setTimeout(() => {
+      if (recommendPendingRef.current !== requestId) return;
+      finishRecommendRequest(requestId);
+      // A single silent timeout means the paired extension predates this
+      // protocol. Auto refill is then disabled for this connection, while
+      // manual search and the old feed paths keep working.
+      autoRefillSupportedRef.current = false;
+      if (automatic) {
+        setStatus('自动推荐没有响应，本次连接已关闭自动补充；手动搜索仍可使用');
+      } else {
+        updateRecommendation(state => failRecommendation(
+          state,
+          requestId,
+          '电脑端 70 秒内没有返回推荐。旧版扩展需要更新到 0.6.3 并重新加载；更新前“换一批”不可用。',
+        ));
+        setStatus('推荐请求超时，请更新电脑端扩展后重试');
+      }
+    }, RECOMMEND_REQUEST_TTL_MS + 5_000);
+    return true;
+  }
+
+  function handleRecommendRequestEvent(event) {
+    if (!recommendationRequestIdValid(event.requestId) || !recommendationRequestIdValid(event.batchId)) return;
+    recommendClock().observe(event.version);
+    if (event.origin !== 'manual') return;
+    if (event.requester === clientIdRef.current) return;
+    if (Date.now() >= Number(event.expiresAt)) return;
+    updateRecommendation(state => acceptRecommendationRequest(state, event, { now: Date.now() }));
+  }
+
+  function handleRecommendItemsEvent(event) {
+    if (!recommendationRequestIdValid(event.requestId) || !recommendationRequestIdValid(event.batchId)) return;
+    recommendClock().observe(event.version);
+    const auto = recommendAutoRef.current;
+    if (auto && auto.requestId === event.requestId && auto.batchId === event.batchId) {
+      finishRecommendRequest(event.requestId);
+      if (replayingRef.current || auto.requester !== clientIdRef.current) return;
+      if (!recommendationRef.current.autoRefill || !autoRefillSupportedRef.current) return;
+      const remaining = queueRef.current.length - queueCursorRef.current - 1;
+      if (remaining > 2 || queueRef.current.length >= MAX_QUEUE_ITEMS) {
+        setStatus('队列已经变化，跳过这次自动补充');
+        return;
+      }
+      const items = sanitizeRecommendationItems(event.items, RECOMMEND_AUTO_LIMIT)
+        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      if (!items.length) {
+        setStatus('自动推荐没有找到新的可播放内容');
+        return;
+      }
+      void sendEvent({ type: MSG.QUEUE_ADD, items }).then(outcome => {
+        if (outcome.ok) setStatus(`已自动补充 ${items.length} 条推荐到队尾`);
+        else setStatus(outcome.message);
+      });
+      return;
+    }
+
+    if (event.origin !== 'manual') return;
+    if (recommendPendingRef.current === event.requestId) finishRecommendRequest(event.requestId);
+    const items = sanitizeRecommendationItems(event.items, RECOMMEND_MANUAL_LIMIT);
+    const next = acceptRecommendationResult(recommendationRef.current, event, items, { now: Date.now() });
+    if (next === recommendationRef.current) return;
+    commitRecommendation(next);
+    if (next.status === 'empty') {
+      setStatus(event.failures?.length
+        ? '这批推荐没有新内容，部分来源没有返回；可换一批或换口味'
+        : '这批推荐没有新的可播放内容，换一批试试');
+    } else {
+      setStatus(`已收到 ${next.items.length} 条随机候选，不会自动播放`);
+    }
+  }
+
+  // Shared by the local click and by remote envelopes. The click goes through
+  // this first (with the same opId the echo carries), so the room reacts at
+  // once and a slow or failed round trip cannot leave the local versions ahead
+  // of its own queue.
+  function applyRecommendAction(event, { serverTime, senderId, quiet = false }) {
+    const batchId = String(event.batchId || '');
+    const itemId = String(event.itemId || '');
+    if (!itemId) return;
+    const removeCandidate = () => {
+      const next = acceptRecommendationAction(recommendationRef.current, { batchId, itemId });
+      if (next !== recommendationRef.current) commitRecommendation(next);
+    };
+
+    if (event.action === 'reject') {
+      // The batch is room-shared, so a room rejection is remembered in every
+      // member's own cooldown list. Otherwise the next person's request could
+      // bring back an item the room already hid.
+      const rejected = sanitizeItem(event.item);
+      if (rejected && rejected.id === itemId) {
+        saveRecommendationMemoryState(
+          recordRecommendationRejection(recommendMemoryRef.current, rejected, Date.now()),
+        );
+      }
+      removeCandidate();
+      if (!quiet) setStatus(isSoloRoom ? '已隐藏这条推荐' : '已为房间隐藏这条推荐');
+      return;
+    }
+    if (event.action !== 'accept') return;
+
+    const item = sanitizeItem(event.item);
+    if (!item || item.id !== itemId) return;
+    const admission = queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS);
+    if (admission !== 'ready') {
+      removeCandidate();
+      if (!quiet) setStatus(admission === 'duplicate' ? '这条已经在队列里了' : '队列已满，先清理一些再加入');
+      return;
+    }
+    const placement = event.placement === 'tail' ? 'tail' : 'next';
+    const afterItemId = /^\d{5,25}$/.test(String(event.afterItemId || ''))
+      ? String(event.afterItemId)
+      : (currentItemRef.current?.id || '');
+    const result = placement === 'tail'
+      ? insertQueue(queueRef.current, [item], '')
+      : insertQueue(queueRef.current, [item], afterItemId);
+    if (!result.added) {
+      removeCandidate();
+      if (!quiet) setStatus('队列已满，先清理一些再加入');
+      return;
+    }
+    const index = result.items.findIndex(entry => entry.id === item.id);
+    if (placement === 'next' || !currentItemRef.current) {
+      showItem(result.items, index, {
+        paused: true,
+        anchorServerMs: serverTime,
+        updatedBy: senderId,
+      });
+      if (!quiet) setStatus(placement === 'next'
+        ? `已把 @${item.handle || item.id} 排到下一条，保持暂停`
+        : `已加入队列：@${item.handle || item.id}`);
+    } else {
+      commitQueue(result.items);
+      if (!quiet) setStatus(`已加入队列：@${item.handle || item.id}（共 ${result.items.length} 条）`);
+    }
+    removeCandidate();
+  }
+
+  function handleRecommendActionEvent(event, envelope) {
+    const opId = String(event.opId || '');
+    if (!recommendationRequestIdValid(opId) || recommendOpsRef.current.has(opId)) return;
+    recommendOpsRef.current.add(opId);
+    if (recommendOpsRef.current.size > 200) {
+      recommendOpsRef.current.delete(recommendOpsRef.current.values().next().value);
+    }
+    applyRecommendAction(event, {
+      serverTime: envelope.serverTime,
+      senderId: envelope.senderId,
+      quiet: replayingRef.current,
+    });
+  }
+
+  function handleRecommendSettingsEvent(event) {
+    recommendClock().observe(event.version);
+    updateRecommendation(state => acceptRecommendationSettings(state, event));
+  }
+
+  function recommendCandidateAction(item, action, placement = 'next') {
+    if (!item) return;
+    const batchId = recommendationRef.current.batchId;
+    if (!batchId) return;
+    if (action === 'accept') {
+      const admission = queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS);
+      if (admission !== 'ready') {
+        setStatus(admission === 'duplicate' ? '这条已经在队列里了' : '队列已满，先清理一些再加入');
+        return;
+      }
+    }
+    // Stamp, apply and remember the operation before the encrypted round trip,
+    // exactly like a queue jump: the click is immediate, the echoed event is
+    // deduplicated by opId, and a failed send cannot advance local versions
+    // while leaving the local queue untouched.
+    const event = stampIntent({
+      type: MSG.RECOMMEND_ACTION,
+      action,
+      opId: randomId('ro-'),
+      batchId,
+      itemId: item.id,
+      placement: action === 'accept' ? (placement === 'tail' ? 'tail' : 'next') : undefined,
+      afterItemId: action === 'accept' ? (currentItemRef.current?.id || '') : undefined,
+      // Both actions carry the item: accept needs it to queue, reject needs its
+      // media key so every member records the same cooldown.
+      item,
+    });
+    recommendOpsRef.current.add(event.opId);
+    if (recommendOpsRef.current.size > 200) {
+      recommendOpsRef.current.delete(recommendOpsRef.current.values().next().value);
+    }
+    applyRecommendAction(event, {
+      serverTime: serverNow(),
+      senderId: clientIdRef.current,
+    });
+    void sendEvent(event);
+  }
+
+  function toggleAutoRefill(checked) {
+    const event = {
+      type: MSG.RECOMMEND_SETTINGS,
+      autoRefill: Boolean(checked),
+      version: recommendClock().next(),
+    };
+    updateRecommendation(state => acceptRecommendationSettings(state, event));
+    void sendEvent(event).then(outcome => {
+      if (!outcome.ok) setStatus(`自动补充设置未同步：${outcome.message}`);
+    });
+  }
+
   function broadcastSeenState() {
     if (!socketRef.current?.connected || !cipherRef.current || roomClosedRef.current) return;
     const bloom = buildSeenBloom(userSeenRef.current);
@@ -2110,15 +2554,20 @@ function Room({ roomId, account, onLogout }) {
 
   useEffect(() => {
     if (!joined || roomClosed || !agentConnected || playback?.paused !== false
-      || !socketRef.current?.connected || feedPendingRef.current || searchPendingRef.current) return;
+      || !recommendation.autoRefill || !autoRefillSupportedRef.current
+      || recommendPendingRef.current || feedPendingRef.current || searchPendingRef.current
+      || !socketRef.current?.connected) return;
     if (autoFeedSuppressedItemRef.current === currentItemRef.current?.id) return;
     const key = autoFeedKey(queue, queueCursor, participants, clientIdRef.current);
-    const attempts = autoFeedAttemptsRef.current;
+    const attempts = recommendAttemptsRef.current;
     if (!key || attempts.has(key)) return;
     attempts.add(key);
     if (attempts.size > 100) attempts.delete(attempts.values().next().value);
-    requestFeed();
-  }, [joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor, participants, searchBusy]);
+    void requestRecommendation({ origin: 'auto', mode: 'mixed' });
+  }, [
+    joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor,
+    participants, searchBusy, recommendation.autoRefill,
+  ]);
 
   async function requestSearch({
     query,
@@ -2625,7 +3074,9 @@ function Room({ roomId, account, onLogout }) {
       if (envelope.senderId === clientIdRef.current && !replayingRef.current) return;
       if (!replayingRef.current && (completedAdvancesRef.current.has(event.advanceId) || waitRef.current?.advanceId !== event.advanceId)) return;
     }
-    intentClockRef.current.observe(event.version);
+    if (eventFields(event, currentItemRef.current?.id || '').length) {
+      intentClockRef.current.observe(event.version);
+    }
     if (!acceptIntent(roomSyncRef.current, event, { local: envelope.senderId === clientIdRef.current, currentItemId: currentItemRef.current?.id || '' })) return;
     if (event.type === MSG.PLAYBACK && event.advanceId) {
       completedAdvancesRef.current.add(event.advanceId);
@@ -2916,6 +3367,26 @@ function Room({ roomId, account, onLogout }) {
           ? `已把 ${added} 条相似视频插到当前视频后面`
           : `已追加 ${added} 条相关视频，点“下一条”继续`)
         : '这些相关视频已经在队列里了');
+      return;
+    }
+
+    if (event.type === MSG.RECOMMEND_REQUEST) {
+      handleRecommendRequestEvent(event);
+      return;
+    }
+
+    if (event.type === MSG.RECOMMEND_ITEMS) {
+      handleRecommendItemsEvent(event);
+      return;
+    }
+
+    if (event.type === MSG.RECOMMEND_ACTION) {
+      handleRecommendActionEvent(event, envelope);
+      return;
+    }
+
+    if (event.type === MSG.RECOMMEND_SETTINGS) {
+      handleRecommendSettingsEvent(event);
       return;
     }
 
@@ -5216,6 +5687,16 @@ function Room({ roomId, account, onLogout }) {
                 </form>
               ) : null}
             </div>
+            <RecommendationPanel
+              state={recommendation}
+              agentConnected={agentConnected}
+              currentId={currentItem?.id || ''}
+              queueIds={new Set(queue.map(item => item.id))}
+              onRefresh={(mode) => requestRecommendation({ origin: 'manual', mode })}
+              onAccept={(item, placement) => recommendCandidateAction(item, 'accept', placement)}
+              onReject={(item) => recommendCandidateAction(item, 'reject')}
+              onToggleAuto={toggleAutoRefill}
+            />
             <p className="panel-note">
               搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
               结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。

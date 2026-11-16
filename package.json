@@ -27,6 +27,7 @@
     "bridge:check": "node scripts/bridge-check.js",
     "xapi:check": "node scripts/xapi-check.js",
     "queue:check": "node scripts/queue-check.js",
+    "recommendation:check": "node scripts/recommendation-check.js",
     "library:check": "node scripts/library-check.js",
     "crypto:check": "node scripts/crypto-check.js",
     "sync:shared": "node scripts/sync-shared.js"

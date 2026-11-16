@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { MSG } from '@wt/shared';
+import {
+  RECOMMEND_AUTO_LIMIT,
+  RECOMMEND_BATCH_TTL_MS,
+  RECOMMEND_EXPOSURE_TTL_MS,
+  RECOMMEND_MANUAL_LIMIT,
+  RECOMMEND_MAX_PER_HANDLE,
+  RECOMMEND_MAX_SOURCES,
+  RECOMMEND_REJECT_TTL_MS,
+  RECOMMEND_REQUEST_TTL_MS,
+  addCooldown,
+  cooldownKeys,
+  planRecommendationSources,
+  pruneCooldown,
+  recommendationKeys,
+  recommendationSeed,
+  recommendationSourceLabel,
+  selectRecommendations,
+} from '../packages/shared/src/recommendation.js';
+import { eventFields } from '../apps/web/src/room-sync.js';
+import {
+  acceptRecommendationAction,
+  acceptRecommendationRequest,
+  acceptRecommendationResult,
+  acceptRecommendationSettings,
+  createRecommendationState,
+  failRecommendation,
+  loadRecommendationMemory,
+  recommendationCooldownBloom,
+  recommendationCooldownKeys,
+  recordRecommendationExposure,
+  recordRecommendationRejection,
+  saveRecommendationMemory,
+} from '../apps/web/src/recommendation-state.js';
+
+const now = Date.now();
+const version = (counter, actor = 'a') => ({ counter, actor });
+const vid = (id, media = id, handle = `user${id}`) => ({
+  id: String(id),
+  handle,
+  text: `video ${id}`,
+  variants: [{ url: `https://video.twimg.com/ext_tw_video/${media}/pu/vid/720/${id}.mp4` }],
+});
+
+// Source planning stays within the three source kinds, shares one deterministic
+// plan from the same seed, and drops sources that cannot be queried.
+const topics = ['Cats', 'space', 'jazz', '  cats  '];
+const planA = planRecommendationSources({
+  topics,
+  currentItem: { id: '123456', handle: 'seed_user' },
+  mode: 'mixed',
+  seed: 7,
+});
+const planB = planRecommendationSources({
+  topics,
+  currentItem: { id: '123456', handle: 'seed_user' },
+  mode: 'mixed',
+  seed: 7,
+});
+assert.deepEqual(planA, planB);
+assert(planA.length <= RECOMMEND_MAX_SOURCES);
+assert.equal(planA.reduce((sum, source) => sum + source.weight, 0), 100);
+assert.deepEqual(planA.map(source => source.kind).sort(), ['explore', 'interest', 'related']);
+const related = planA.find(source => source.kind === 'related');
+assert.equal(related.seedId, '123456');
+assert.equal(related.seedHandle, 'seed_user');
+const interest = planA.find(source => source.kind === 'interest');
+assert.equal(interest.queries.length, 2);
+assert(interest.queries.every(topic => topic.toLowerCase() !== 'cats' || topic === 'Cats'));
+const explore = planA.find(source => source.kind === 'explore');
+assert(explore.queries.every(topic => !interest.queries.map(value => value.toLowerCase()).includes(topic.toLowerCase())));
+
+const cold = planRecommendationSources({ topics: [], currentItem: null, mode: 'mixed', seed: 3 });
+assert.deepEqual(cold.map(source => source.kind), ['explore']);
+assert.equal(cold[0].queries.length, 2);
+assert.equal(cold[0].weight, 100);
+assert.equal(planRecommendationSources({
+  topics: ['cats'], currentItem: null, mode: 'explore', seed: 9,
+}).find(source => source.kind === 'explore').weight, 75);
+assert.equal(planRecommendationSources({
+  topics: [], currentItem: { id: 'not-a-tweet' }, mode: 'similar', seed: 2,
+}).some(source => source.kind === 'related'), false);
+
+// Selection honours quotas, the per-author cap, media dedupe and one tag per
+// item. A short pool is refilled from the remaining sources.
+const many = (prefix, count, handle = '') => Array.from({ length: count }, (_, index) => vid(
+  `${prefix}${index}`.padStart(6, '0'),
+  `${prefix}${index}`,
+  handle || `${prefix}_author${index}`,
+));
+const selected = selectRecommendations([
+  { kind: 'interest', topic: 'cats', weight: 40, items: many('1', 5, 'same_author') },
+  { kind: 'related', weight: 30, items: many('2', 5) },
+  { kind: 'explore', topic: 'space', weight: 30, items: many('3', 5) },
+], { limit: RECOMMEND_MANUAL_LIMIT, seed: 11 });
+assert.equal(selected.items.length, RECOMMEND_MANUAL_LIMIT);
+assert(selected.items.length <= RECOMMEND_MANUAL_LIMIT);
+assert.equal(new Set(selected.items.map(item => item.id)).size, selected.items.length);
+assert.equal(selected.items.filter(item => item.handle === 'same_author').length, RECOMMEND_MAX_PER_HANDLE);
+assert(selected.items.every(item => ['interest', 'related', 'explore'].includes(item.recommendSource.kind)));
+assert.equal(selected.items.filter(item => item.recommendSource.kind === 'interest').length <= 3, true);
+assert.equal(Object.values(selected.counts).reduce((sum, count) => sum + count, 0), selected.items.length);
+
+const refilled = selectRecommendations([
+  { kind: 'interest', topic: 'cats', weight: 40, items: [vid('100001')] },
+  { kind: 'related', weight: 30, items: many('2', 5) },
+  { kind: 'explore', topic: 'space', weight: 30, items: many('3', 5) },
+], { limit: RECOMMEND_MANUAL_LIMIT, seed: 5 });
+assert.equal(refilled.items.length, RECOMMEND_MANUAL_LIMIT);
+assert.equal(refilled.items.filter(item => item.recommendSource.kind === 'interest').length, 1);
+
+// Same media under two tweet ids is one video.
+const mediaDupes = selectRecommendations([
+  { kind: 'interest', topic: 'cats', weight: 50, items: [vid('200001', 'shared-media', 'a')] },
+  { kind: 'related', weight: 50, items: [vid('200002', 'shared-media', 'b'), vid('200003', 'other', 'b')] },
+], { limit: 6, seed: 2 });
+assert.deepEqual(mediaDupes.items.map(item => item.id).sort(), ['200001', '200003']);
+assert.equal(recommendationKeys(vid('200001', 'shared-media'))[1], 'm:media:shared-media');
+
+const auto = selectRecommendations([
+  { kind: 'interest', topic: 'cats', weight: 100, items: many('4', 8) },
+], { limit: RECOMMEND_AUTO_LIMIT, seed: 4 });
+assert.equal(auto.items.length, RECOMMEND_AUTO_LIMIT);
+assert(selectRecommendations([], { limit: 6 }).items.length === 0);
+assert(selectRecommendations([{ kind: 'bogus', items: many('5', 3) }], { limit: 3 }).items.length === 0);
+
+assert.equal(recommendationSeed('a', 'b'), recommendationSeed('a', 'b'));
+assert.notEqual(recommendationSeed('a', 'b'), recommendationSeed('a', 'c'));
+
+// Cooldown memory is TTL-bounded, newest-first on truncation, and merges
+// duplicate keys instead of growing forever.
+const exposure = addCooldown([], ['100001', '100002'], now, RECOMMEND_EXPOSURE_TTL_MS, 100);
+assert.deepEqual(cooldownKeys(exposure), ['100001', '100002']);
+assert.deepEqual(cooldownKeys(pruneCooldown(exposure, now + RECOMMEND_EXPOSURE_TTL_MS - 1,
+  RECOMMEND_EXPOSURE_TTL_MS, 100)), ['100001', '100002']);
+assert.deepEqual(pruneCooldown(exposure, now + RECOMMEND_EXPOSURE_TTL_MS,
+  RECOMMEND_EXPOSURE_TTL_MS, 100), []);
+const grown = addCooldown(exposure, ['100001'], now + 5, RECOMMEND_EXPOSURE_TTL_MS, 2);
+assert.deepEqual(cooldownKeys(grown), ['100002', '100001']);
+
+// Request/result reducer: one deterministic winner, expiry guards, and a
+// result must match both ids before it can replace the batch.
+let state = createRecommendationState();
+const baseRequest = {
+  type: MSG.RECOMMEND_REQUEST,
+  requestId: 'rc_alpha',
+  batchId: 'rb_alpha',
+  origin: 'manual',
+  requester: 'client-a',
+  mode: 'mixed',
+  version: version(2),
+  createdAt: now,
+  expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
+  batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+};
+state = acceptRecommendationRequest(state, { ...baseRequest, origin: 'auto' }, { now });
+assert.equal(state.status, 'idle');
+state = acceptRecommendationRequest(state, { ...baseRequest, expiresAt: now - 1 }, { now });
+assert.equal(state.status, 'idle');
+state = acceptRecommendationRequest(state, baseRequest, { now });
+assert.equal(state.status, 'loading');
+assert.equal(state.requestId, 'rc_alpha');
+assert.equal(acceptRecommendationRequest(state, baseRequest, { now }), state);
+
+// Higher Lamport counter or a smaller request id on a tie wins.
+const higher = { ...baseRequest, requestId: 'rc_beta', batchId: 'rb_beta', version: version(3) };
+const higherState = acceptRecommendationRequest(state, higher, { now });
+assert.equal(higherState.requestId, 'rc_beta');
+assert.equal(acceptRecommendationRequest(higherState, {
+  ...baseRequest, requestId: 'rc_aaa', batchId: 'rb_aaa', version: version(3),
+}, { now }).requestId, 'rc_aaa');
+assert.equal(acceptRecommendationRequest(higherState, {
+  ...baseRequest, requestId: 'rc_zzz', batchId: 'rb_zzz', version: version(2),
+}, { now }).requestId, 'rc_beta');
+
+const resultItems = [vid('300001', 'm1', 'one'), vid('300002', 'm2', 'two')];
+const result = {
+  type: MSG.RECOMMEND_ITEMS,
+  requestId: 'rc_alpha',
+  batchId: 'rb_alpha',
+  version: version(2),
+  failures: [{ kind: 'explore', message: 'rate limited' }],
+  rawCount: 9,
+  batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+};
+assert.equal(acceptRecommendationResult(state, { ...result, requestId: 'rc_other' }, resultItems, { now }).status, 'loading');
+assert.equal(acceptRecommendationResult(state, { ...result, batchExpiresAt: now - 1 }, resultItems, { now }).status, 'loading');
+assert.equal(acceptRecommendationResult(state, { ...result, version: version(1) }, resultItems, { now }).status, 'loading');
+let ready = acceptRecommendationResult(state, result, resultItems, { now });
+assert.equal(ready.status, 'ready');
+assert.equal(ready.items.length, 2);
+assert.equal(ready.failures.length, 1);
+assert.equal(ready.rawCount, 9);
+assert.equal(ready.expiresAt, 0);
+
+let removed = acceptRecommendationAction(ready, { batchId: 'rb_alpha', itemId: '300001' });
+assert.deepEqual(removed.items.map(item => item.id), ['300002']);
+assert.equal(acceptRecommendationAction(removed, { batchId: 'rb_other', itemId: '300002' }), removed);
+removed = acceptRecommendationAction(removed, { batchId: 'rb_alpha', itemId: '300002' });
+assert.equal(removed.status, 'empty');
+assert.equal(acceptRecommendationAction(removed, { batchId: 'rb_alpha', itemId: '300002' }), removed);
+
+const failed = failRecommendation(ready, 'rc_alpha', 'extension timeout', { now });
+assert.equal(failed.status, 'error');
+assert.equal(failed.items.length, 0);
+assert.equal(failed.batchExpiresAt <= now, true);
+assert.equal(failRecommendation(ready, 'rc_other', 'stale'), ready);
+
+// Auto refill is a room-shared, versioned preference. Older settings never
+// overwrite a newer click.
+let settings = acceptRecommendationSettings(createRecommendationState(), {
+  version: version(5), autoRefill: false,
+});
+assert.equal(settings.autoRefill, false);
+assert.equal(acceptRecommendationSettings(settings, { version: version(4), autoRefill: true }), settings);
+settings = acceptRecommendationSettings(settings, { version: version(6), autoRefill: true });
+assert.equal(settings.autoRefill, true);
+assert.equal(acceptRecommendationSettings(settings, { version: null, autoRefill: false }), settings);
+
+// Session memory is recommendations-only and scoped per account and room.
+const store = new Map();
+const storage = {
+  getItem: key => (store.has(key) ? store.get(key) : null),
+  setItem: (key, value) => store.set(key, value),
+};
+let memory = loadRecommendationMemory('user-1', 'ABC123', storage);
+memory = recordRecommendationExposure(memory, [vid('400001'), vid('400002')], now);
+memory = recordRecommendationRejection(memory, vid('400003'), now);
+assert.deepEqual(recommendationCooldownKeys(memory).sort(), [
+  '400001', '400002', '400003',
+  'm:media:400001', 'm:media:400002', 'm:media:400003',
+]);
+assert(recommendationCooldownBloom(memory).length > 0);
+assert.equal(saveRecommendationMemory('user-1', 'ABC123', memory, storage), true);
+assert.equal(store.size, 1);
+const loaded = loadRecommendationMemory('user-1', 'ABC123', storage);
+assert.deepEqual(recommendationCooldownKeys(loaded).sort(), recommendationCooldownKeys(memory).sort());
+assert.equal(loadRecommendationMemory('user-2', 'ABC123', storage).exposure.length, 0);
+assert.equal(loadRecommendationMemory('user-1', 'XYZ999', storage).exposure.length, 0);
+const rejectedOnly = pruneCooldown(memory.rejected, now + RECOMMEND_REJECT_TTL_MS - 1,
+  RECOMMEND_REJECT_TTL_MS, 100);
+assert.deepEqual(cooldownKeys(rejectedOnly), ['400003', 'm:media:400003']);
+
+// Accepting a candidate is a queue intent; requests/results/settings are not.
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept', placement: 'next' }, 'x'),
+  ['queue', 'selection', 'playback']);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept', placement: 'tail' }, 'x'), ['queue']);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'accept', placement: 'tail' }, ''),
+  ['queue', 'selection', 'playback']);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ACTION, action: 'reject' }, 'x'), []);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_REQUEST }, 'x'), []);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_ITEMS }, 'x'), []);
+assert.deepEqual(eventFields({ type: MSG.RECOMMEND_SETTINGS }, 'x'), []);
+
+assert.equal(recommendationSourceLabel({ kind: 'interest', topic: 'cats' }), '兴趣 · cats');
+assert.equal(recommendationSourceLabel({ kind: 'related' }), '相似视频');
+assert.equal(recommendationSourceLabel({ kind: 'explore', topic: 'space' }), '探索 · space');
+assert.equal(recommendationSourceLabel(null), '推荐');
+
+console.log('[ok] recommendation planning, quotas, caps, cooldowns, batch reducer and queue intent checks passed');
