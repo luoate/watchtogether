@@ -134,10 +134,23 @@ for an ordinary per-room agent credential with
 `POST /api/rooms/:id/computer-join`. That inserts an `agent_tokens` row directly,
 without a page session. The server never sees a plaintext room key.
 
+Computer recommendation settings are account-level and stored in D1, so every
+endpoint paired to the same computer account reads the same values.
+`GET /api/computer/settings` returns `{ settings }` and
+`PUT /api/computer/settings` replaces it, both computer-only; the body is
+normalized by `packages/shared/src/agent-settings.js` (topics cleaned,
+de-duplicated case-insensitively, capped at 30 × 40 characters; three booleans)
+and limited to 16 KiB. The extension controller also receives `settings` from
+its four-second `GET /api/computer/rooms` poll and caches the normalized object
+in `chrome.storage.local` for room agents. The local copy is only a cache; no
+endpoint owns settings.
+
 Migration `0003_computer.sql` adds `users.public_key`, `users.public_key_id`,
 `users.computer_seen_at`, `rooms.computer_key` and `rooms.computer_key_id`.
 Values are written only by the routes above; publish the migration before
-pairing a new extension.
+pairing a new extension. Migration `0007_computer_settings.sql` adds
+`users.computer_settings` for the settings object; apply it before publishing a
+Worker that reads that column.
 
 Rooms have three modes:
 
@@ -159,8 +172,10 @@ key list, so no page needs to be opened on the PC.
 D1 migrations under `drizzle/` are applied on publication: `0001_accounts.sql`
 (`users`, `account_tokens`, room `owner_user_id`, session account columns),
 `0002_room_mode.sql` (`rooms.mode`), `0003_computer.sql`, `0004_admin_sessions.sql`
-(admin flag on account tokens) and `0005_library.sql` (`user_library`). Existing
-rows default to `shared`.
+(admin flag on account tokens), `0005_library.sql` (`user_library`),
+`0006_room_signals.sql` (`room_signals`) and `0007_computer_settings.sql`
+(`users.computer_settings`). Existing rows default to `shared` and to empty
+computer settings, which the extension normalizes to the built-in defaults.
 
 ## Transport and retention
 
@@ -187,7 +202,8 @@ expired token with 401, so a paired extension does not need to be paired again.
 
 ## Ephemeral encrypted signals (stage 2)
 
-Apply `drizzle/0006_room_signals.sql` before publishing the updated Worker.
+Apply `drizzle/0006_room_signals.sql` and `drizzle/0007_computer_settings.sql`
+before publishing the updated Worker.
 It adds a three-slot `room_signals` table bound to the web session's token hash
 with cascading deletion and a takeover cleanup trigger. This is separate from
 `envelopes`; it never allocates history sequence numbers or updates room activity
@@ -242,7 +258,7 @@ which `background.js` imports; run
 editing them by hand, and never add arbitrary origins or pass a room key to a
 different API host. The current hosted origin is
 `https://watchtogether.flaredpond2.chatgpt.site`, and the manifest is at version
-0.6.2.
+0.6.6.
 
 X requests still run inside a logged-in `x.com` page on the paired computer. The
 extension reuses an existing x.com tab, opens one in the background

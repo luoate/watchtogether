@@ -4,6 +4,8 @@ import {
   RECOMMEND_AUTO_LIMIT,
   RECOMMEND_BATCH_TTL_MS,
   RECOMMEND_EXPOSURE_TTL_MS,
+  RECOMMEND_INITIAL_LIMIT,
+  RECOMMEND_INITIAL_TOPICS,
   RECOMMEND_MANUAL_LIMIT,
   RECOMMEND_MAX_PER_HANDLE,
   RECOMMEND_MAX_SOURCES,
@@ -11,6 +13,7 @@ import {
   RECOMMEND_REQUEST_TTL_MS,
   addCooldown,
   cooldownKeys,
+  planInitialSources,
   planRecommendationSources,
   pruneCooldown,
   recommendationKeys,
@@ -81,6 +84,28 @@ assert.equal(planRecommendationSources({
 assert.equal(planRecommendationSources({
   topics: [], currentItem: { id: 'not-a-tweet' }, mode: 'similar', seed: 2,
 }).some(source => source.kind === 'related'), false);
+
+// A new room draws up to three saved keywords, one query each, and splits the
+// batch evenly so the extension returns roughly three videos per keyword.
+const initialTopics = ['cats', 'space', 'jazz', 'cats'];
+const initialA = planInitialSources({ topics: initialTopics, seed: 21 });
+const initialB = planInitialSources({ topics: initialTopics, seed: 21 });
+assert.deepEqual(initialA, initialB);
+assert.equal(initialA.length, RECOMMEND_INITIAL_TOPICS);
+assert.equal(new Set(initialA.map(source => source.topic)).size, RECOMMEND_INITIAL_TOPICS);
+assert(initialA.every(source => source.kind === 'interest'
+  && source.queries.length === 1
+  && source.queries[0] === source.topic));
+assert.equal(initialA.reduce((sum, source) => sum + source.weight, 0), 100);
+const initialCount = planInitialSources({ topics: initialTopics, seed: 21, count: 2 });
+assert.deepEqual(initialCount.map(source => source.topic), initialA.slice(0, 2).map(source => source.topic));
+assert.equal(initialCount.reduce((sum, source) => sum + source.weight, 0), 100);
+const initialTwo = planInitialSources({ topics: ['cats', 'space'], seed: 4 });
+assert.equal(initialTwo.length, 2);
+assert.equal(initialTwo.reduce((sum, source) => sum + source.weight, 0), 100);
+assert.deepEqual(planInitialSources({ topics: [], seed: 4 }), []);
+assert.deepEqual(planInitialSources({ topics: ['cats'], seed: 4, count: 0 }), []);
+assert.equal(RECOMMEND_INITIAL_LIMIT, 9);
 
 // Selection honours quotas, the per-author cap, media dedupe and one tag per
 // item. A short pool is refilled from the remaining sources.

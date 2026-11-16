@@ -18,9 +18,11 @@ import {
 import {
   computerKeyInfo,
   computerUser,
+  getComputerSettings,
   loginUser,
   publicUser,
   setComputerPublicKey,
+  setComputerSettings,
   touchComputer,
   userForToken,
 } from './accounts.js';
@@ -367,6 +369,27 @@ app.post('/api/computer/key', (req, res) => {
   return res.json({ keyId, publicKey });
 });
 
+// Settings belong to the computer account, not to one browser. Every paired
+// computer endpoint reads and writes the same normalized object.
+app.get('/api/computer/settings', (req, res) => {
+  const user = sessionUser(req);
+  if (!user || !user.isComputer) {
+    return res.status(403).json({ error: 'computer_only' });
+  }
+  return res.json({ settings: getComputerSettings() });
+});
+
+app.put('/api/computer/settings', (req, res) => {
+  const user = sessionUser(req);
+  if (!user || !user.isComputer) {
+    return res.status(403).json({ error: 'computer_only' });
+  }
+  const input = req.body?.settings && typeof req.body.settings === 'object'
+    ? req.body.settings
+    : req.body;
+  return res.json({ settings: setComputerSettings(input) });
+});
+
 // Also the computer heartbeat. Liveness is inferred from this call, so the
 // dashboard can show whether the extension is actually running.
 app.get('/api/computer/rooms', (req, res) => {
@@ -374,8 +397,9 @@ app.get('/api/computer/rooms', (req, res) => {
   if (!user || !user.isComputer) {
     return res.status(403).json({ error: 'computer_only' });
   }
+  const settings = getComputerSettings();
   const keyId = user.publicKeyId || '';
-  if (!keyId) return res.json({ keyId, rooms: [] });
+  if (!keyId) return res.json({ keyId, settings, rooms: [] });
   touchComputer();
   const list = [];
   for (const room of rooms.values()) {
@@ -394,7 +418,7 @@ app.get('/api/computer/rooms', (req, res) => {
     });
   }
   list.sort((a, b) => b.lastActive - a.lastActive);
-  return res.json({ keyId, rooms: list });
+  return res.json({ keyId, settings, rooms: list });
 });
 
 app.post('/api/rooms', (req, res) => {

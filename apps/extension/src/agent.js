@@ -5,6 +5,7 @@ import { BloomFilter } from './seen.js';
 import {
   RECOMMEND_AUTO_LIMIT,
   RECOMMEND_BATCH_TTL_MS,
+  RECOMMEND_INITIAL_LIMIT,
   RECOMMEND_MANUAL_LIMIT,
   RECOMMEND_MAX_SOURCES,
   RECOMMEND_REQUEST_TTL_MS,
@@ -14,6 +15,7 @@ import {
 } from './recommendation.js';
 import { resolveTweet } from './syndication.js';
 import { fetchRelatedFromTab, fetchTweetFromTab, searchVideosFromTab } from './feed.js';
+import { applyRecommendationSettings, loadAgentSettings } from './settings.js';
 
 const CONFIG_KEY = 'wtAgent';
 const STATUS_KEY = 'wtAgentStatus';
@@ -448,6 +450,10 @@ export class RoomAgent {
       await this.replyError(requestId, 'invalid seed id');
       return;
     }
+    if (!(await loadAgentSettings()).relatedEnabled) {
+      await this.replyError(requestId, '电脑端设置已关闭相似推荐');
+      return;
+    }
 
     const seedHandle = String(event.seedHandle || '')
       .replace(/[^A-Za-z0-9_]/g, '')
@@ -622,11 +628,20 @@ export class RoomAgent {
       this.recommendRequests.delete(this.recommendRequests.values().next().value);
     }
 
-    const origin = event.origin === 'auto' ? 'auto' : 'manual';
+    // `initial` is the new-room batch: the page picked three saved keywords
+    // and asks for a few videos from each. An older page only sends auto and
+    // manual, so both of those keep their previous limits.
+    const origin = event.origin === 'auto'
+      ? 'auto'
+      : event.origin === 'initial' ? 'initial' : 'manual';
     const requestedLimit = Number(event.limit);
     const limit = origin === 'auto'
       ? RECOMMEND_AUTO_LIMIT
-      : Math.min(RECOMMEND_MANUAL_LIMIT, Math.max(1, Math.floor(requestedLimit) || RECOMMEND_MANUAL_LIMIT));
+      : Math.min(
+        origin === 'initial' ? RECOMMEND_INITIAL_LIMIT : RECOMMEND_MANUAL_LIMIT,
+        Math.max(1, Math.floor(requestedLimit)
+          || (origin === 'initial' ? RECOMMEND_INITIAL_LIMIT : RECOMMEND_MANUAL_LIMIT)),
+      );
     const deadline = Math.min(
       expiresAt || now + RECOMMEND_REQUEST_TTL_MS,
       now + RECOMMEND_REQUEST_TTL_MS,
@@ -647,11 +662,25 @@ export class RoomAgent {
       if (cooldown) excludeFilters.push(cooldown);
     }
 
-    const sources = (Array.isArray(event.sources) ? event.sources : [])
+    const settings = await loadAgentSettings();
+    const requestedSources = (Array.isArray(event.sources) ? event.sources : [])
       .filter(source => source && ['interest', 'related', 'explore'].includes(source.kind))
+      .slice(0, RECOMMEND_MAX_SOURCES);
+    // The page sends the plan and its weights; the computer-side settings decide
+    // which source kinds are allowed and which topics an explore source uses.
+    const sources = applyRecommendationSettings(requestedSources, settings, shuffleSeed)
       .slice(0, RECOMMEND_MAX_SOURCES);
     const pools = [];
     const failures = [];
+    if (!sources.length && requestedSources.length) {
+      const kinds = new Set(requestedSources.map(source => source.kind));
+      const message = kinds.size === 1 && kinds.has('related')
+        ? '电脑端设置已关闭相似推荐'
+        : kinds.size === 1 && kinds.has('explore')
+          ? '电脑端设置已关闭探索推荐'
+          : '电脑端设置关闭了所有可用的推荐来源';
+      failures.push({ kind: requestedSources[0].kind, message });
+    }
     let rawCount = 0;
     for (const source of sources) {
       if (Date.now() >= deadline - 8_000) {

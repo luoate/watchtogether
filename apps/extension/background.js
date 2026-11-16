@@ -1,5 +1,10 @@
 import { restoreAgent, startAgent } from './src/agent.js';
-import { restoreComputer, startComputer } from './src/computer.js';
+import {
+  restoreComputer,
+  saveComputerSettings,
+  startComputer,
+} from './src/computer.js';
+import { loadAgentSettings } from './src/settings.js';
 import { SITE_ORIGINS } from './src/sites-origins.js';
 
 const ALLOWED_ORIGINS = new Set([
@@ -59,6 +64,24 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'wt-get-settings') {
+    loadAgentSettings()
+      .then((settings) => sendResponse({ ok: true, settings }))
+      .catch((error) => sendResponse({
+        ok: false,
+        error: String(error?.message || error),
+      }));
+    return true;
+  }
+  if (message?.type === 'wt-save-settings') {
+    saveComputerSettings(message.settings)
+      .then((settings) => sendResponse({ ok: true, settings }))
+      .catch((error) => sendResponse({
+        ok: false,
+        error: String(error?.message || error),
+      }));
+    return true;
+  }
   if (message?.type !== 'wt-reconnect') return false;
   Promise.all([restoreAgent(true), restoreComputer(true)])
     .then(() => sendResponse({ ok: true }))

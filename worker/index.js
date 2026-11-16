@@ -2,6 +2,11 @@ import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES
   COMPUTER_DISPLAY_NAME, COMPUTER_USER_ID, COMPUTER_USERNAME, cleanUsername, isComputerUsername, isValidUsername,
 } from '../packages/shared/src/protocol.js';
 import { LIBRARY_BODY_MAX_BYTES, cleanLibraryPayload, isLibraryKind } from '../packages/shared/src/library.js';
+import {
+  normalizeAgentSettings,
+  parseStoredAgentSettings,
+  serializeAgentSettings,
+} from '../packages/shared/src/agent-settings.js';
 
 const LEASE_MS = 90_000;
 const SIGNAL_TTL_MS = 10_000;
@@ -117,7 +122,8 @@ async function sessionFor(db, request, roomId) {
 
 // Regular accounts are provisioned by the computer administrator. The fixed
 // admin/admin entry maps to the reserved computer account.
-const ACCOUNT_COLUMNS = 'u.id, u.username, u.display_name AS displayName, u.is_computer AS isComputer, u.public_key AS publicKey, u.public_key_id AS publicKeyId, u.computer_seen_at AS computerSeenAt';
+const ACCOUNT_COLUMNS = 'u.id, u.username, u.display_name AS displayName, u.is_computer AS isComputer, u.public_key AS publicKey, u.public_key_id AS publicKeyId, u.computer_seen_at AS computerSeenAt, u.computer_settings AS computerSettings';
+const settingsFor = row => parseStoredAgentSettings(row?.computerSettings);
 const accountJson = row => ({
   id: row.id,
   username: row.username,
@@ -319,11 +325,26 @@ export async function api(request, env) {
     }
     fail('method_not_allowed', 405);
   }
+  if (path === '/api/computer/settings') {
+    if (request.method === 'GET' || request.method === 'PUT') {
+      const user = await requireAccount(db, request);
+      if (!user.isComputer) fail('computer_only', 403);
+      if (request.method === 'GET') {
+        return json({ settings: settingsFor(user) });
+      }
+      const settings = normalizeAgentSettings(await body(request, 16 * 1024));
+      await run(db, 'UPDATE users SET computer_settings = ? WHERE id = ?',
+        serializeAgentSettings(settings), user.id);
+      return json({ settings });
+    }
+    fail('method_not_allowed', 405);
+  }
   if (path === '/api/computer/rooms' && request.method === 'GET') {
     const user = await requireAccount(db, request);
     if (!user.isComputer) fail('computer_only', 403);
+    const settings = settingsFor(user);
     const keyId = user.publicKeyId || '';
-    if (!keyId) return json({ keyId, rooms: [] });
+    if (!keyId) return json({ keyId, settings, rooms: [] });
     const now = Date.now();
     await touchComputer(db, now);
     const list = await rows(db, `SELECT r.id AS roomId, r.mode, r.created_at AS createdAt, r.last_active AS lastActive,
@@ -334,6 +355,7 @@ export async function api(request, env) {
       ORDER BY r.last_active DESC LIMIT 50`, now - LEASE_MS, now - LEASE_MS, keyId, now - ROOM_IDLE_MS);
     return json({
       keyId,
+      settings,
       rooms: list.map(({ computerKey, ...room }) => ({
         ...room,
         participants: Number(room.participants) || 0,

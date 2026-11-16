@@ -1,3 +1,4 @@
+export * from './agent-settings.js';
 export * from './crypto.js';
 export * from './computer.js';
 export * from './library.js';

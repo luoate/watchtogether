@@ -11,6 +11,7 @@ import {
   cleanUsername,
   isComputerUsername,
   isValidUsername,
+  normalizeAgentSettings,
 } from '@wt/shared';
 
 const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -124,4 +125,18 @@ export function computerKeyInfo() {
     online: Boolean(computer.publicKey) && Date.now() - seen < COMPUTER_ONLINE_MS,
     lastSeenAt: seen,
   };
+}
+
+// The Node server keeps accounts and rooms in memory, so this mirror has the
+// same lifetime as the development process. The Sites Worker stores the same
+// normalized settings in D1 and is the persistent source of truth.
+let computerSettings = normalizeAgentSettings();
+
+export function getComputerSettings() {
+  return normalizeAgentSettings(computerSettings);
+}
+
+export function setComputerSettings(input) {
+  computerSettings = normalizeAgentSettings(input);
+  return getComputerSettings();
 }

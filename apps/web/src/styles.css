@@ -342,6 +342,10 @@ code,
   cursor: not-allowed;
 }
 
+.follow-button.following svg {
+  animation: toast-spin 900ms linear infinite;
+}
+
 .play-button {
   display: inline-flex;
   align-items: center;
@@ -2373,8 +2377,6 @@ textarea.input {
     gap: 10px;
   }
 
-  .queue-actions .queue-discovery-action { display: none; }
-
   .now-head .now-favorite { display: none; }
 
   .seek {
@@ -2511,8 +2513,6 @@ textarea.input {
     display: flex;
     gap: 10px;
   }
-
-  .queue-actions .queue-discovery-action { display: none; }
 }
 
 @media (hover: none) {
@@ -2995,77 +2995,24 @@ button:focus-visible {
 }
 
 .favorites-list {
-  display: flex;
-  flex-direction: column;
-  max-height: 280px;
+  max-height: 360px;
   margin: 0 0 12px;
-  padding: 0;
-  list-style: none;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
-.favorite-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 0;
-  border-top: 1px solid var(--border);
+.recommend-card.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
 }
 
-.favorite-row:first-child { border-top: 0; }
-
-.favorite-row.active .favorite-title > span { color: var(--accent-strong); }
-
-.favorite-title {
-  flex: 1;
-  min-width: 0;
-  padding: 3px 0;
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  color: inherit;
-  text-align: left;
-  transition: color 130ms ease, transform 130ms ease;
-}
-
-.favorite-title:hover > span { color: var(--accent-strong); }
-.favorite-title:active { transform: scale(0.99); }
-
-.favorite-title > span {
-  display: block;
-  overflow: hidden;
-  color: var(--text);
-  font-size: 13px;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: color 130ms ease;
-}
-
-.favorite-title small {
-  display: block;
-  margin-top: 2px;
-  overflow: hidden;
-  color: var(--text-3);
-  font-size: 11.5px;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.favorite-buttons {
-  display: flex;
-  flex: 0 0 auto;
-  gap: 9px;
-}
+.recommend-card.active .recommend-title { color: var(--accent-strong); }
 
 .favorite-toggle.active { color: var(--accent-strong); }
 
+.favorites-list .queue-remove { color: color-mix(in srgb, var(--danger) 88%, var(--text-2)); }
+
 @media (max-width: 600px) {
-  .favorites-list { max-height: 220px; }
+  .favorites-list { max-height: 280px; }
 }
-.favorite-buttons .queue-remove { color: color-mix(in srgb, var(--danger) 88%, var(--text-2)); }
 
 .library-badge {
   flex: 0 0 auto;
@@ -3269,10 +3216,6 @@ button:focus-visible {
   align-items: center;
   gap: 4px;
   min-height: 32px;
-}
-
-.queue-recommend.active {
-  color: var(--accent-strong);
 }
 
 /* ---------- settings panel ---------- */
@@ -3696,10 +3639,6 @@ dialog.confirm-dialog::backdrop {
     min-width: 0;
   }
 
-  .queue-popover {
-    right: 0;
-  }
-
   body:has(.side.drawer-open) {
     overflow: hidden;
   }
@@ -3889,7 +3828,6 @@ dialog.confirm-dialog::backdrop {
   .queue-actions button,
   .queue-chip,
   .queue-topics .topic-chip,
-  .queue-popover .menu-item,
   .queue-manager-toolbar button,
   .queue-manager-title,
   .queue-manager-buttons button,

@@ -4,6 +4,8 @@
 // it stays logged in with the user's own session and is reused by every room,
 // so the user never has to keep an x.com page open by hand.
 
+import { loadAgentSettings } from './settings.js';
+
 const X_TAB_PATTERNS = [
   'https://x.com/*',
   'https://www.x.com/*',
@@ -202,6 +204,10 @@ async function ensureXTab() {
     throw new Error(`无法查询 x.com 标签页：${error?.message || error}`);
   }
   if (tabs.length) return { tabs, opened: false };
+
+  if (!(await loadAgentSettings()).autoOpenXTab) {
+    throw new Error('没有可用的 x.com 标签页，且电脑端已关闭自动打开。请手动打开并登录 x.com 后重试。');
+  }
 
   if (!chrome.tabs?.create) {
     throw new Error('当前浏览器不允许扩展打开标签页。请手动打开并登录 x.com 后重试。');

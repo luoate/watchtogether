@@ -6,7 +6,9 @@
 // key to that public key. Each such room gets its own RoomAgent; the server
 // never sees a plaintext room key.
 import { RoomAgent, deriveAgentUrl } from './agent.js';
+import { normalizeAgentSettings } from './agent-settings.js';
 import { computerKeyId, generateComputerKeyPair, unwrapRoomKey } from './computer-key.js';
+import { AGENT_SETTINGS_KEY, cacheAgentSettings } from './settings.js';
 
 const CONFIG_KEY = 'wtComputer';
 const KEYPAIR_KEY = 'wtComputerKeyPair';
@@ -24,6 +26,13 @@ let registered = false;
 let online = false;
 let needsPairing = false;
 let lastError = '';
+
+// The server copy is authoritative. This is only a local cache so room agents
+// can read settings synchronously from storage, and the popup has something to
+// show while the first poll is still in flight.
+let settings = normalizeAgentSettings();
+let settingsSerialized = JSON.stringify(settings);
+let settingsSavedAt = 0;
 
 const agents = new Map();
 const pending = new Set();
@@ -90,6 +99,45 @@ async function loadKeyPair() {
   const next = await generateComputerKeyPair();
   await chrome.storage.local.set({ [KEYPAIR_KEY]: next });
   return next;
+}
+
+async function loadCachedSettings() {
+  try {
+    const stored = await chrome.storage.local.get(AGENT_SETTINGS_KEY);
+    settings = normalizeAgentSettings(stored[AGENT_SETTINGS_KEY]);
+    settingsSerialized = JSON.stringify(settings);
+  } catch {
+    settings = normalizeAgentSettings();
+    settingsSerialized = JSON.stringify(settings);
+  }
+}
+
+async function applyServerSettings(value, requestStartedAt = 0) {
+  // A save that completed after this poll started must win over the older
+  // response; the next poll will confirm it.
+  if (requestStartedAt && requestStartedAt < settingsSavedAt) return settings;
+  const next = normalizeAgentSettings(value);
+  const serialized = JSON.stringify(next);
+  if (serialized !== settingsSerialized) {
+    settings = next;
+    settingsSerialized = serialized;
+    await cacheAgentSettings(next);
+  }
+  return settings;
+}
+
+export function computerSettings() {
+  return normalizeAgentSettings(settings);
+}
+
+export async function saveComputerSettings(input) {
+  if (!config) throw new Error('请先在主页配对电脑端');
+  const next = normalizeAgentSettings(input);
+  const data = await api('/api/computer/settings', { method: 'PUT', body: next });
+  settingsSavedAt = Date.now();
+  const saved = await applyServerSettings(data?.settings || next);
+  await publish();
+  return saved;
 }
 
 function roomList() {
@@ -212,6 +260,7 @@ async function syncRooms(list) {
 async function tick() {
   if (!running || tickInFlight) return;
   tickInFlight = true;
+  const startedAt = Date.now();
   try {
     await ensureRegistered();
     const data = await api('/api/computer/rooms');
@@ -221,6 +270,7 @@ async function tick() {
       registered = false;
       throw new Error('电脑端公钥已被替换，正在重新登记');
     }
+    if (data?.settings) await applyServerSettings(data.settings, startedAt);
     online = true;
     needsPairing = false;
     lastError = '';
@@ -252,6 +302,7 @@ export async function startComputer(input) {
   for (const roomId of [...agents.keys()]) dropRoom(roomId, 'controller_restarted');
   await chrome.storage.local.set({ [CONFIG_KEY]: next });
   config = next;
+  await loadCachedSettings();
   keyPair = await loadKeyPair();
   keyId = await computerKeyId(keyPair.publicKey);
   registered = false;
@@ -292,8 +343,12 @@ export function forgetComputer() {
   needsPairing = false;
   online = false;
   lastError = '';
+  settings = normalizeAgentSettings();
+  settingsSerialized = JSON.stringify(settings);
+  settingsSavedAt = 0;
   return Promise.all([
     chrome.storage.local.remove?.(CONFIG_KEY),
+    chrome.storage.local.remove?.(AGENT_SETTINGS_KEY),
     chrome.storage.session.set({ [STATUS_KEY]: { configured: false, running: false, online: false, rooms: [] } }),
   ]).catch(() => {});
 }

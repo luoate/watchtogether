@@ -170,6 +170,43 @@ try {
   assert.equal((await request('/api/computer/key', { publicKey: pair.publicKey }, owner.token)).status, 403);
   assert.equal((await request('/api/computer/rooms', null, owner.token)).status, 403);
 
+  // Settings live on the computer account in D1, so a second paired endpoint
+  // reads exactly what the first one saved.
+  const defaultSettings = {
+    exploreTopics: [],
+    relatedEnabled: true,
+    exploreEnabled: true,
+    autoOpenXTab: true,
+  };
+  assert.equal((await request('/api/computer/settings', null, owner.token)).status, 403);
+  assert.equal((await request('/api/computer/settings', defaultSettings, owner.token, 'PUT')).status, 403);
+  const initialSettings = await request('/api/computer/settings', null, computer.token);
+  assert.equal(initialSettings.status, 200);
+  assert.deepEqual(initialSettings.data.settings, defaultSettings);
+  const savedSettings = await request('/api/computer/settings', {
+    exploreTopics: ' Cats, space\ncats，music ',
+    relatedEnabled: false,
+    exploreEnabled: true,
+    autoOpenXTab: false,
+  }, computer.token, 'PUT');
+  assert.equal(savedSettings.status, 200);
+  assert.deepEqual(savedSettings.data.settings, {
+    exploreTopics: ['Cats', 'space', 'music'],
+    relatedEnabled: false,
+    exploreEnabled: true,
+    autoOpenXTab: false,
+  });
+  assert.deepEqual((await request('/api/computer/settings', null, computer.token)).data.settings,
+    savedSettings.data.settings);
+  assert.deepEqual((await request('/api/computer/settings', null, legacyComputerToken)).data.settings,
+    savedSettings.data.settings);
+  assert.deepEqual(JSON.parse(db.sqlite.prepare(
+    'SELECT computer_settings AS settings FROM users WHERE id = ?').get('u-computer').settings),
+  savedSettings.data.settings);
+  assert.equal((await request('/api/computer/settings',
+    { exploreTopics: 'x'.repeat(20_000) }, computer.token, 'PUT')).status, 413);
+  console.log('[ok] D1 computer settings: computer-only access, normalization, bounded body and account-wide persistence');
+
   const keyA = generateRoomKey();
   const roomA = await request('/api/rooms', {}, owner.token);
   const wrappedA = await wrapRoomKey(pair.publicKey, keyA, roomA.data.roomId);
@@ -185,6 +222,7 @@ try {
 
   const served = await request('/api/computer/rooms', null, computer.token);
   assert.equal(served.status, 200);
+  assert.deepEqual(served.data.settings, savedSettings.data.settings);
   const servedA = served.data.rooms.find(room => room.roomId === roomA.data.roomId);
   assert.ok(servedA);
   assert.equal(await unwrapRoomKey(pair.privateKey, roomA.data.roomId, servedA.wrappedKey), keyA);

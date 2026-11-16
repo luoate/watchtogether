@@ -7,6 +7,9 @@ import { mediaKey, seenKeysForItem } from './seen.js';
 
 export const RECOMMEND_MANUAL_LIMIT = 6;
 export const RECOMMEND_AUTO_LIMIT = 3;
+export const RECOMMEND_INITIAL_TOPICS = 3;
+export const RECOMMEND_INITIAL_PER_TOPIC = 3;
+export const RECOMMEND_INITIAL_LIMIT = RECOMMEND_INITIAL_TOPICS * RECOMMEND_INITIAL_PER_TOPIC;
 export const RECOMMEND_MAX_SOURCES = 3;
 export const RECOMMEND_REQUEST_TTL_MS = 70_000;
 export const RECOMMEND_BATCH_TTL_MS = 10 * 60_000;
@@ -140,6 +143,28 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
   return available
     .map((source, index) => ({ ...source, weight: weights[index] }))
     .slice(0, RECOMMEND_MAX_SOURCES);
+}
+
+// A new room starts with a small queue instead of one search result. Pick up
+// to three saved keywords, ask the extension for roughly three videos per
+// keyword, then let the caller shuffle the combined batch before it enqueues
+// it. Only saved keywords are used: an account with no keyword buttons keeps
+// its previous empty-room start rather than receiving unrelated content.
+export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS } = {}) {
+  const clean = cleanRecommendationTopics(topics);
+  const wanted = Number.isFinite(Number(count))
+    ? Math.max(0, Math.floor(Number(count)))
+    : RECOMMEND_INITIAL_TOPICS;
+  const chosen = recommendationShuffle(clean, recommendationRandom(seed)).slice(0, wanted);
+  if (!chosen.length) return [];
+  const base = Math.floor(100 / chosen.length);
+  const extra = 100 - base * chosen.length;
+  return chosen.map((topic, index) => ({
+    kind: 'interest',
+    topic,
+    queries: [topic],
+    weight: base + (index < extra ? 1 : 0),
+  }));
 }
 
 function normaliseLimit(limit) {

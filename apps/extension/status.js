@@ -1,3 +1,8 @@
+import {
+  effectiveExploreTopics,
+  parseTopics,
+} from './src/settings.js';
+
 function text(id, value) {
   const element = document.getElementById(id);
   if (element) element.textContent = value;
@@ -100,5 +105,83 @@ document.getElementById('reconnect')?.addEventListener('click', async () => {
   setTimeout(render, 250);
 });
 
+const settingsFields = {
+  topics: document.getElementById('exploreTopics'),
+  related: document.getElementById('relatedEnabled'),
+  explore: document.getElementById('exploreEnabled'),
+  autoOpen: document.getElementById('autoOpenXTab'),
+  note: document.getElementById('settingsNote'),
+};
+
+function settingsNote(message, isError = false) {
+  if (!settingsFields.note) return;
+  settingsFields.note.textContent = message;
+  settingsFields.note.style.color = isError ? '#fb7185' : '#8b95a5';
+}
+
+function fillSettings(settings) {
+  if (settingsFields.topics) {
+    settingsFields.topics.value = effectiveExploreTopics(settings).join('\n');
+  }
+  if (settingsFields.related) settingsFields.related.checked = settings.relatedEnabled;
+  if (settingsFields.explore) settingsFields.explore.checked = settings.exploreEnabled;
+  if (settingsFields.autoOpen) settingsFields.autoOpen.checked = settings.autoOpenXTab;
+}
+
+function readSettingsForm() {
+  const topics = parseTopics(settingsFields.topics?.value || '');
+  const builtin = effectiveExploreTopics({ exploreTopics: [] });
+  // Keeping the built-in list as "empty" lets a later extension version
+  // refresh those defaults without overwriting the user's saved toggles.
+  const isBuiltin = topics.length === builtin.length
+    && topics.every((topic, index) => topic.toLowerCase() === builtin[index].toLowerCase());
+  return {
+    exploreTopics: isBuiltin ? [] : topics,
+    relatedEnabled: Boolean(settingsFields.related?.checked),
+    exploreEnabled: Boolean(settingsFields.explore?.checked),
+    autoOpenXTab: Boolean(settingsFields.autoOpen?.checked),
+  };
+}
+
+async function requestSettings(type, settings) {
+  const response = await chrome.runtime.sendMessage({ type, settings });
+  if (!response?.ok) throw new Error(response?.error || '后台没有响应');
+  return response.settings;
+}
+
+async function initSettings() {
+  try {
+    fillSettings(await requestSettings('wt-get-settings'));
+    settingsNote('设置保存在服务器，所有配对到电脑账号的扩展共用。');
+  } catch (error) {
+    settingsNote(`读取设置失败：${error?.message || error}`, true);
+  }
+}
+
+document.getElementById('saveSettings')?.addEventListener('click', async () => {
+  try {
+    const saved = await requestSettings('wt-save-settings', readSettingsForm());
+    fillSettings(saved);
+    settingsNote(saved.exploreTopics.length
+      ? `已保存 ${saved.exploreTopics.length} 个探索话题，其他电脑端同步生效。`
+      : '已保存，探索将使用内置话题；其他电脑端同步生效。');
+  } catch (error) {
+    settingsNote(`保存失败：${error?.message || error}`, true);
+  }
+});
+
+document.getElementById('resetTopics')?.addEventListener('click', async () => {
+  try {
+    const form = readSettingsForm();
+    form.exploreTopics = [];
+    const saved = await requestSettings('wt-save-settings', form);
+    fillSettings(saved);
+    settingsNote(`已恢复 ${effectiveExploreTopics(saved).length} 个内置话题，其他电脑端同步生效。`);
+  } catch (error) {
+    settingsNote(`恢复失败：${error?.message || error}`, true);
+  }
+});
+
 render();
+void initSettings();
 setInterval(render, 1000);

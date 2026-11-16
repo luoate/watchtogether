@@ -261,6 +261,52 @@ async function main() {
   assert(viewerRegister.status === 403, 'a viewer account registered a computer key');
   console.log('[ok] only the computer account owns the resolver key');
 
+  // Computer settings are account-wide. A second login for the same computer
+  // account must see the first endpoint's saved values.
+  const initialSettingsResponse = await fetch(`${BASE}/api/computer/settings`, {
+    headers: { Authorization: `Bearer ${computer.token}` },
+  });
+  assert(initialSettingsResponse.ok, `computer settings HTTP ${initialSettingsResponse.status}`);
+  const initialSettings = await initialSettingsResponse.json();
+  assert(JSON.stringify(initialSettings.settings) === JSON.stringify({
+    exploreTopics: [],
+    relatedEnabled: true,
+    exploreEnabled: true,
+    autoOpenXTab: true,
+  }), 'unexpected default computer settings');
+  const viewerSettings = await fetch(`${BASE}/api/computer/settings`, {
+    headers: { Authorization: `Bearer ${viewer.token}` },
+  });
+  assert(viewerSettings.status === 403, 'a viewer account read computer settings');
+  const settingsResponse = await fetch(`${BASE}/api/computer/settings`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${computer.token}`,
+    },
+    body: JSON.stringify({
+      exploreTopics: 'Cats, space\ncats，music',
+      relatedEnabled: false,
+      exploreEnabled: true,
+      autoOpenXTab: false,
+    }),
+  });
+  assert(settingsResponse.ok, `save computer settings HTTP ${settingsResponse.status}`);
+  const savedSettings = await settingsResponse.json();
+  assert(JSON.stringify(savedSettings.settings) === JSON.stringify({
+    exploreTopics: ['Cats', 'space', 'music'],
+    relatedEnabled: false,
+    exploreEnabled: true,
+    autoOpenXTab: false,
+  }), 'computer settings were not normalized');
+  const secondComputer = await account('computer');
+  const rereadSettings = await (await fetch(`${BASE}/api/computer/settings`, {
+    headers: { Authorization: `Bearer ${secondComputer.token}` },
+  })).json();
+  assert(JSON.stringify(rereadSettings.settings) === JSON.stringify(savedSettings.settings),
+    'a second computer login saw different settings');
+  console.log('[ok] computer settings are normalized and shared by every endpoint on the account');
+
   const deliver = await fetch(`${BASE}/api/rooms/${room.roomId}/computer-key`, {
     method: 'PUT',
     headers: {
@@ -309,6 +355,8 @@ async function main() {
   });
   assert(roomsResponse.ok, `computer rooms HTTP ${roomsResponse.status}`);
   const servedRooms = await roomsResponse.json();
+  assert(JSON.stringify(servedRooms.settings) === JSON.stringify(savedSettings.settings),
+    'room list did not include the account settings');
   const served = servedRooms.rooms.find((entry) => entry.roomId === room.roomId);
   assert(served, 'delivered room missing from the computer room list');
   assert(served.wrappedKey.keyId === keyId, 'room list exposes a stale wrapper');

@@ -5,7 +5,7 @@
     <style>
       :root { color-scheme: dark; }
       body {
-        width: 340px;
+        width: 360px;
         margin: 0;
         padding: 14px;
         background: #0b0d10;
@@ -31,8 +31,46 @@
         cursor: pointer;
       }
       button:hover { border-color: #364150; }
+      button.primary { border-color: #2f6f5e; background: #12342c; color: #a7f3d0; }
+      button.primary:hover { border-color: #3f8f78; }
       p { margin: 10px 0 0; color: #8b95a5; font-size: 11px; line-height: 1.5; }
       code { color: #cbd5e1; }
+      .settings { margin: 0 0 12px; padding-top: 12px; border-top: 1px solid #1c222b; }
+      .settings summary {
+        color: #cbd5e1;
+        font-weight: 600;
+        cursor: pointer;
+        user-select: none;
+      }
+      .settings summary:hover { color: #e8ecf3; }
+      .settings[open] summary, details[open] summary { margin-bottom: 8px; }
+      .settings label.field { display: block; margin-bottom: 4px; color: #cbd5e1; }
+      textarea {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 92px;
+        resize: vertical;
+        padding: 8px;
+        border: 1px solid #252c37;
+        border-radius: 7px;
+        background: #11161d;
+        color: #e8ecf3;
+        font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace;
+      }
+      textarea:focus { outline: none; border-color: #3f8f78; }
+      .hint { margin: 5px 0 9px; color: #8b95a5; font-size: 11px; line-height: 1.45; }
+      .row { display: flex; gap: 8px; margin-bottom: 9px; }
+      .row button { flex: 1; padding: 7px 6px; font-size: 12px; }
+      label.check {
+        display: flex;
+        gap: 7px;
+        align-items: center;
+        margin-bottom: 7px;
+        color: #cbd5e1;
+        line-height: 1.35;
+        cursor: pointer;
+      }
+      label.check input { accent-color: #34d399; }
     </style>
   </head>
   <body>
@@ -47,6 +85,31 @@
       <dt>最近错误</dt><dd id="error">—</dd>
       <dt>更新</dt><dd id="time">—</dd>
     </dl>
+    <section class="settings">
+      <details>
+        <summary>推荐设置</summary>
+        <label class="field" for="exploreTopics">探索话题</label>
+        <textarea id="exploreTopics" rows="5" spellcheck="false" placeholder="cats&#10;space&#10;music"></textarea>
+        <div class="hint">每行一个话题，最多 30 个。用于“换口味”和混合推荐里的探索来源；清空后保存会恢复内置话题。设置保存在服务器，所有电脑端共用。</div>
+        <div class="row">
+          <button id="saveSettings" class="primary" type="button">保存设置</button>
+          <button id="resetTopics" type="button">恢复默认话题</button>
+        </div>
+        <label class="check">
+          <input id="relatedEnabled" type="checkbox" />
+          <span>使用相似推荐（当前视频的相关视频）</span>
+        </label>
+        <label class="check">
+          <input id="exploreEnabled" type="checkbox" />
+          <span>使用探索推荐（从话题中随机搜索）</span>
+        </label>
+        <label class="check">
+          <input id="autoOpenXTab" type="checkbox" />
+          <span>没有 x.com 标签页时自动在后台打开</span>
+        </label>
+        <div id="settingsNote" class="hint" role="status"></div>
+      </details>
+    </section>
     <button id="reconnect">重新连接</button>
     <p>
       房间密钥在扩展本地解包，服务器只保存包装后的密文。

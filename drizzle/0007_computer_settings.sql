@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN computer_settings TEXT NOT NULL DEFAULT '';
