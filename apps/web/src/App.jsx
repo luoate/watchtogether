@@ -690,13 +690,11 @@ function Home({ account, onLogout }) {
         localStorage.setItem(`wt:owner:${data.roomId}`, data.ownerToken);
       }
       const key = isPublic ? publicRoomKey(data.roomId) : generateRoomKey();
+      // Room keys live only in this tab (sessionStorage) and, for private
+      // rooms, in the invite-link fragment. They are never written to
+      // localStorage: a long-lived cache would let a reused room id decrypt
+      // into a stale, wrong key and silently fail.
       sessionStorage.setItem(`wt:key:${data.roomId}`, key);
-      // A solo room is reopened on the owner's own devices. Keeping the key in
-      // this browser avoids losing the room when a tab closes.
-      if (!isPublic) {
-        localStorage.setItem(`wt:key:${data.roomId}`, key);
-        if (mode !== 'public') localStorage.setItem(`wt:solo-key:${data.roomId}`, key);
-      }
       // Hand the key to the always-online computer before leaving for the
       // room. This is best effort; the room page retries if it fails.
       if (!user.isComputer) {
@@ -1135,10 +1133,11 @@ function Room({ roomId, account, onLogout }) {
   const [roomKey, setRoomKey] = useState(() => {
     const fromHash = keyFromHash();
     if (fromHash) sessionStorage.setItem(`wt:key:${roomId}`, fromHash);
+    // Explicitly do not fall back to localStorage: older builds cached room
+    // keys there, but a reused room id could revive a stale key. A private
+    // room re-unlocks via its invite-link fragment.
     return fromHash
       || sessionStorage.getItem(`wt:key:${roomId}`)
-      || localStorage.getItem(`wt:key:${roomId}`)
-      || localStorage.getItem(`wt:solo-key:${roomId}`)
       || '';
   });
   const [manualKey, setManualKey] = useState('');
@@ -1399,6 +1398,23 @@ function Room({ roomId, account, onLogout }) {
     if (keyFromHash()) {
       history.replaceState(null, '', location.pathname + location.search);
     }
+    // One-time migration: older builds cached room keys in localStorage under
+    // wt:key:*/wt:solo-key:*. They are gone now — a reused room id could
+    // otherwise revive a stale key. Sweep them once so the hazard never
+    // survives an upgrade. Nothing writes these namespaces to localStorage
+    // anymore.
+    try {
+      const stale = [];
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const keyName = localStorage.key(index);
+        if (keyName && (keyName.startsWith('wt:key:') || keyName.startsWith('wt:solo-key:'))) {
+          stale.push(keyName);
+        }
+      }
+      for (const keyName of stale) localStorage.removeItem(keyName);
+    } catch {
+      // localStorage may be unavailable; the reads below also ignore it.
+    }
   }, []);
 
   // Public rooms have no secret link: the key is derived from the room number.
@@ -1518,7 +1534,6 @@ function Room({ roomId, account, onLogout }) {
     createCipher(roomKey, roomId)
       .then((cipher) => {
         if (!alive) return;
-        try { localStorage.setItem(`wt:solo-key:${roomId}`, roomKey); } catch {}
         cipherRef.current = cipher;
         setKeyReady(true);
       })
@@ -3486,10 +3501,30 @@ function Room({ roomId, account, onLogout }) {
       // an older broadcast can arrive after a newer local value and yank the
       // slider backwards. Local state already reflects what we sent.
       if (envelope.senderId === clientIdRef.current) return;
+      // While a finger is on the seek bar, the drag owns the position — never
+      // let a mid-drag broadcast yank the slider. But a remote play/pause made
+      // during the drag must not be discarded either: stash its state into the
+      // playback ref so the seek we broadcast on release inherits it instead of
+      // resurrecting the pre-drag paused flag and undoing the other viewer's
+      // action room-wide.
+      if (seekingRef.current) {
+        if (!playbackRef.current) return;
+        const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
+        playbackRef.current = {
+          ...playbackRef.current,
+          itemId: event.itemId,
+          generation: event.generation || roomSyncRef.current.generation,
+          paused: Boolean(event.paused),
+          anchorServerMs,
+          rate: Math.min(2, Math.max(0.5, Number(event.rate) || 1)),
+          updatedBy: event.updatedBy || envelope.senderId,
+        };
+        setPlayback(playbackRef.current);
+        return;
+      }
       // Likewise, ignore remote playback anchored clearly before our own latest
       // action (seek, pause, item change). This closes the race where the other
       // device sends a pre-action position while ours is still in flight.
-      if (seekingRef.current) return;
       const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
       const local = localAnchorRef.current;
       if (Date.now() - local.at < 3000 && anchorServerMs < local.anchorServerMs - 1000) {
@@ -4006,6 +4041,11 @@ function Room({ roomId, account, onLogout }) {
     localAnchorRef.current = { at: Date.now(), anchorServerMs: next.anchorServerMs };
     setPlayback(next);
     setPositionMs(next.positionMs);
+    // Reconcile the local video with the merged room state. A remote play/pause
+    // stashed mid-drag lives in `next`; it must drive this device too, not just
+    // survive in the broadcast. With drift ~0 after the explicit seek this is a
+    // no-op save for the pause/play itself.
+    applyPlayback(next);
     // An explicit seek is followed immediately by every viewer instead of
     // waiting for the loose drift thresholds.
     sendEvent({ type: MSG.PLAYBACK, ...next, seek: true });
