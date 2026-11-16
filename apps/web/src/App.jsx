@@ -1853,7 +1853,15 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function applyPlayback(next, { sampled = false, force = false } = {}) {
-    if (soloRoomRef.current || replayingRef.current || !localPlaybackEnabledRef.current) return false;
+    if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
+    if (soloRoomRef.current) {
+      const video = videoRef.current;
+      if (!video || !next || video.dataset.itemId !== next.itemId) return false;
+      // Local transport still starts newly mounted media; no room clock or seek.
+      if (next.paused) { if (!video.paused) video.pause(); }
+      else if (video.paused && !video.ended && !autoplayBlockedRef.current) void playVideo();
+      return true;
+    }
     const video = videoRef.current;
     if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
     // A late event from the previous <video> element can still arrive while the
@@ -4540,8 +4548,8 @@ function Room({ roomId, account, onLogout }) {
   const prefetchRef = useRef(null);
 
   // Warm the exact variant that showItem will use next. The scheduler watches
-  // media seconds, not a fixed timer: it yields the connection whenever the
-  // visible video is still filling, stops once the next item has a useful head
+  // media seconds, not a fixed timer: it reduces speculative loading whenever
+  // the visible video is still filling, stops once the next item has a useful head
   // start, and does nothing on Save-Data or a slow mobile link.
   useEffect(() => {
     const video = prefetchRef.current;
@@ -4577,34 +4585,36 @@ function Room({ roomId, account, onLogout }) {
     function tick() {
       if (cancelled) return;
       if (document.visibilityState !== 'visible') {
-        if (!video.paused) video.pause();
-        warming = false;
+        video.preload = 'metadata';
         schedule(3000);
         return;
       }
       if (bufferedSeconds() >= PREFETCH_TARGET_SECONDS) {
-        if (!video.paused) video.pause();
-        warming = false;
+        video.preload = 'metadata';
         return;
       }
       const main = videoRef.current;
       const mainStarved = !main
+        || main.paused
+        || main.currentTime < PREFETCH_MIN_START_SECONDS
+        || bufferedAhead(main) < 8
         || main.readyState < 3
         || main.seeking
         || bufferingRef.current;
       if (mainStarved) {
-        // The visible video gets the whole pipe while it catches up. The
-        // downloaded ranges are kept, so this picks up again automatically.
-        if (!video.paused) video.pause();
-        warming = false;
+        // Changing preload is a browser hint, not a guaranteed network pause.
+        // Keep src and buffered ranges: load() here would discard that work.
+        video.preload = 'metadata';
         schedule(2500);
         return;
       }
+      video.preload = 'auto';
       if (!warming) {
         warming = true;
-        video.muted = true;
-        const started = video.play();
-        if (started?.catch) started.catch(() => { warming = false; });
+        // Fetch without starting a second decoder. Attach src only after the
+        // visible player has enough buffered media to spare the connection.
+        video.src = prefetchUrl;
+        video.load();
       }
       schedule(800);
     }
@@ -4616,7 +4626,8 @@ function Room({ roomId, account, onLogout }) {
       window.clearTimeout(startTimer);
       window.clearTimeout(pollTimer);
       try {
-        video.pause();
+        video.removeAttribute('src');
+        video.load();
       } catch {
         // The element may already be detached.
       }
@@ -5459,8 +5470,7 @@ function Room({ roomId, account, onLogout }) {
                   <video
                     key={prefetchUrl}
                     ref={prefetchRef}
-                    src={prefetchUrl}
-                    preload="auto"
+                    preload="none"
                     muted
                     playsInline
                     referrerPolicy="no-referrer"

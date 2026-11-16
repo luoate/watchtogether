@@ -52,6 +52,7 @@ assert.equal(playbackCorrection(backward, backwardFirst.state).action, 'seek');
 const forward = playbackCorrection({ ...input, currentTime: 3 });
 assert.equal(forward.action, 'seek');
 assert.equal(playbackCorrection({ ...input, currentTime: 3 }, backwardFirst.state).action, 'seek');
+assert.equal(playbackCorrection({ ...input, playback: { ...playback, positionMs: 15000 }, currentTime: 8 }).action, 'seek');
 const emergency = playbackCorrection({ ...input, currentTime: 45 });
 assert.equal(emergency.action, 'seek');
 const cooldown = playbackCorrection({ ...input, currentTime: 45, now: 5000 }, emergency.state);
