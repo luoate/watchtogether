@@ -693,7 +693,10 @@ function Home({ account, onLogout }) {
       sessionStorage.setItem(`wt:key:${data.roomId}`, key);
       // A solo room is reopened on the owner's own devices. Keeping the key in
       // this browser avoids losing the room when a tab closes.
-      if (mode === 'solo') localStorage.setItem(`wt:solo-key:${data.roomId}`, key);
+      if (!isPublic) {
+        localStorage.setItem(`wt:key:${data.roomId}`, key);
+        if (mode !== 'public') localStorage.setItem(`wt:solo-key:${data.roomId}`, key);
+      }
       // Hand the key to the always-online computer before leaving for the
       // room. This is best effort; the room page retries if it fails.
       if (!user.isComputer) {
@@ -1134,6 +1137,7 @@ function Room({ roomId, account, onLogout }) {
     if (fromHash) sessionStorage.setItem(`wt:key:${roomId}`, fromHash);
     return fromHash
       || sessionStorage.getItem(`wt:key:${roomId}`)
+      || localStorage.getItem(`wt:key:${roomId}`)
       || localStorage.getItem(`wt:solo-key:${roomId}`)
       || '';
   });
@@ -1254,6 +1258,8 @@ function Room({ roomId, account, onLogout }) {
   const [theater, setTheater] = useState(false);
   const isPublicRoom = roomInfo?.visibility === 'public';
   const isSoloRoom = roomInfo?.mode === 'solo';
+  const soloRoomRef = useRef(true);
+  soloRoomRef.current = !roomInfo || isSoloRoom;
   // The resolver is a participant on the wire but not a person in the room.
   // Deduplicate the owner's own devices by account, not by tab.
   const viewers = new Map();
@@ -1512,6 +1518,7 @@ function Room({ roomId, account, onLogout }) {
     createCipher(roomKey, roomId)
       .then((cipher) => {
         if (!alive) return;
+        try { localStorage.setItem(`wt:solo-key:${roomId}`, roomKey); } catch {}
         cipherRef.current = cipher;
         setKeyReady(true);
       })
@@ -1846,7 +1853,7 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function applyPlayback(next, { sampled = false, force = false } = {}) {
-    if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
+    if (soloRoomRef.current || replayingRef.current || !localPlaybackEnabledRef.current) return false;
     const video = videoRef.current;
     if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
     // A late event from the previous <video> element can still arrive while the
@@ -2079,7 +2086,7 @@ function Room({ roomId, account, onLogout }) {
   // client receives the same encrypted batch and no client re-shuffles it.
   async function requestRecommendation({ origin = 'manual', mode = 'mixed' } = {}) {
     const automatic = origin === 'auto';
-    if (automatic && (!recommendationRef.current.autoRefill || !autoRefillSupportedRef.current)) return false;
+    if (automatic && (!autoRefillSupportedRef.current)) return false;
     if (recommendPendingRef.current) {
       if (!automatic) setStatus('正在找一批推荐，请稍候');
       return false;
@@ -2389,7 +2396,7 @@ function Room({ roomId, account, onLogout }) {
     if (auto && auto.requestId === event.requestId && auto.batchId === event.batchId) {
       finishRecommendRequest(event.requestId);
       if (replayingRef.current || auto.requester !== clientIdRef.current) return;
-      if (!recommendationRef.current.autoRefill || !autoRefillSupportedRef.current) return;
+      if (!autoRefillSupportedRef.current) return;
       const remaining = queueRef.current.length - queueCursorRef.current - 1;
       if (remaining > 2 || queueRef.current.length >= MAX_QUEUE_ITEMS) {
         setStatus('队列已经变化，跳过这次自动补充');
@@ -2715,7 +2722,7 @@ function Room({ roomId, account, onLogout }) {
 
   useEffect(() => {
     if (!joined || roomClosed || !agentConnected || playback?.paused !== false
-      || !recommendation.autoRefill || !autoRefillSupportedRef.current
+      || !autoRefillSupportedRef.current
       || recommendPendingRef.current || searchPendingRef.current
       || !socketRef.current?.connected) return;
     if (autoFeedSuppressedItemRef.current === currentItemRef.current?.id) return;
@@ -3891,6 +3898,7 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function publishStatus() {
+    if (soloRoomRef.current) return;
     if (!joinedRef.current || replayingRef.current || signalBusyRef.current || !socketRef.current?.signalSupported || roomClosedRef.current) return;
     const video = videoRef.current;
     const state = roomSyncRef.current;
@@ -3911,6 +3919,7 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function tickCoordination() {
+    if (soloRoomRef.current) return;
     const wait = waitRef.current;
     if (!wait || roomClosedRef.current || !localPlaybackEnabledRef.current || document.hidden || replayingRef.current) return;
     if (wait.generation !== roomSyncRef.current.generation) { waitRef.current = null; return; }

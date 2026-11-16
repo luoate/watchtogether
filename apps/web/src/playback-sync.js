@@ -49,7 +49,7 @@ export function playbackCorrection(input, previous = {}) {
     state.nudging = false;
     return { ...result, action: 'seek' };
   }
-  if (ended) return result;
+  if (ended || nearEnd || now < graceUntil) return result;
   if (magnitudeMs <= NOOP_DRIFT_MS) {
     state.nudging = false;
     state.samples = 0;

@@ -69,15 +69,7 @@ export function RecommendationPanel({
         </div>
       </div>
 
-      <label className="recommend-auto">
-        <input
-          type="checkbox"
-          checked={state.autoRefill !== false}
-          disabled={!agentConnected}
-          onChange={(event) => onToggleAuto(event.target.checked)}
-        />
-        <span>快播完时自动补充 {RECOMMEND_AUTO_LIMIT} 条到队尾</span>
-      </label>
+
 
       <div className="recommend-status" role="status">
         {state.status === 'loading' ? '正在通过电脑端随机找一批…' : null}

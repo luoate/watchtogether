@@ -75,12 +75,12 @@ assert.notEqual(playbackCorrection(nearEnd, nearEndFirst.state).action, 'seek');
 const targetNearEnd = { ...input, playback: { ...playback, positionMs: 19_500 }, duration: 20, currentTime: 5 };
 assert.notEqual(playbackCorrection(targetNearEnd, playbackCorrection(targetNearEnd).state).action, 'seek');
 
-// Startup grace suppresses hard seeks (but not rate nudges); an explicit
+// Startup grace suppresses hard seeks (and rate nudges); an explicit
 // follow/seek request overrides it.
 const grace = { ...input, currentTime: 2, graceUntil: 5000 };
 const graceFirst = playbackCorrection(grace);
 assert.equal(graceFirst.action, 'none');
-assert.equal(playbackCorrection(grace, graceFirst.state).action, 'rate');
+assert.equal(playbackCorrection(grace, graceFirst.state).action, 'none');
 assert.equal(playbackCorrection({ ...grace, force: true }).action, 'seek');
 
 // A future anchor waits, and duration clamps the target inside the media.
