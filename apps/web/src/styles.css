@@ -1559,8 +1559,8 @@ textarea.input {
     to right,
     var(--accent) 0%,
     var(--accent) var(--progress),
-    var(--surface-3) var(--progress),
-    var(--surface-3) 100%
+    transparent var(--progress),
+    transparent 100%
   );
 }
 
@@ -1578,7 +1578,7 @@ textarea.input {
 .seek::-moz-range-track {
   height: 4px;
   border-radius: 999px;
-  background: var(--surface-3);
+  background: transparent;
   border: 0;
 }
 
@@ -1595,6 +1595,37 @@ textarea.input {
   border-radius: 50%;
   background: var(--accent);
   box-shadow: none;
+}
+
+/* The buffered-ahead indicator under the seek track. It is a separate thin
+   track (not the played portion) so a viewer can see where a drag will land
+   instantly. It never captures pointer events, so the range input above stays
+   fully interactive. */
+.seek-wrap {
+  position: relative;
+}
+
+.seek-buffer {
+  --buffered: 0%;
+  --progress: 0%;
+  position: absolute;
+  top: 50%;
+  left: 7px;
+  right: 7px;
+  height: 4px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  pointer-events: none;
+  background: linear-gradient(
+    to right,
+    var(--surface-2),
+    var(--surface-2) var(--progress),
+    var(--surface-3) var(--progress),
+    var(--surface-3) var(--buffered),
+    var(--surface-2) var(--buffered),
+    var(--surface-2)
+  );
+  transition: width 180ms ease;
 }
 
 .transport-row {

@@ -1186,6 +1186,9 @@ function Room({ roomId, account, onLogout }) {
   const [videoAspect, setVideoAspect] = useState(16 / 9);
   const [positionMs, setPositionMs] = useState(0);
   const [duration, setDuration] = useState(0);
+  // End (seconds) of the buffered range that covers the playhead, shown behind
+  // the seek track so the viewer can see where a drag will land instantly.
+  const [bufferedEnd, setBufferedEnd] = useState(0);
   const [buffering, setBuffering] = useState(false);
   // Loading covers the gap before the browser has buffered enough to start a
   // new source; buffering covers a stall after playback began. Both share the
@@ -1319,6 +1322,17 @@ function Room({ roomId, account, onLogout }) {
   const seekInputRef = useRef(null);
   const pointerActiveRef = useRef(false);
   const seekFallbackTimerRef = useRef(null);
+  // While a finger is on the bar, throttle real media seeks to already-buffered
+  // positions so the picture tracks the thumb without a flood of network seeks.
+  const seekLiveRef = useRef({ at: 0, value: null });
+  // Snapshot of the playhead-carried buffered range end for the buffer overlay.
+  const bufferedRangeEndRef = useRef(0);
+  // Debounces the room playback broadcast after a commit so a fast key-repeat
+  // scrub coalesces into one PLAYBACK carrying the last landed position.
+  const seekBroadcastTimerRef = useRef(null);
+  // Debounces the keyboard commit itself: a held arrow key steps onSeek many
+  // times, but the picture and the room only need the final landed position.
+  const seekKeyDebounceRef = useRef(null);
   // Our own latest playback anchor. A remote broadcast anchored clearly before
   // it (a pre-seek or pre-pause position) must not yank the picture backwards.
   const localAnchorRef = useRef({ at: 0, anchorServerMs: 0 });
@@ -1948,6 +1962,14 @@ function Room({ roomId, account, onLogout }) {
     if (seekFallbackTimerRef.current) {
       clearTimeout(seekFallbackTimerRef.current);
       seekFallbackTimerRef.current = null;
+    }
+    if (seekKeyDebounceRef.current) {
+      clearTimeout(seekKeyDebounceRef.current);
+      seekKeyDebounceRef.current = null;
+    }
+    if (seekBroadcastTimerRef.current) {
+      clearTimeout(seekBroadcastTimerRef.current);
+      seekBroadcastTimerRef.current = null;
     }
   }
 
@@ -4046,9 +4068,18 @@ function Room({ roomId, account, onLogout }) {
     // survive in the broadcast. With drift ~0 after the explicit seek this is a
     // no-op save for the pause/play itself.
     applyPlayback(next);
-    // An explicit seek is followed immediately by every viewer instead of
-    // waiting for the loose drift thresholds.
-    sendEvent({ type: MSG.PLAYBACK, ...next, seek: true });
+    // Coalesce the room broadcast: a fast scrub or key-repeat seeking lands
+    // locally each step, but the room needs one PLAYBACK carrying the last
+    // landed position rather than a flood of intermediate seeks.
+    if (seekBroadcastTimerRef.current) clearTimeout(seekBroadcastTimerRef.current);
+    seekBroadcastTimerRef.current = setTimeout(() => {
+      seekBroadcastTimerRef.current = null;
+      const latest = playbackRef.current;
+      if (!latest) return;
+      // An explicit seek is followed immediately by every viewer instead of
+      // waiting for the loose drift thresholds.
+      sendEvent({ type: MSG.PLAYBACK, ...latest, seek: true });
+    }, 220);
   }
 
   async function togglePlay() {
@@ -4285,10 +4316,41 @@ function Room({ roomId, account, onLogout }) {
     setOwnerToken('');
   }
 
+  // End of the buffered range that covers `position` (with a small margin), or
+  // 0 when the media has not buffered that far. Reading ranges here is cheap and
+  // not subject to the decode stalls a play()/seek would trigger.
+  function bufferedEndAt(position, video) {
+    const el = video || videoRef.current;
+    if (!el || !position || position <= 0) return 0;
+    try {
+      const ranges = el.buffered;
+      for (let i = 0; i < ranges.length; i += 1) {
+        if (ranges.start(i) <= position + 0.2 && ranges.end(i) >= position - 0.2) {
+          const end = ranges.end(i);
+          bufferedRangeEndRef.current = end;
+          return end;
+        }
+      }
+    } catch {
+      // The source may have been replaced mid-read.
+    }
+    return bufferedRangeEndRef.current;
+  }
+
+  // Keep the buffer overlay in sync with how far ahead media is actually
+  // loaded. Reads `video.buffered` cheaply and stores the playhead-carried end.
+  function sampleBuffer() {
+    const video = videoRef.current;
+    if (!video) return;
+    const end = bufferedEndAt(video.currentTime, video);
+    setBufferedEnd(end > 0 ? end : 0);
+  }
+
   function beginSeek() {
     pointerActiveRef.current = true;
     seekingRef.current = true;
     seekValueRef.current = videoRef.current?.currentTime || 0;
+    bufferedEndAt(seekValueRef.current);
   }
 
   function onSeek(event) {
@@ -4299,7 +4361,22 @@ function Room({ roomId, account, onLogout }) {
     seekingRef.current = true;
     seekValueRef.current = value;
     setPositionMs(value * 1000);
-    // Preview the slider only; commit the media seek on release.
+
+    // Live seek: while a finger is on the bar, positions that are already
+    // buffered jump the picture immediately (throttled) instead of waiting for
+    // release. Unbuffered positions are still previewed only, so a fast scrub
+    // never floods the network with a seek far ahead of the buffer.
+    const el = videoRef.current;
+    const now = Date.now();
+    const buffered = bufferedEndAt(value, el);
+    const ready = (el?.readyState ?? 0) >= 2;
+    const fresh = ready && value > 0 && buffered > 0 && value <= buffered;
+    if (pointerActiveRef.current && fresh && (!el?.seeking)
+      && (now - seekLiveRef.current.at >= 140 || value < seekLiveRef.current.value - 2)) {
+      seekLiveRef.current = { at: now, value };
+      el.currentTime = value;
+      setPositionMs(value * 1000);
+    }
 
     // Some mobile browsers fire only one change event on release, and some
     // fire a trailing change after pointerup. Commit from a timer if no
@@ -4309,6 +4386,16 @@ function Room({ roomId, account, onLogout }) {
       seekFallbackTimerRef.current = null;
       if (!pointerActiveRef.current) endSeek();
     }, 420);
+  }
+
+  // Keyboard commit is debounced so a held arrow key, which steps onSeek many
+  // times as it repeats, lands a single seek carrying the final position.
+  function commitSeekDebounced() {
+    if (seekKeyDebounceRef.current) clearTimeout(seekKeyDebounceRef.current);
+    seekKeyDebounceRef.current = setTimeout(() => {
+      seekKeyDebounceRef.current = null;
+      if (seekingRef.current) endSeek();
+    }, 150);
   }
 
   function endSeek() {
@@ -4323,6 +4410,7 @@ function Room({ roomId, account, onLogout }) {
     seekingRef.current = false;
     pointerActiveRef.current = false;
     clearSeekTimers();
+    seekLiveRef.current.value = null;
     try {
       if (videoRef.current) videoRef.current.currentTime = value;
       correctionRef.current = { lastSeekAt: serverNow() };
@@ -4350,6 +4438,11 @@ function Room({ roomId, account, onLogout }) {
       window.removeEventListener('touchend', finishAnywhere);
       window.removeEventListener('touchcancel', finishAnywhere);
       window.removeEventListener('blur', releasePointer);
+      // A pending seek commit or playback broadcast must not touch a torn-down
+      // component. Guarded lest the timers fire after unmount.
+      if (seekFallbackTimerRef.current) { clearTimeout(seekFallbackTimerRef.current); seekFallbackTimerRef.current = null; }
+      if (seekKeyDebounceRef.current) { clearTimeout(seekKeyDebounceRef.current); seekKeyDebounceRef.current = null; }
+      if (seekBroadcastTimerRef.current) { clearTimeout(seekBroadcastTimerRef.current); seekBroadcastTimerRef.current = null; }
     };
   }, []);
 
@@ -5068,7 +5161,8 @@ function Room({ roomId, account, onLogout }) {
                         setSoundPrompt(false);
                       }
                     }}
-                    onLoadedMetadata={onLoadedMetadata}
+                    onLoadedMetadata={(event) => { sampleBuffer(); onLoadedMetadata(event); }}
+                    onProgress={sampleBuffer}
                     onEnded={(event) => {
                       if (!localPlaybackEnabledRef.current) return;
                       if (seekingRef.current) return;
@@ -5204,27 +5298,37 @@ function Room({ roomId, account, onLogout }) {
                 </div>
 
                 <div className="transport" onPointerDown={wakeControls}>
-                  <input
-                    ref={seekInputRef}
-                    className="seek"
-                    type="range"
-                    min="0"
-                    max={duration || 0}
-                    step="0.1"
-                    value={Math.min(positionMs / 1000, duration || 0)}
-                    style={{ '--progress': `${progress}%` }}
-                    aria-label="播放进度"
-                    aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
-                    onPointerDown={beginSeek}
-                    onPointerUp={endSeek}
-                    onPointerCancel={endSeek}
-                    onTouchStart={beginSeek}
-                    onTouchEnd={endSeek}
-                    onInput={onSeek}
-                    onChange={onSeek}
-                    onKeyUp={endSeek}
-                    onBlur={endSeek}
-                  />
+                  <div className="seek-wrap">
+                    <div
+                      className="seek-buffer"
+                      aria-hidden="true"
+                      style={{
+                        '--progress': `${progress}%`,
+                        '--buffered': `${bufferedEnd > 0 && duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0}%`,
+                      }}
+                    />
+                    <input
+                      ref={seekInputRef}
+                      className="seek"
+                      type="range"
+                      min="0"
+                      max={duration || 0}
+                      step="0.1"
+                      value={Math.min(positionMs / 1000, duration || 0)}
+                      style={{ '--progress': `${progress}%` }}
+                      aria-label="播放进度"
+                      aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
+                      onPointerDown={beginSeek}
+                      onPointerUp={endSeek}
+                      onPointerCancel={endSeek}
+                      onTouchStart={beginSeek}
+                      onTouchEnd={endSeek}
+                      onInput={onSeek}
+                      onChange={onSeek}
+                      onKeyUp={commitSeekDebounced}
+                      onBlur={endSeek}
+                    />
+                  </div>
 
                   <div className="transport-row">
                     <div className="transport-group">
