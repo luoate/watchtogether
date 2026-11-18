@@ -716,7 +716,7 @@ function Room({ roomId, account, onLogout }) {
   debugVisibleRef.current = debugVisible;
   const moreMenuRef = useRef(null);
   const seenRef = useRef(new Set());
-  const seekRefs = createSeekRefs();
+  const seekRefs = useMemo(createSeekRefs, []);
   const { seekValueRef, seekCommittedRef, pointerActiveRef,
     seekFallbackTimerRef, seekLiveRef, bufferedRangeEndRef, seekKeyDebounceRef } = seekRefs;
   // Debounces the room playback broadcast so a fast key-repeat scrub coalesces
@@ -1855,7 +1855,7 @@ function Room({ roomId, account, onLogout }) {
       video.pause();
       setStatus('已暂停');
     } else {
-      const ok = await playVideo({ userGesture: true });
+      const ok = await playVideo({ userGesture: true, localPlaybackEnabledRef, setStatusRef: setStatus });
       if (!ok) return;
       setStatus(isSoloRoom ? '正在播放' : '正在同步播放');
     }
@@ -1868,7 +1868,7 @@ function Room({ roomId, account, onLogout }) {
     if (video.muted) {
       video.muted = false;
       soundEnabledRef.current = true;
-      userMutedRef.current = false;
+      hookUserMutedRef.current = false;
       setSoundPrompt(false);
       setIsMuted(false);
       setStatus('声音已开启');
@@ -1878,7 +1878,7 @@ function Room({ roomId, account, onLogout }) {
     } else {
       video.muted = true;
       soundEnabledRef.current = false;
-      userMutedRef.current = true;
+      hookUserMutedRef.current = true;
       setSoundPrompt(false);
       setIsMuted(true);
       setStatus('已静音');
@@ -2071,7 +2071,7 @@ function Room({ roomId, account, onLogout }) {
     hookEndSeek();
     seekingRef.current = false;
     correctionRef.current = { lastSeekAt: serverNow() };
-    sendSeek(seekRef.seekValueRef.current);
+    sendSeek(seekRefs.seekValueRef.current);
   }
 
   // Hook instance — owns all seek refs, timers, and global pointer listeners.
@@ -2715,10 +2715,11 @@ function Room({ roomId, account, onLogout }) {
                 roomState={roomState}
                 duration={duration}
                 bufferStore={bufferStoreRef.current}
-                isFullscreen={isFullscreen}                theater={theater}
+                isFullscreen={isFullscreen}
+                theater={theater}
                 moreOpen={moreOpen}
                 debugVisible={debugVisible}
-                debugStore={debugStatsRef}
+                debugStore={debugStatsRef.current}
                 qualityPref={qualityPref}
                 favoriteActive={favoriteActive}
                 exploreNextBusy={exploreNextBusy}

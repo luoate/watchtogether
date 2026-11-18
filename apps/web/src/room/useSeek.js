@@ -65,6 +65,14 @@ export function useSeek({ videoRef, seekRef }) {
 
     seekValueRef.current = value;
 
+    // The accent fill is drawn from --progress; follow the thumb during a drag
+    // instead of waiting for the next timeupdate.
+    const input = seekInputRef.current;
+    const max = Number(input?.max);
+    if (input && Number.isFinite(max) && max > 0) {
+      input.style.setProperty('--progress', `${Math.min(100, Math.max(0, (value / max) * 100))}%`);
+    }
+
     const el = videoRef.current;
     const now = Date.now();
     const buffered = bufferedEndAt(value);

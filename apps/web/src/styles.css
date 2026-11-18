@@ -1535,6 +1535,7 @@ textarea.input {
   --progress: 0%;
   -webkit-appearance: none;
   appearance: none;
+  display: block;
   width: 100%;
   height: 24px;
   margin: 0;

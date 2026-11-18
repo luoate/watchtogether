@@ -3,7 +3,7 @@
 // rest of the room. Handlers come in through the stable `api` ref, so memo()
 // can skip this subtree whenever none of the rendered values changed.
 
-import { memo, useRef, useSyncExternalStore } from 'react';
+import { memo, useEffect, useRef, useSyncExternalStore } from 'react';
 import { MAX_QUEUE_ITEMS, MSG, RECOMMEND_EXPLORE_NEXT_LIMIT } from '@wt/shared';
 import { START_GRACE_MS } from '../../playback-sync.js';
 import { eligiblePeers } from '../../room-sync.js';
@@ -34,6 +34,17 @@ function Player({
   const debugStats = useSyncExternalStore(debugStore.subscribe, debugStore.get);
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const lastWholeSecondRef = useRef(0);
+
+  // The seek bar is uncontrolled: a controlled value={} makes React write the
+  // pre-drag position back after every input event, which kills the drag and
+  // leaves endSeek() reading the old value on pointer-up. Sync the DOM value
+  // from the store while the user is not dragging instead.
+  useEffect(() => {
+    const input = seekInputRef.current;
+    if (!input || seekingRef.current) return;
+    const next = String(Math.min(positionMs / 1000, duration || 0));
+    if (input.value !== next) input.value = next;
+  }, [positionMs, duration, seekInputRef, seekingRef]);
 
   return (
     <div
@@ -274,7 +285,7 @@ function Player({
             min="0"
             max={duration || 0}
             step="0.1"
-            value={Math.min(positionMs / 1000, duration || 0)}
+            defaultValue={0}
             style={{ '--progress': `${progress}%` }}
             aria-label="播放进度"
             aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
