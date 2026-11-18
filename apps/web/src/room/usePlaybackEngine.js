@@ -4,6 +4,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { playbackCorrection, clockIsFresh, NOOP_DRIFT_MS } from '../playback-sync.js';
+import { bufferedAhead } from '../room-sync.js';
+import { createValueStore } from './position-store.js';
 
 export function usePlaybackEngine({ videoRef }) {
 
@@ -18,6 +20,8 @@ export function usePlaybackEngine({ videoRef }) {
   const followPendingRef = useRef(false);
 
   const mediaProgressRef = useRef({ position: 0, at: 0 });
+  const debugStatsRef = useRef(null);
+  if (!debugStatsRef.current) debugStatsRef.current = createValueStore(null);
   const autoplayBlockedRef = useRef(false);
   const bufferingRef = useRef(false);
 
@@ -48,7 +52,7 @@ export function usePlaybackEngine({ videoRef }) {
 // Updates mediaProgressRef (always) and mediaSample state (only when
 // debugVisibleRef && value actually changed) so it can be called on every
 // timeupdate without causing unnecessary renders.
-function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef = null } = {}) {
+function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef = null, clockRttRef = null } = {}) {
   const video = videoRef.current;
   if (!video) return;
   const now = Date.now();
@@ -58,17 +62,42 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     position: video.currentTime,
     at: advancing && Math.abs(video.currentTime - previous.position) < 2 ? now : previous.at,
   };
-  // Only update React state when a debugger is watching, and only if the
-  // rendered dimensions actually changed so React skips the re-render.
-  if (debugVisibleRef && !debugVisibleRef.current) return;
   const paused = video.paused;
   const seeking = video.seeking;
   const advancing_ = !paused && now - mediaProgressRef.current.at < 2500 && document.visibilityState === 'visible';
-  const drift = playbackRef.current && serverNow && roomPositionMs
+  // Callers that pass no room position (applyPlayback ticks) can't measure
+  // drift; they must keep the last measured value instead of wiping it.
+  const hasDrift = Boolean(playbackRef.current && serverNow && roomPositionMs);
+  const drift = hasDrift
     ? roomPositionMs(playbackRef.current, serverNow) / 1000 - video.currentTime
-    : Infinity;
-  const next = { paused, seeking, advancing: advancing_, drift };
-  setMediaSample(prev => (prev.paused !== paused || prev.seeking !== seeking || prev.advancing !== advancing_) ? next : prev);
+    : null;
+  // Drift is consumed by localPlaybackState (|drift| > 2.5 means "catching"), so
+  // it must be refreshed even when the debug panel is closed. Only re-render
+  // when the boolean that state reads flips; a watching debugger gets the live
+  // value.
+  const debugWatching = !debugVisibleRef || debugVisibleRef.current;
+  setMediaSample((prev) => {
+    const driftChanged = hasDrift && (debugWatching
+      ? Math.abs(prev.drift - drift) > 0.05
+      : (Math.abs(prev.drift) > 2.5) !== (Math.abs(drift) > 2.5));
+    if (prev.paused === paused && prev.seeking === seeking
+      && prev.advancing === advancing_ && !driftChanged) return prev;
+    return { paused, seeking, advancing: advancing_, drift: hasDrift ? drift : prev.drift };
+  });
+  // The debug panel renders these numbers; keep them out of React state so only
+  // the player subtree updates, and only while the panel is open.
+  if (debugWatching && hasDrift) {
+    debugStatsRef.current.set({
+      drift,
+      target: roomPositionMs(playbackRef.current, serverNow) / 1000,
+      current: video.currentTime,
+      buffered: bufferedAhead(video),
+      readyState: video.readyState,
+      rate: video.playbackRate,
+      rtt: clockRttRef?.current ?? 0,
+      buffering: bufferingRef.current,
+    });
+  }
 }
 
   async function playVideo({ userGesture = false, localPlaybackEnabledRef, setStatusRef }) {
@@ -237,6 +266,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     followPendingRef,
     mediaProgressRef,
     bufferingRef,
+    debugStatsRef,
     autoplayBlockedRef,
     controlsTimerRef,
     soundEnabledRef,

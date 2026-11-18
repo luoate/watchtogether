@@ -37,7 +37,10 @@ import { usePrefetch } from './room/usePrefetch.js';
 import { useSeek, createSeekRefs } from './room/useSeek.js';
 import { useQueue } from './room/useQueue.js';
 import { usePlaybackEngine } from './room/usePlaybackEngine.js';
+import { createValueStore } from './room/position-store.js';
 import { dispatchRoomEvent } from './room/handlers.js';
+import Player from './room/components/Player.jsx';
+import { formatTime } from './utils/time.js';
 import { createCipher } from './crypto.js';
 import {
   deliverRoomKey,
@@ -149,14 +152,6 @@ function roomIdFromPath() {
 function keyFromHash() {
   const raw = location.hash.startsWith('#') ? location.hash.slice(1) : '';
   return new URLSearchParams(raw).get('k') || '';
-}
-
-function formatTime(seconds) {
-  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
-  const total = Math.floor(seconds);
-  const minutes = Math.floor(total / 60);
-  const rest = total % 60;
-  return `${minutes}:${String(rest).padStart(2, '0')}`;
 }
 
 function formatRelativeTime(ms) {
@@ -1046,18 +1041,21 @@ function Room({ roomId, account, onLogout }) {
   // We fall back to muted playback (picture immediately) and show a button
   // that turns sound on with the first real tap.
   const [mediaRetry, setMediaRetry] = useState(0);
-  const [positionMs, setPositionMs] = useState(0);
+  // Position and buffer depth live outside React state: the video's own events
+  // write to these stores and only the player subtree subscribes, so the room's
+  // JSX tree is not rebuilt on every tick.
+  const positionStoreRef = useRef(null);
+  if (!positionStoreRef.current) positionStoreRef.current = createValueStore(0);
+  const bufferStoreRef = useRef(null);
+  if (!bufferStoreRef.current) bufferStoreRef.current = createValueStore(0);
+  const setPositionMs = useCallback((ms) => positionStoreRef.current.set(ms), []);
   const [duration, setDuration] = useState(0);
-  // End (seconds) of the buffered range that covers the playhead, shown behind
-  // the seek track so the viewer can see where a drag will land instantly.
-  const [bufferedEnd, setBufferedEnd] = useState(0);
   // Loading covers the gap before the browser has buffered enough to start a
   // new source; buffering covers a stall after playback began. Both share the
   // same overlay so a slow link never looks like a frozen player.
   const [debugVisible, setDebugVisible] = useState(
     () => new URLSearchParams(window.location.search).has('debug'),
   );
-  const [debugStats, setDebugStats] = useState(null);
   const [qualityPref, setQualityPref] = useState(
     () => (localStorage.getItem('wt:quality') === 'data' ? 'data' : 'auto'),
   );
@@ -1191,9 +1189,6 @@ function Room({ roomId, account, onLogout }) {
   const agentConnectedRef = useRef(false);
   const roomClosedRef = useRef(false);
   const suppressClickRef = useRef(0);
-  // Tracks last whole-second position so onTimeUpdate skips setState when the
-  // React-rendered position is still correct, avoiding a full 2000-line re-render.
-  const lastWholeSecondRef = useRef(0);
   const roleRef = useRef(role);
   const chatListRef = useRef(null);
   const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
@@ -1227,6 +1222,7 @@ function Room({ roomId, account, onLogout }) {
     followPendingRef: hookFollowPendingRef,
     mediaProgressRef: hookMediaProgressRef,
     bufferingRef: hookBufferingRef,
+    debugStatsRef,
     autoplayBlockedRef: hookAutoplayBlockedRef,
     controlsTimerRef: hookControlsTimerRef,
     soundEnabledRef: hookSoundEnabledRef,
@@ -3738,7 +3734,7 @@ function Room({ roomId, account, onLogout }) {
     const video = videoRef.current;
     if (!video) return;
     const end = bufferedEndAt(video.currentTime);
-    setBufferedEnd(end > 0 ? end : 0);
+    bufferStoreRef.current.set(end > 0 ? end : 0);
   }
 
   // These are thin wrappers around the useSeek hook. The hook owns all mutable
@@ -3944,7 +3940,7 @@ function Room({ roomId, account, onLogout }) {
     const timer = setInterval(() => {
       if (!clockIsFresh(clockSampleAtRef.current, Date.now())) setClockState('stale');
       // sampleMedia called without debugVisibleRef → only updates mediaProgressRef, no state.
-      sampleMedia({ serverNow, roomPositionMs, debugVisibleRef });
+      sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef });
       publishStatus();
       tickCoordination();
       if (seekingRef.current) return;
@@ -4193,7 +4189,6 @@ function Room({ roomId, account, onLogout }) {
 
   const variant = currentItem?.variants?.[variantIndex] || null;
   expectedSourceRef.current = variant?.url ? new URL(variant.url, location.href).href : '';
-  const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const favoriteIds = favoriteIdSet(favorites);
   const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
   const playbackState = localPlaybackState({
@@ -4220,6 +4215,45 @@ function Room({ roomId, account, onLogout }) {
     if (senderId === 'agent') return '电脑端';
     return participants.find((participant) => participant.clientId === senderId)?.name
       || senderId.slice(0, 8);
+  };
+
+  // Action bag for the memoized Player. A ref keeps its identity stable across
+  // renders, so memo() isn't defeated by freshly created closures; Player reads
+  // the latest handlers through api.current at call time.
+  const playerApiRef = useRef(null);
+  playerApiRef.current = {
+    setLoading, setBuffering, setMediaError, setIsMuted, setAutoplayBlocked, setSoundPrompt,
+    setMoreOpen, setBulkOpen, setDebugVisible,
+    applyPlayback,
+    serverNow,
+    sampleMedia: () => sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef }),
+    sampleBuffer,
+    notePlaybackProgress,
+    onLoadedMetadata,
+    onVideoError,
+    onVideoClick,
+    onTouchStart,
+    queueNext,
+    queuePrev,
+    broadcastPlayback,
+    sendEvent,
+    setStatus,
+    retryVideo,
+    changeHostPlayback,
+    resumeFromGesture,
+    togglePlay,
+    toggleMute,
+    toggleFullscreen,
+    followRoom,
+    favoriteCurrentItem,
+    requestExploreNext,
+    seekBy,
+    chooseQuality,
+    beginSeek,
+    endSeek,
+    onSeek,
+    commitSeekDebounced,
+    wakeControls,
   };
 
   return (
@@ -4320,448 +4354,60 @@ function Room({ roomId, account, onLogout }) {
         <section className="stage" aria-label="播放器">
           {currentItem ? (
             <>
-              <div
-                className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${!controlsAwake ? ' controls-idle' : ''}`}
-                ref={playerRef}
-              >
-                <div
-                  className="video-frame"
-                  style={{ '--aspect': videoAspect || 16 / 9 }}
-                  onTouchStart={onTouchStart}
-                >
-                  {localPlaybackEnabled ? <video
-                    key={isSoloRoom ? undefined : roomSyncRef.current.generation}
-                    ref={videoRef}
-                    data-item-id={currentItem.id}
-                    src={variant?.url || ''}
-                    poster={currentItem.poster || undefined}
-                    playsInline
-                    preload={isSoloRoom ? 'auto' : (waitRef.current?.generation === roomSyncRef.current.generation ? 'auto' : 'metadata')}
-                    referrerPolicy="no-referrer"
-                    onClick={onVideoClick}
-                    onLoadStart={() => setLoading(true)}
-                    onCanPlay={() => {
-                      setMediaError('');
-                      setLoading(false);
-                      bufferingRef.current = false;
-                      setBuffering(false);
-                      applyPlayback(playbackRef.current);
-                    }}
-                    onPlaying={(event) => {
-                      if (event.currentTarget.dataset.itemId !== currentItemRef.current?.id) return;
-                      // Restarting (or resuming) is not a sync problem; give the
-                      // opening frames the same quiet window as a fresh item.
-                      startGraceUntilRef.current = Math.max(startGraceUntilRef.current, serverNow() + START_GRACE_MS);
-                      setLoading(false);
-                      bufferingRef.current = false;
-                      setBuffering(false);
-                      applyPlayback(playbackRef.current);
-                    }}
-                    onWaiting={() => {
-                      bufferingRef.current = true;
-                      setBuffering(true);
-                    }}
-                    onSeeking={() => {
-                      bufferingRef.current = true;
-                      setBuffering(true);
-                      watchProgressRef.current.lastAt = 0;
-                    }}
-                    onSeeked={() => {
-                      bufferingRef.current = false;
-                      setBuffering(false);
-                      applyPlayback(playbackRef.current);
-                    }}
-                    onPlay={() => {
-                      const video = videoRef.current;
-                      if (!video) return;
-                      setIsMuted(video.muted);
-                      if (!video.muted) {
-                        setAutoplayBlocked(false);
-                        setSoundPrompt(false);
-                      }
-                    }}
-                    onVolumeChange={() => {
-                      const video = videoRef.current;
-                      if (!video) return;
-                      setIsMuted(video.muted);
-                      if (!video.muted) {
-                        setAutoplayBlocked(false);
-                        setSoundPrompt(false);
-                      }
-                    }}
-                    onLoadedMetadata={(event) => { sampleBuffer(); onLoadedMetadata(event); }}
-                    onProgress={sampleBuffer}
-                    onEnded={(event) => {
-                      if (!localPlaybackEnabledRef.current) return;
-                      if (seekingRef.current) return;
-                      const video = event.currentTarget;
-                      const current = playbackRef.current;
-                      if (!current || current.paused || !video) return;
-                      if (video.dataset.itemId !== currentItemRef.current?.id) return;
-                      // One elected viewer advances the room (or pauses it at the
-                      // end of the queue). The others hold the last frame and
-                      // follow that broadcast; racing everyone here is what made
-                      // the ending jump back to the start.
-                      const eligible = socketRef.current?.signalSupported
-                        ? eligiblePeers(participantsRef.current, peerStatusRef.current, serverNow()) : null;
-                      const self = `${clientIdRef.current}/${sessionIdRef.current}`;
-                      if (eligible && eligible.length > 1 && eligible[0] !== self) return;
-                      if (queueCursorRef.current + 1 < queueRef.current.length) {
-                        queueNext(true);
-                        return;
-                      }
-                      broadcastPlayback({
-                        paused: true,
-                        positionMs: Math.round((video.duration || 0) * 1000),
-                      });
-                      if (isSoloRoom) {
-                        sendEvent({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: currentItemRef.current?.id || '' });
-                      } else {
-                        setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
-                      }
-                    }}
-                    onTimeUpdate={(event) => {
-                      if (seekingRef.current) return;
-                      const video = event.currentTarget;
-                      sampleMedia({ serverNow, roomPositionMs, debugVisibleRef });
-                      notePlaybackProgress(video);
-
-                      const ms = video.currentTime * 1000;
-                      const whole = Math.floor(ms / 1000);
-                      // Only update React state on whole-second boundary so the
-                      // 2000-line JSX tree only re-renders once per second instead
-                      // of 4 times per second. Write the --progress CSS custom prop
-                      // directly so the slider head still tracks position in real-time.
-                      if (whole !== lastWholeSecondRef.current) {
-                        lastWholeSecondRef.current = whole;
-                        setPositionMs(ms);
-                      }
-                      try {
-                        const positionSeconds = video.currentTime;
-                        const dur = duration || 0;
-                        const pct = dur > 0 ? Math.min(100, Math.max(0, (positionSeconds / dur) * 100)) : 0;
-                        seekInputRef.current?.style.setProperty('--progress', `${pct}%`);
-                      } catch { /* Ref may have been cleared. */ }
-
-                      // A timeupdate proves that playback is progressing. A
-                      // prior waiting event can outlive its matching playing
-                      // event on some streamed sources, so clear stale UI then.
-                      if (!video.paused && !video.seeking && video.readyState >= 3 && bufferingRef.current) {
-                        bufferingRef.current = false;
-                        setBuffering(false);
-                        setLoading(false);
-                      }
-                    }}
-                    onError={onVideoError}
-                  /> : (
-                    <div className="local-playback-off" role="status">
-                      <Icon name="monitor" size={32} />
-                      <strong>本机不播放视频</strong>
-                      <span>{isSoloRoom ? '解析服务保持在线' : '解析与同步保持在线，其他设备继续播放'}</span>
-                      <button type="button" className="btn secondary" onClick={() => changeHostPlayback(true)}>
-                        开启本机播放
-                      </button>
-                    </div>
-                  )}
-
-                  {soundPrompt && !autoplayBlocked && !mediaError ? (
-                    <button
-                      type="button"
-                      className="sound-pill"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void resumeFromGesture();
-                      }}
-                    >
-                      <Icon name="volume-x" size={16} />
-                      开启声音
-                    </button>
-                  ) : null}
-
-                  {autoplayBlocked && !mediaError ? (
-                    <button
-                      type="button"
-                      className="tap-gate"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void resumeFromGesture();
-                      }}
-                    >
-                      <span className="tap-gate-icon"><Icon name="play" size={22} /></span>
-                      <span className="tap-gate-label">点击开始播放</span>
-                      <span className="tap-gate-note">手机浏览器需要一次触摸</span>
-                    </button>
-                  ) : null}
-
-                  {mediaError ? (
-                    <div className="media-error" role="alert">
-                      <span className="media-error-icon"><Icon name="alert" size={22} /></span>
-                      <strong>视频无法播放</strong>
-                      <p>{mediaError}</p>
-                      <p className="media-error-hint">
-                        电脑能播、手机黑屏时，通常是手机网络无法访问 X 的 CDN
-                        （video.twimg.com）。本应用只转发加密链接，不代理视频。
-                      </p>
-                      <div className="media-error-actions">
-                        <button type="button" className="btn primary" onClick={retryVideo}>
-                          重试
-                        </button>
-                        {variant?.url ? (
-                          <a href={variant.url} target="_blank" rel="noreferrer">
-                            打开直链
-                            <Icon name="external" size={14} />
-                          </a>
-                        ) : null}
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {(loading || buffering) && !mediaError && !autoplayBlocked && playback?.paused === false ? (
-                    <div className="buffer-overlay" role="status" aria-live="polite">
-                      <span className="buffer-spinner" aria-hidden="true" />
-                      <span>{loading ? '载入中' : '缓冲中'}</span>
-                    </div>
-                  ) : null}
-
-                  {debugVisible ? (
-                    <div className="player-debug" aria-hidden="true">
-                      {debugStats ? (
-                        <>
-                          <span>漂移 {debugStats.drift.toFixed(2)}s</span>
-                          <span>目标 {debugStats.target.toFixed(1)}s</span>
-                          <span>当前 {debugStats.current.toFixed(1)}s</span>
-                          <span>缓存 {debugStats.buffered.toFixed(1)}s</span>
-                          <span>就绪 {debugStats.readyState}</span>
-                          <span>速率 {debugStats.rate.toFixed(2)}</span>
-                          <span>时钟 ±{Math.round(debugStats.rtt / 2)}ms</span>
-                          <span>{debugStats.buffering ? '缓冲' : '播放'}</span>
-                        </>
-                      ) : <span>等待播放数据…</span>}
-                    </div>
-                  ) : null}
-
-                </div>
-
-                <div className="transport" onPointerDown={wakeControls}>
-                  <div className="seek-wrap">
-                    <div
-                      className="seek-buffer"
-                      aria-hidden="true"
-                      style={{
-                        '--progress': `${progress}%`,
-                        '--buffered': `${bufferedEnd > 0 && duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0}%`,
-                      }}
-                    />
-                    <input
-                      ref={seekInputRef}
-                      className="seek"
-                      type="range"
-                      min="0"
-                      max={duration || 0}
-                      step="0.1"
-                      value={Math.min(positionMs / 1000, duration || 0)}
-                      style={{ '--progress': `${progress}%` }}
-                      aria-label="播放进度"
-                      aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
-                      onPointerDown={beginSeek}
-                      onPointerUp={endSeek}
-                      onPointerCancel={endSeek}
-                      onTouchStart={beginSeek}
-                      onTouchEnd={endSeek}
-                      onInput={onSeek}
-                      onChange={onSeek}
-                      onKeyUp={commitSeekDebounced}
-                      onBlur={endSeek}
-                    />
-                  </div>
-
-                  <div className="transport-row">
-                    <div className="transport-group">
-                      <button
-                        type="button"
-                        className="icon-button"
-                        onClick={queuePrev}
-                        disabled={queueCursor <= 0}
-                        title="上一条（键盘 ↑ / K）"
-                        aria-label="上一条"
-                      >
-                        <Icon name="chevron-left" size={19} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-button skip-button"
-                        onClick={() => seekBy(-10)}
-                        title="快退 10 秒"
-                        aria-label="快退 10 秒"
-                      >
-                        <Icon name="rewind" size={17} />
-                      </button>
-                      <button
-                        type="button"
-                        className="play-button"
-                        onClick={togglePlay}
-                        title={playback?.paused === false ? '暂停' : '播放'}
-                        aria-label={playback?.paused === false ? '暂停' : '播放'}
-                      >
-                        <Icon
-                          name={playback?.paused === false ? 'pause' : 'play'}
-                          size={playback?.paused === false ? 18 : 20}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-button skip-button"
-                        onClick={() => seekBy(10)}
-                        title="快进 10 秒"
-                        aria-label="快进 10 秒"
-                      >
-                        <Icon name="forward" size={17} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        onClick={() => queueNext()}
-                        disabled={queueCursor < 0 || queueCursor + 1 >= queue.length}
-                        title="下一条（键盘 ↓ / J）"
-                        aria-label="下一条"
-                      >
-                        <Icon name="chevron-right" size={19} />
-                      </button>
-                    </div>
-
-                    <span className="timecode">
-                      {formatTime(positionMs / 1000)}
-                      <span>/</span>
-                      {formatTime(duration)}
-                    </span>
-
-                    <div className="transport-group end">
-                      <button
-                        type="button"
-                        className={`icon-button follow-button${following ? ' following' : ''}`}
-                        onClick={followRoom}
-                        disabled={following || roomState !== 'connected' || !localPlaybackEnabled || !currentItem}
-                        title={following ? '正在校准时钟…' : '校准时钟并跟上房间进度'}
-                        aria-label={following ? '正在校准时钟' : '跟上房间进度'}
-                      >
-                        <Icon name="refresh" size={17} />
-                      </button>
-                      <span className={`sync-state ${syncStatus.tone}`} title={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}>
-                        <span className={`sync-dot ${syncStatus.tone}`} />
-                        {syncStatus.label}
-                      </span>
-                      <button
-                        type="button"
-                        className={`icon-button favorite-icon${favoriteActive ? ' active' : ''}`}
-                        onClick={favoriteCurrentItem}
-                        disabled={!currentItem}
-                        title={favoriteActive ? '取消收藏' : '收藏这个视频'}
-                        aria-label={favoriteActive ? '取消收藏' : '收藏这个视频'}
-                        aria-pressed={favoriteActive}
-                      >
-                        <Icon name="star" size={17} fill={favoriteActive ? 'currentColor' : 'none'} />
-                      </button>
-                      <button
-                        type="button"
-                        className={`icon-button explore-next-button${exploreNextBusy ? ' active' : ''}`}
-                        onClick={requestExploreNext}
-                        disabled={!agentConnected || !currentItem || exploreNextBusy || queue.length >= MAX_QUEUE_ITEMS}
-                        title={exploreNextBusy
-                          ? '正在找探索内容…'
-                          : `把 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索视频排到下一条，不打断当前播放`}
-                        aria-label={`探索入列：把 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索视频排到下一条`}
-                        aria-busy={exploreNextBusy}
-                      >
-                        <Icon name="sparkles" size={17} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        onClick={toggleMute}
-                        disabled={!localPlaybackEnabled}
-                        title={isMuted ? '开启声音' : '静音'}
-                        aria-label={isMuted ? '开启声音' : '静音'}
-                      >
-                        <Icon name={isMuted ? 'volume-x' : 'volume-2'} size={18} />
-                      </button>
-                      <div className="menu-anchor" ref={moreMenuRef}>
-                        <button
-                          type="button"
-                          className={`icon-button${moreOpen ? ' active' : ''}`}
-                          onClick={() => setMoreOpen(open => !open)}
-                          title="更多操作"
-                          aria-label="更多操作"
-                          aria-haspopup="menu"
-                          aria-expanded={moreOpen}
-                        >
-                          <Icon name="more-horizontal" size={18} />
-                        </button>
-                        {moreOpen ? (
-                          <div className="menu-popover more-popover" role="menu" aria-label="更多播放操作">
-                            <div className="menu-group">
-                              <span className="menu-label">画质</span>
-                              <button
-                                type="button"
-                                role="menuitemradio"
-                                aria-checked={qualityPref === 'auto'}
-                                className={`menu-item${qualityPref === 'auto' ? ' active' : ''}`}
-                                onClick={() => chooseQuality('auto')}
-                              >
-                                <span>自动 · 最高清晰度</span>
-                                {qualityPref === 'auto' ? <Icon name="check" size={15} /> : null}
-                              </button>
-                              <button
-                                type="button"
-                                role="menuitemradio"
-                                aria-checked={qualityPref === 'data'}
-                                className={`menu-item${qualityPref === 'data' ? ' active' : ''}`}
-                                onClick={() => chooseQuality('data')}
-                              >
-                                <span>省流量 · 流畅</span>
-                                {qualityPref === 'data' ? <Icon name="check" size={15} /> : null}
-                              </button>
-                            </div>
-                            <div className="menu-group">
-                              <button
-                                type="button"
-                                role="menuitem"
-                                className="menu-item"
-                                onClick={() => {
-                                  setMoreOpen(false);
-                                  setBulkOpen(true);
-                                }}
-                              >
-                                <Icon name="film" size={15} />
-                                <span>批量加入链接</span>
-                              </button>
-                            </div>
-                            <div className="menu-group">
-                              <button
-                                type="button"
-                                role="menuitem"
-                                className="menu-item"
-                                onClick={() => setDebugVisible(value => !value)}
-                              >
-                                <Icon name="activity" size={15} />
-                                <span>{debugVisible ? '隐藏播放信息' : '显示播放信息'}</span>
-                              </button>
-                            </div>
-                          </div>
-                        ) : null}
-                      </div>
-                      <button
-                        type="button"
-                        className="icon-button"
-                        onClick={toggleFullscreen}
-                        title={isFullscreen || theater ? '退出全屏（Esc）' : '全屏播放'}
-                        aria-label={isFullscreen || theater ? '退出全屏' : '全屏播放'}
-                      >
-                        <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <Player
+                videoRef={videoRef}
+                playerRef={playerRef}
+                seekInputRef={seekInputRef}
+                moreMenuRef={moreMenuRef}
+                watchProgressRef={watchProgressRef}
+                currentItemRef={currentItemRef}
+                playbackRef={playbackRef}
+                seekingRef={seekingRef}
+                localPlaybackEnabledRef={localPlaybackEnabledRef}
+                socketRef={socketRef}
+                participantsRef={participantsRef}
+                peerStatusRef={peerStatusRef}
+                clientIdRef={clientIdRef}
+                sessionIdRef={sessionIdRef}
+                queueRef={queueRef}
+                queueCursorRef={queueCursorRef}
+                bufferingRef={bufferingRef}
+                startGraceUntilRef={startGraceUntilRef}
+                positionStore={positionStoreRef.current}
+                api={playerApiRef}
+                currentItem={currentItem}
+                variant={variant}
+                isSoloRoom={isSoloRoom}
+                localPlaybackEnabled={localPlaybackEnabled}
+                generation={roomSyncRef.current.generation}
+                preloadAuto={isSoloRoom || waitRef.current?.generation === roomSyncRef.current.generation}
+                playbackPaused={playback?.paused !== false}
+                loading={loading}
+                buffering={buffering}
+                mediaError={mediaError}
+                videoAspect={videoAspect}
+                soundPrompt={soundPrompt}
+                autoplayBlocked={autoplayBlocked}
+                controlsAwake={controlsAwake}
+                isMuted={isMuted}
+                following={following}
+                roomState={roomState}
+                duration={duration}
+                bufferStore={bufferStoreRef.current}
+                isFullscreen={isFullscreen}                theater={theater}
+                moreOpen={moreOpen}
+                debugVisible={debugVisible}
+                debugStore={debugStatsRef}
+                qualityPref={qualityPref}
+                favoriteActive={favoriteActive}
+                exploreNextBusy={exploreNextBusy}
+                agentConnected={agentConnected}
+                queueLength={queue.length}
+                queueCursor={queueCursor}
+                syncLabel={syncStatus.label}
+                syncTone={syncStatus.tone}
+                syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}
+              />
 
               <div className="queue-block">
                 <div className="queue-head">
