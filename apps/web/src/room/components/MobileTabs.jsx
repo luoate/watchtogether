@@ -1,0 +1,30 @@
+// Bottom tab bar on narrow screens; it drives the same side panel drawer.
+
+import { Icon } from '../../icons.jsx';
+
+export default function MobileTabs({ active, open, onSelect, role, favoriteCount, chatCount }) {
+  const tabs = [
+    { id: 'discover', label: '发现', icon: 'search' },
+    { id: 'favorites', label: `收藏${favoriteCount ? ` · ${favoriteCount}` : ''}`, icon: 'star' },
+    ...(role === 'host' ? [{ id: 'parse', label: '解析台', icon: 'monitor' }] : []),
+    { id: 'chat', label: `聊天${chatCount ? ` · ${chatCount}` : ''}`, icon: 'message' },
+    { id: 'settings', label: '设置', icon: 'settings' },
+  ];
+
+  return (
+    <nav className="mobile-tabbar" aria-label="房间工具">
+      {tabs.map((tab) => (
+        <button
+          key={tab.id}
+          type="button"
+          className={`mobile-tab${active === tab.id && open ? ' active' : ''}`}
+          onClick={() => onSelect(tab.id)}
+          aria-expanded={open && active === tab.id}
+        >
+          <Icon name={tab.icon} size={19} />
+          <span>{tab.label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}

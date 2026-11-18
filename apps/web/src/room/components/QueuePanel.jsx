@@ -1,0 +1,120 @@
+// Queue under the player: the current queue strip, edit mode with its
+// reorder/remove controls, and the per-item favorite toggle.
+
+import { Icon } from '../../icons.jsx';
+
+export default function QueuePanel({
+  queue,
+  queueCursor,
+  isSoloRoom,
+  managing,
+  favoriteIds,
+  onToggleManaging,
+  onBulkOpen,
+  onJump,
+  onManage,
+  onToggleFavorite,
+}) {
+  return (
+    <div className="queue-block">
+      <div className="queue-head">
+        <span className="queue-title">
+          队列
+          <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
+        </span>
+        <div className="queue-actions">
+          <button
+            type="button"
+            className="text-button queue-recommend"
+            onClick={onBulkOpen}
+            title="批量粘贴视频链接加入队列"
+          >
+            <Icon name="film" size={14} />
+            批量加入
+          </button>
+          <button type="button" className="text-button queue-manage-action" onClick={onToggleManaging} aria-expanded={managing}>
+            {managing ? '完成管理' : '管理队列'}
+          </button>
+        </div>
+      </div>
+      {managing ? (
+        <div className="queue-manager">
+          <div className="queue-manager-toolbar">
+            <span className="meta">{isSoloRoom ? '修改会应用到本房间队列' : '修改会同步到房间所有设备'}</span>
+            <button type="button" className="text-button" disabled={queueCursor <= 0} onClick={() => onManage('clear-played')}>清理前面的条目</button>
+            <button type="button" className="text-button" disabled={queueCursor >= queue.length - 1} onClick={() => onManage('clear-pending')}>清空待播</button>
+          </div>
+          <ol className="queue-manager-list">
+            {queue.map((item, index) => (
+              <li key={item.id} className={`queue-manager-row${index === queueCursor ? ' active' : ''}`}>
+                <button type="button" className="queue-manager-title" onClick={() => onJump(index)} title={item.text || item.id}>
+                  <span className="mono">{index + 1}</span>
+                  <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : item.text || item.id}</small></span>
+                </button>
+                <div className="queue-manager-buttons">
+                  <button
+                    type="button"
+                    className={`text-button favorite-toggle${favoriteIds.has(item.id) ? ' active' : ''}`}
+                    onClick={() => onToggleFavorite(item)}
+                    aria-pressed={favoriteIds.has(item.id)}
+                    title={favoriteIds.has(item.id) ? '取消收藏' : '收藏这条视频'}
+                  >
+                    <Icon name="star" size={13} fill={favoriteIds.has(item.id) ? 'currentColor' : 'none'} />
+                    {favoriteIds.has(item.id) ? '已收藏' : '收藏'}
+                  </button>
+                  <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => onManage('next', item.id)}>设为下一条</button>
+                  <button type="button" className="text-button" disabled={index === 0} onClick={() => onManage('up', item.id)} aria-label={`上移第 ${index + 1} 条`}>上移</button>
+                  <button type="button" className="text-button" disabled={index === queue.length - 1} onClick={() => onManage('down', item.id)} aria-label={`下移第 ${index + 1} 条`}>下移</button>
+                  <button type="button" className="text-button queue-remove" onClick={() => onManage('remove', item.id)} aria-label={`删除第 ${index + 1} 条`}>删除</button>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+      {queue.length > 0 ? (
+        <div className="queue-strip">
+          {queue.map((item, index) => (
+            <button
+              type="button"
+              key={item.id}
+              className={`queue-chip ${index === queueCursor ? 'active' : ''}`}
+              onClick={() => onJump(index)}
+              title={`载入收藏（暂停等待播放）：${item.text || item.id}`}
+              aria-label={`载入收藏 @${item.handle || item.id}`}
+            >
+              <span className="queue-index">{String(index + 1).padStart(2, '0')}</span>
+              <span className="queue-handle">@{item.handle || item.id}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+// Row of keyword shortcuts under the queue: one tap searches and queues.
+export function TopicStrip({ topics, agentConnected, searchBusy, onSearchTopic }) {
+  if (!topics.length) return null;
+  return (
+    <div className="queue-topics">
+      <span className="queue-title">关键词</span>
+      <div className="topic-chips">
+        {topics.map((topic) => (
+          <span key={topic} className="topic-chip">
+            <button
+              type="button"
+              className="topic-search"
+              onClick={() => onSearchTopic(topic)}
+              disabled={!agentConnected || searchBusy}
+              title={`搜索“${topic}”并把结果加入队列`}
+            >
+              <Icon name="search" size={13} />
+              {topic}
+            </button>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}

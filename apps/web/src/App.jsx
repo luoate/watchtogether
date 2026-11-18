@@ -9,7 +9,6 @@ import {
   randomId,
 } from '@wt/shared';
 import {
-  MAX_SEARCH_QUERY,
   PREFETCH_TARGET_SECONDS,
   mergeQueue,
   extractTweetIds,
@@ -27,6 +26,18 @@ import { createValueStore } from './room/position-store.js';
 import { dispatchRoomEvent } from './room/handlers.js';
 import Player from './room/components/Player.jsx';
 import AdminConsole from './room/components/AdminConsole.jsx';
+import SideTabs from './room/components/SideTabs.jsx';
+import MobileTabs from './room/components/MobileTabs.jsx';
+import MembersMenu from './room/components/MembersMenu.jsx';
+import QueuePanel, { TopicStrip } from './room/components/QueuePanel.jsx';
+import DiscoveryPanel from './room/components/DiscoveryPanel.jsx';
+import FavoritesPanel from './room/components/FavoritesPanel.jsx';
+import ParsePanel from './room/components/ParsePanel.jsx';
+import SettingsPanel from './room/components/SettingsPanel.jsx';
+import ManagePanel from './room/components/ManagePanel.jsx';
+import RoomInfoPanel from './room/components/RoomInfoPanel.jsx';
+import ChatPanel from './room/components/ChatPanel.jsx';
+import { useStatus } from './room/useStatus.js';
 import { AGENT_URL, SERVER_URL } from './config.js';
 import { formatRelativeTime, formatTime } from './utils/time.js';
 import { createCipher } from './crypto.js';
@@ -37,7 +48,6 @@ import {
 import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
 import { RoomDialog } from './RoomDialog.jsx';
-import { RecommendationPanel } from './RecommendationPanel.jsx';
 import { queueAdmission, confirmationStillValid } from './interaction.js';
 import {
   cleanFavorites,
@@ -51,7 +61,6 @@ import {
 } from './favorites.js';
 import {
   TOPIC_LIMIT,
-  TOPIC_MAX_LENGTH,
   addTopic as appendTopic,
   cleanTopics,
   loadTopics,
@@ -102,17 +111,6 @@ function keyFromHash() {
   return new URLSearchParams(raw).get('k') || '';
 }
 
-function formatClock(ms) {
-  try {
-    return new Date(ms || Date.now()).toLocaleTimeString('zh-CN', {
-      hour12: false,
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return '';
-  }
-}
 
 function Brand({ compact = false, onNavigate }) {
   return (
@@ -599,14 +597,7 @@ function Room({ roomId, account, onLogout }) {
   localPlaybackEnabledRef.current = localPlaybackEnabled;
   const [participants, setParticipants] = useState([]);
   const [agentConnected, setAgentConnected] = useState(false);
-  const [toastMessage, setToastMessage] = useState('');
-  const setStatus = useCallback((message) => {
-    const text = String(message || '');
-    // Progress and playback state remain available to the app but do not
-    // generate repetitive popups over the room.
-    const routine = /^(正在|已连接|等待电脑端|已暂停|正在同步播放|正在播放|声音已开启|已静音)/.test(text);
-    setToastMessage(routine ? '' : text);
-  }, []);
+  const { statusMessage: toastMessage, setStatus } = useStatus();
   const [decryptFailures, setDecryptFailures] = useState(0);
   const [theme, toggleTheme] = useTheme();
 
@@ -1064,12 +1055,6 @@ function Room({ roomId, account, onLogout }) {
       document.removeEventListener('webkitfullscreenchange', onChange);
     };
   }, []);
-
-  useEffect(() => {
-    if (!toastMessage) return undefined;
-    const timer = setTimeout(() => setToastMessage(''), toastMessage.length > 120 ? 3600 : 2400);
-    return () => clearTimeout(timer);
-  }, [toastMessage]);
 
   useEffect(() => {
     if (!theater) return undefined;
@@ -2592,38 +2577,15 @@ function Room({ roomId, account, onLogout }) {
           {isSoloRoom ? (
             <span className="room-badge" title="单人房间，只有创建者能进入">单人</span>
           ) : null}
-          <div className="members-menu" ref={membersMenuRef}>
-            <button
-              type="button"
-              className={`presence ${membersOpen ? 'open' : ''}`}
-              title={`${people.length} / ${capacity} 人`}
-              aria-haspopup="true"
-              aria-expanded={membersOpen}
-              onClick={() => setMembersOpen(open => !open)}
-            >
-              <Icon name="users" size={14} />
-              <span>{people.length}/{capacity}</span>
-            </button>
-            {membersOpen ? (
-              <div className="members-popover" role="dialog" aria-label="房间成员">
-                <div className="members-popover-head">
-                  <strong>房间成员</strong>
-                  <span className="meta">{people.length}/{capacity}</span>
-                </div>
-                {people.length ? (
-                  <ul className="room-member-list">
-                    {people.map(person => (
-                      <li key={person.clientId}>
-                        <span className={`status-dot ${person.isComputer ? 'on' : ''}`} />
-                        <strong>{person.name || person.username || '成员'}</strong>
-                        <span className="member-playback-status">{person.clientId === clientIdRef.current ? '本机' : peerPlaybackLabel(peerStatusRef.current.get(person.clientId), serverNow(), person)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : <p className="panel-note">当前没有在线成员</p>}
-              </div>
-            ) : null}
-          </div>
+          <MembersMenu
+            menuRef={membersMenuRef}
+            open={membersOpen}
+            onToggle={() => setMembersOpen(open => !open)}
+            people={people}
+            capacity={capacity}
+            ownClientId={clientIdRef.current}
+            peerLabel={(person) => peerPlaybackLabel(peerStatusRef.current.get(person.clientId), serverNow(), person)}
+          />
         </div>
         <div className="topbar-right">
           <span
@@ -2731,102 +2693,25 @@ function Room({ roomId, account, onLogout }) {
                 syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}
               />
 
-              <div className="queue-block">
-                <div className="queue-head">
-                  <span className="queue-title">
-                    队列
-                    <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
-                  </span>
-                  <div className="queue-actions">
-                    <button
-                      type="button"
-                      className="text-button queue-recommend"
-                      onClick={() => setBulkOpen(true)}
-                      title="批量粘贴视频链接加入队列"
-                    >
-                      <Icon name="film" size={14} />
-                      批量加入
-                    </button>
-                    <button type="button" className="text-button queue-manage-action" onClick={() => setQueueManaging(value => !value)} aria-expanded={queueManaging}>
-                      {queueManaging ? '完成管理' : '管理队列'}
-                    </button>
-                  </div>
-                </div>
-                {queueManaging ? (
-                  <div className="queue-manager">
-                    <div className="queue-manager-toolbar">
-                      <span className="meta">{isSoloRoom ? '修改会应用到本房间队列' : '修改会同步到房间所有设备'}</span>
-                      <button type="button" className="text-button" disabled={queueCursor <= 0} onClick={() => manageQueue('clear-played')}>清理前面的条目</button>
-                      <button type="button" className="text-button" disabled={queueCursor >= queue.length - 1} onClick={() => manageQueue('clear-pending')}>清空待播</button>
-                    </div>
-                    <ol className="queue-manager-list">
-                      {queue.map((item, index) => (
-                        <li key={item.id} className={`queue-manager-row${index === queueCursor ? ' active' : ''}`}>
-                          <button type="button" className="queue-manager-title" onClick={() => queueJump(index)} title={item.text || item.id}>
-                            <span className="mono">{index + 1}</span>
-                            <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : item.text || item.id}</small></span>
-                          </button>
-                          <div className="queue-manager-buttons">
-                            <button
-                              type="button"
-                              className={`text-button favorite-toggle${favoriteIds.has(item.id) ? ' active' : ''}`}
-                              onClick={() => toggleFavoriteItem(item)}
-                              aria-pressed={favoriteIds.has(item.id)}
-                              title={favoriteIds.has(item.id) ? '取消收藏' : '收藏这条视频'}
-                            >
-                              <Icon name="star" size={13} fill={favoriteIds.has(item.id) ? 'currentColor' : 'none'} />
-                              {favoriteIds.has(item.id) ? '已收藏' : '收藏'}
-                            </button>
-                            <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => manageQueue('next', item.id)}>设为下一条</button>
-                            <button type="button" className="text-button" disabled={index === 0} onClick={() => manageQueue('up', item.id)} aria-label={`上移第 ${index + 1} 条`}>上移</button>
-                            <button type="button" className="text-button" disabled={index === queue.length - 1} onClick={() => manageQueue('down', item.id)} aria-label={`下移第 ${index + 1} 条`}>下移</button>
-                            <button type="button" className="text-button queue-remove" onClick={() => manageQueue('remove', item.id)} aria-label={`删除第 ${index + 1} 条`}>删除</button>
-                          </div>
-                        </li>
-                      ))}
-                    </ol>
-                  </div>
-                ) : null}
-                {queue.length > 0 ? (
-                  <div className="queue-strip">
-                    {queue.map((item, index) => (
-                      <button
-                        type="button"
-                        key={item.id}
-                        className={`queue-chip ${index === queueCursor ? 'active' : ''}`}
-                        onClick={() => queueJump(index)}
-                        title={`载入收藏（暂停等待播放）：${item.text || item.id}`}
-                        aria-label={`载入收藏 @${item.handle || item.id}`}
-                      >
-                        <span className="queue-index">{String(index + 1).padStart(2, '0')}</span>
-                        <span className="queue-handle">@{item.handle || item.id}</span>
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
+              <QueuePanel
+                queue={queue}
+                queueCursor={queueCursor}
+                isSoloRoom={isSoloRoom}
+                managing={queueManaging}
+                favoriteIds={favoriteIds}
+                onToggleManaging={() => setQueueManaging(value => !value)}
+                onBulkOpen={() => setBulkOpen(true)}
+                onJump={queueJump}
+                onManage={manageQueue}
+                onToggleFavorite={toggleFavoriteItem}
+              />
 
-              {topics.length ? (
-                <div className="queue-topics">
-                  <span className="queue-title">关键词</span>
-                  <div className="topic-chips">
-                    {topics.map((topic) => (
-                      <span key={topic} className="topic-chip">
-                        <button
-                          type="button"
-                          className="topic-search"
-                          onClick={() => searchTopic(topic)}
-                          disabled={!agentConnected || searchBusy}
-                          title={`搜索“${topic}”并把结果加入队列`}
-                        >
-                          <Icon name="search" size={13} />
-                          {topic}
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
+              <TopicStrip
+                topics={topics}
+                agentConnected={agentConnected}
+                searchBusy={searchBusy}
+                onSearchTopic={searchTopic}
+              />
 
               {prefetchUrl ? (
                 <div className="prefetch" aria-hidden="true">
@@ -2892,558 +2777,122 @@ function Room({ roomId, account, onLogout }) {
         </section>
 
         <aside className={`side${drawerOpen ? ' drawer-open' : ''}`}>
-          <div className="side-tabs" role="tablist" aria-label="房间工具">
-            <div className="side-tab-list">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sideTab === 'discover'}
-                className={`side-tab${sideTab === 'discover' ? ' active' : ''}`}
-                onClick={() => openSideTab('discover')}
-              >
-                <Icon name="search" size={15} />
-                发现
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sideTab === 'favorites'}
-                className={`side-tab${sideTab === 'favorites' ? ' active' : ''}`}
-                onClick={() => openSideTab('favorites')}
-              >
-                <Icon name="star" size={15} />
-                收藏
-                {favorites.length ? <span className="side-tab-count">{favorites.length}</span> : null}
-              </button>
-              {role === 'host' ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sideTab === 'parse'}
-                  className={`side-tab${sideTab === 'parse' ? ' active' : ''}`}
-                  onClick={() => openSideTab('parse')}
-                >
-                  <Icon name="monitor" size={15} />
-                  解析台
-                </button>
-              ) : null}
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sideTab === 'chat'}
-                className={`side-tab${sideTab === 'chat' ? ' active' : ''}`}
-                onClick={() => openSideTab('chat')}
-              >
-                <Icon name="message" size={15} />
-                聊天
-                {chat.length ? <span className="side-tab-count">{chat.length}</span> : null}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sideTab === 'settings'}
-                className={`side-tab side-tab-settings${sideTab === 'settings' ? ' active' : ''}`}
-                onClick={() => openSideTab('settings')}
-                title="设置与高级选项"
-              >
-                <Icon name="settings" size={15} />
-                设置
-              </button>
-            </div>
-            <button
-              type="button"
-              className="icon-button side-close"
-              onClick={() => setDrawerOpen(false)}
-              title="收起面板"
-              aria-label="收起面板"
-            >
-              <Icon name="x" size={16} />
-            </button>
-          </div>
+          <SideTabs
+            active={sideTab}
+            onSelect={openSideTab}
+            onClose={() => setDrawerOpen(false)}
+            role={role}
+            favoriteCount={favorites.length}
+            chatCount={chat.length}
+          />
 
           {requestFeedback ? <div className="request-feedback" role="status">
             <span>{requestFeedback.message}</span>
             {requestFeedback.retry ? <button type="button" className="request-retry" onClick={retryDiscovery}>重试</button> : null}
           </div> : null}
-          <section className="panel" aria-labelledby="discover-title" hidden={sideTab !== 'discover'}>
-            <div className="panel-head">
-              <h2 id="discover-title">发现</h2>
-              <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
-            </div>
-            <form
-              className="form-stack"
-              onSubmit={(event) => {
-                event.preventDefault();
-                requestSearch({
-                  query: searchQuery,
-                  autoPlay: !currentItemRef.current,
-                  insertAfterId: currentItemRef.current?.id || '',
-                });
-              }}
-            >
-              <label className="field">
-                <span>关键词</span>
-                <input
-                  className="input"
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder="例如 猫、街舞、宇宙"
-                  maxLength={MAX_SEARCH_QUERY}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-              <div className="button-row">
-                <button
-                  className="btn primary"
-                  type="submit"
-                  disabled={!agentConnected || searchBusy || !searchQuery.trim()}
-                >
-                  <Icon name="search" size={16} />
-                  {searchBusy ? '正在搜索' : '搜索视频'}
-                </button>
-                <button
-                  className="btn secondary"
-                  type="button"
-                  onClick={randomSearch}
-                  disabled={!agentConnected || searchBusy}
-                  title="随机挑一个话题，从 x.com 搜视频并插到当前视频后面"
-                >
-                  <Icon name="shuffle" size={16} />
-                  随便看看
-                </button>
-              </div>
-            </form>
-            <div className="topic-block">
-              <div className="topic-head">
-                <span className="meta">关键词按钮</span>
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={() => setTopicsEditing((value) => !value)}
-                  aria-pressed={topicsEditing}
-                >
-                  {topicsEditing ? '完成' : '编辑'}
-                </button>
-              </div>
-              {topics.length ? (
-                <div className="topic-chips">
-                  {topics.map((topic) => (
-                    <span key={topic} className="topic-chip">
-                      <button
-                        type="button"
-                        className="topic-search"
-                        onClick={() => searchTopic(topic)}
-                        disabled={!agentConnected || searchBusy}
-                        title={`搜索“${topic}”并把结果加入队列`}
-                      >
-                        <Icon name="search" size={13} />
-                        {topic}
-                      </button>
-                      {topicsEditing ? (
-                        <button
-                          type="button"
-                          className="topic-remove"
-                          onClick={() => removeTopicPreset(topic)}
-                          aria-label={`删除关键词 ${topic}`}
-                        >
-                          <Icon name="x" size={12} />
-                        </button>
-                      ) : null}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <p className="panel-note">
-                  还没有关键词按钮。点“编辑”添加，之后点一下就会自动搜索并把结果加到队列。
-                </p>
-              )}
-              {topicsEditing ? (
-                <form
-                  className="topic-form"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    addTopicPreset();
-                  }}
-                >
-                  <input
-                    className="input"
-                    value={topicDraft}
-                    onChange={(event) => setTopicDraft(event.target.value)}
-                    placeholder="添加关键词，例如 猫"
-                    maxLength={TOPIC_MAX_LENGTH}
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  <button className="btn secondary" type="submit" disabled={!topicDraft.trim()}>
-                    添加
-                  </button>
-                </form>
-              ) : null}
-            </div>
-            <RecommendationPanel
-              state={recommendation}
-              agentConnected={agentConnected}
-              currentId={currentItem?.id || ''}
-              queueIds={new Set(queue.map(item => item.id))}
-              onRefresh={(mode) => requestRecommendation({ origin: 'manual', mode })}
-              onAccept={(item, placement) => recommendCandidateAction(item, 'accept', placement)}
-              onAcceptAll={acceptAllCandidates}
-              onReject={(item) => recommendCandidateAction(item, 'reject')}
-              onToggleAuto={toggleAutoRefill}
-            />
-            <p className="panel-note">
-              搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
-              结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。
-              关键词按钮属于当前账号，点一下就把结果加到队列；所有房间通用。
-            </p>
-          </section>
+          <DiscoveryPanel
+            active={sideTab === 'discover'}
+            isPublicRoom={isPublicRoom}
+            agentConnected={agentConnected}
+            search={{
+              searchQuery,
+              setSearchQuery,
+              searchBusy,
+              requestSearch,
+              randomSearch,
+            }}
+            topics={topics}
+            topicsEditing={topicsEditing}
+            topicDraft={topicDraft}
+            onToggleTopicsEditing={() => setTopicsEditing((value) => !value)}
+            onTopicDraft={setTopicDraft}
+            onAddTopic={addTopicPreset}
+            onRemoveTopic={removeTopicPreset}
+            onSearchTopic={searchTopic}
+            currentItemRef={currentItemRef}
+            recommendation={recommendation}
+            currentItem={currentItem}
+            queue={queue}
+            onRequestRecommendation={(mode) => requestRecommendation({ origin: 'manual', mode })}
+            onRecommendCandidate={recommendCandidateAction}
+            onAcceptAll={acceptAllCandidates}
+            onToggleAutoRefill={toggleAutoRefill}
+          />
 
-          <section className="panel favorites-panel" aria-labelledby="favorites-title" hidden={sideTab !== 'favorites'}>
-            <div className="panel-head">
-              <h2 id="favorites-title">收藏</h2>
-              <span className="meta">{favorites.length} 条 · 本账号</span>
-            </div>
-            {favorites.length ? (
-              <>
-                <div className="favorites-toolbar">
-                  <button
-                    type="button"
-                    className="btn primary"
-                    onClick={() => useFavoritesAsQueue()}
-                    title="用收藏替换房间队列，并从最新收藏开始"
-                  >
-                    <Icon name="star" size={15} />
-                    用收藏当队列
-                  </button>
-                </div>
-                <ol className="recommend-list favorites-list">
-                  {favorites.map((item) => {
-                    const inQueue = queue.some(entry => entry.id === item.id);
-                    const active = currentItem?.id === item.id;
-                    return (
-                      <li key={item.id} className={`recommend-card${active ? ' active' : ''}`}>
-                        <button
-                          type="button"
-                          className="recommend-poster"
-                          onClick={() => playFavorite(item)}
-                          title={`播放 @${item.handle || item.id}`}
-                        >
-                          {item.poster ? (
-                            <img src={item.poster} alt="" loading="lazy" referrerPolicy="no-referrer" />
-                          ) : (
-                            <span className="recommend-poster-fallback"><Icon name="film" size={18} /></span>
-                          )}
-                        </button>
-                        <div className="recommend-body">
-                          <span className="recommend-source">{active ? '正在播放' : '收藏'}</span>
-                          <span className="recommend-title" title={item.text || item.id}>
-                            @{item.handle || item.id}
-                          </span>
-                          {item.text ? <small className="recommend-text">{item.text}</small> : null}
-                          <div className="recommend-buttons">
-                            <button
-                              type="button"
-                              className="text-button"
-                              onClick={() => playFavorite(item)}
-                              title="载入这条收藏并暂停，不会自动播放"
-                            >
-                              播放
-                            </button>
-                            <button
-                              type="button"
-                              className="text-button"
-                              onClick={() => queueFavorite(item)}
-                              disabled={inQueue}
-                              title="加到这个房间队列的末尾"
-                            >
-                              {inQueue ? '已在队列' : '入队'}
-                            </button>
-                            <button
-                              type="button"
-                              className="text-button queue-remove"
-                              onClick={() => dropFavorite(item.id)}
-                              aria-label={`移除收藏 @${item.handle || item.id}`}
-                            >
-                              移除
-                            </button>
-                          </div>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ol>
-              </>
-            ) : (
-              <div className="panel-empty">
-                <p className="panel-note">播放视频时点播放器里的收藏，就会出现在这里，所有设备通用。</p>
-                <button type="button" className="btn secondary" onClick={() => openSideTab('discover')}>
-                  去发现视频
-                </button>
-              </div>
-            )}
-            {favorites.length ? (
-              <p className="panel-note">
-                “用收藏当队列”会用收藏列表替换房间队列，并加密同步给房间里的其他设备。
-              </p>
-            ) : null}
-          </section>
+          <FavoritesPanel
+            active={sideTab === 'favorites'}
+            favorites={favorites}
+            queue={queue}
+            currentItem={currentItem}
+            onUseAsQueue={() => useFavoritesAsQueue()}
+            onPlay={playFavorite}
+            onQueue={queueFavorite}
+            onRemove={dropFavorite}
+            onOpenDiscover={() => openSideTab('discover')}
+          />
 
-          <section className="panel settings-panel" aria-labelledby="settings-title" hidden={sideTab !== 'settings'}>
-            <div className="panel-head">
-              <h2 id="settings-title">设置</h2>
-              <span className="meta">本房间</span>
-            </div>
-            <details className="settings-group" open>
-              <summary>
-                高级 · 资料同步
-                <span className={`library-badge ${libraryState}`}>{libraryStateLabel()}</span>
-              </summary>
-              <p className="panel-note">
-                收藏和关键词按钮属于当前账号，加密保存在云端，所有房间、所有设备通用。
-                为了换设备免手动解锁，使用的是内置固定密钥；它只能防止直接翻看数据库，
-                不能防住拿到本站代码的人。
-              </p>
+          <SettingsPanel
+            active={sideTab === 'settings'}
+            libraryState={libraryState}
+            libraryError={libraryError}
+            libraryBusy={libraryBusy}
+            stateLabel={libraryStateLabel}
+            syncedLabel={librarySyncedLabel}
+            onSyncNow={syncLibraryNow}
+          />
 
-            {libraryState === 'ready' ? (
-              <>
-                <div className="library-synced">
-                  <span className="meta">
-                    {librarySyncedLabel() ? `上次同步 ${librarySyncedLabel()}` : '等待第一次同步'}
-                  </span>
-                  <button type="button" className="text-button" onClick={syncLibraryNow} disabled={libraryBusy}>
-                    <Icon name="refresh" size={14} />
-                    立即同步
-                  </button>
-                </div>
-                {libraryError ? <p className="error" role="alert">{libraryError}</p> : null}
-              </>
-            ) : (
-              <>
-                {libraryState === 'syncing' || libraryState === 'idle' ? (
-                  <p className="panel-note">正在从云端读取收藏和关键词…</p>
-                ) : null}
-                {libraryError ? <p className="error" role="alert">{libraryError}</p> : null}
-                {libraryState === 'error' ? (
-                  <div className="library-actions">
-                    <button type="button" className="btn secondary" onClick={syncLibraryNow} disabled={libraryBusy}>
-                      <Icon name="refresh" size={15} />
-                      重试
-                    </button>
-                  </div>
-                ) : null}
-              </>
-            )}
-            </details>
-          </section>
-
-          <section className="panel" aria-labelledby="parse-title" hidden={role !== 'host' || sideTab !== 'parse'}>
-            <div className="panel-head">
-              <h2 id="parse-title">{role === 'host' ? '解析台' : '载入视频'}</h2>
-              <span className="agent-state">
-                <span className={`status-dot ${agentConnected ? 'on' : 'off'}`} />
-                {agentConnected ? '在线' : '离线'}
-              </span>
-            </div>
-
-            {role === 'host' ? (
-              <>
-                <label className="local-playback-option">
-                  <input type="checkbox" checked={hostPlayback} onChange={event => changeHostPlayback(event.target.checked)} />
-                  <span><strong>本机播放视频</strong><small>{isSoloRoom ? '关闭后仅解析视频，不影响其他设备' : '关闭后仅解析和同步，不影响其他设备'}</small></span>
-                </label>
-                {agentConnected ? (
-                  <div className="status-row">
-                    <span className="status-dot on" />
-                    电脑端已接管
-                  </div>
-                ) : (
-                  <p className="panel-note">
-                    电脑端扩展还没有连上这个房间。请在主页用「电脑」账号配对并保持在线，
-                    密钥交付后几秒内会自动接管。
-                  </p>
-                )}
-                <p className="panel-note">
-                  解析端由主页统一管理，房间页不用再配对扩展。
-                </p>
-              </>
-            ) : (
-              <p className="panel-note">
-                这台设备不需要安装扩展。粘贴链接后，由房间里的电脑端解析，
-                {isSoloRoom ? '结果会加密传回本房间。' : '结果会加密同步给所有人。'}
-              </p>
-            )}
-
-            {!user.isComputer && ownerToken && computerDelivery && computerDelivery !== 'ready' ? (
-              <p className="panel-note">
-                {computerDelivery === 'delivering'
-                  ? '正在把房间密钥交给电脑端…'
-                  : `电脑端尚未取得本房间密钥：${computerDelivery}`}
-              </p>
-            ) : null}
-
-            <form className="form-stack" onSubmit={resolveTweet}>
-              <label className="field">
-                <span>X 视频链接</span>
-                <input
-                  className="input"
-                  value={tweetId}
-                  onChange={(event) => setTweetId(event.target.value)}
-                  placeholder="https://x.com/Tessatosx/status/2121133119130751111/video/1"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-              <button className="btn primary block" type="submit" disabled={!agentConnected}>
-                解析并载入
-              </button>
-            </form>
-
-            {!agentConnected ? (
-              <p className="panel-note">电脑端不在线，链接暂时无法解析。</p>
-            ) : null}
-          </section>
+          <ParsePanel
+            visible={role === 'host' && sideTab === 'parse'}
+            role={role}
+            agentConnected={agentConnected}
+            isSoloRoom={isSoloRoom}
+            hostPlayback={hostPlayback}
+            onChangeHostPlayback={changeHostPlayback}
+            user={user}
+            ownerToken={ownerToken}
+            computerDelivery={computerDelivery}
+            tweetId={tweetId}
+            onTweetId={setTweetId}
+            onResolve={resolveTweet}
+          />
 
           {ownerToken ? (
-            <section className="panel manage-panel" aria-labelledby="manage-title" hidden={sideTab !== 'settings'}>
-              <div className="panel-head">
-                <h2 id="manage-title">房间管理</h2>
-                <span className="meta">房主</span>
-              </div>
-              {isPublicRoom ? (
-                <form className="form-stack manage-form" onSubmit={renameRoom}>
-                  <label className="field">
-                    <span>公开名称</span>
-                    <input
-                      className="input"
-                      value={manageName}
-                      onChange={(event) => setManageName(event.target.value)}
-                      maxLength={40}
-                      autoComplete="off"
-                    />
-                  </label>
-                  <button
-                    className="btn secondary block"
-                    type="submit"
-                    disabled={
-                      manageBusy
-                      || !manageName.trim()
-                      || manageName.trim() === (roomInfo?.name || '')
-                    }
-                  >
-                    保存名称
-                  </button>
-                </form>
-              ) : (
-                <p className="panel-note">
-                  私人房间不出现在主页。房主可以在这里销毁房间。
-                </p>
-              )}
-              {manageError ? <p className="error" role="alert">{manageError}</p> : null}
-              {confirmDestroy ? (
-                <div className="manage-danger" role="alert">
-                  <p>
-                    销毁后所有设备会立即离开，房间号、邀请链接和密钥都会失效，
-                    无法恢复。
-                  </p>
-                  <div className="button-row">
-                    <button
-                      className="btn danger"
-                      type="button"
-                      onClick={destroyRoom}
-                      disabled={manageBusy}
-                    >
-                      {manageBusy ? '正在销毁' : '确认销毁'}
-                    </button>
-                    <button
-                      className="btn secondary"
-                      type="button"
-                      onClick={() => setConfirmDestroy(false)}
-                      disabled={manageBusy}
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  className="btn danger block"
-                  type="button"
-                  onClick={() => setConfirmDestroy(true)}
-                >
-                  <Icon name="trash" size={15} />
-                  销毁房间
-                </button>
-              )}
-            </section>
+            <ManagePanel
+              visible={sideTab === 'settings'}
+              isPublicRoom={isPublicRoom}
+              roomName={roomInfo?.name || ''}
+              manageName={manageName}
+              onManageName={setManageName}
+              manageBusy={manageBusy}
+              manageError={manageError}
+              onRename={renameRoom}
+              confirmDestroy={confirmDestroy}
+              onConfirmDestroy={setConfirmDestroy}
+              onDestroy={destroyRoom}
+            />
           ) : null}
 
-          <section className="panel chat-panel" aria-labelledby="chat-title" hidden={sideTab !== 'chat'}>
-            <div className="panel-head">
-              <h2 id="chat-title">聊天</h2>
-              <span className="meta">{chat.length ? `${chat.length} 条` : '加密'}</span>
-            </div>
-            <div className="chat-list" ref={chatListRef}>
-              {chat.length === 0 ? <p className="panel-note">还没有消息</p> : null}
-              {chat.map((message) => (
-                <div
-                  className={`chat-row${message.senderId === clientIdRef.current ? ' own' : ''}`}
-                  key={message.key}
-                >
-                  <div className="chat-meta">
-                    <strong>{senderName(message.senderId)}</strong>
-                    <time>{formatClock(message.at)}</time>
-                  </div>
-                  <p>{message.text}</p>
-                </div>
-              ))}
-            </div>
-            <form className="chat-form" onSubmit={sendChat}>
-              <input
-                className="input"
-                value={chatInput}
-                onChange={(event) => setChatInput(event.target.value)}
-                placeholder="发送消息"
-                maxLength={500}
-              />
-              <button className="icon-button" type="submit" aria-label="发送" title="发送">
-                <Icon name="send" size={16} />
-              </button>
-            </form>
-          </section>
+          <ChatPanel
+            active={sideTab === 'chat'}
+            messages={chat}
+            input={chatInput}
+            onInput={setChatInput}
+            onSend={sendChat}
+            ownClientId={clientIdRef.current}
+            listRef={chatListRef}
+            senderName={senderName}
+          />
 
-          <details className="room-info" hidden={sideTab !== 'settings'}>
-            <summary>房间信息</summary>
-            <div className="info-grid">
-              <div><dt>房间</dt><dd>{roomId}</dd></div>
-              <div><dt>可见性</dt><dd>{isPublicRoom ? '公开' : '私人'}</dd></div>
-              <div><dt>加密</dt><dd>AES-256-GCM</dd></div>
-              <div><dt>解密失败</dt><dd>{decryptFailures}</dd></div>
-              <div><dt>密文</dt><dd>{envelopes.length}</dd></div>
-            </div>
-            <p className="panel-note">
-              服务器只能看到房间号、发送者、序号和密文长度。视频链接、聊天和播放状态都在密文里。
-            </p>
-            {isPublicRoom ? (
-              <p className="panel-note">
-                这是公开房间{roomInfo?.name ? `「${roomInfo.name}」` : ''}：密钥由房间号推导，
-                主页上的人不用密码就能加入。服务器仍只转发密文，但内容不保密。
-              </p>
-            ) : null}
-            <div className="envelope-list">
-              {envelopes.slice(-6).reverse().map((envelope) => (
-                <div className="envelope" key={`${envelope.senderId}:${envelope.seq ?? envelope.clientSeq}`}>
-                  <span>#{envelope.seq ?? '—'}</span>
-                  <span>{String(envelope.senderId).slice(0, 10)}</span>
-                  <span>{envelope.ciphertext?.length || 0} B</span>
-                </div>
-              ))}
-            </div>
-            <p className="fineprint">
-              服务器 <code>{SERVER_URL}</code><br />
-              电脑端代理 <code>{AGENT_URL}</code>
-            </p>
-          </details>
+          <RoomInfoPanel
+            visible={sideTab === 'settings'}
+            roomId={roomId}
+            isPublicRoom={isPublicRoom}
+            roomInfo={roomInfo}
+            decryptFailures={decryptFailures}
+            envelopes={envelopes}
+            serverUrl={SERVER_URL}
+            agentUrl={AGENT_URL}
+          />
         </aside>
 
         {drawerOpen ? (
@@ -3457,55 +2906,14 @@ function Room({ roomId, account, onLogout }) {
       </main>
 
       {!isFullscreen && !theater ? (
-      <nav className="mobile-tabbar" aria-label="房间工具">
-        <button
-          type="button"
-          className={`mobile-tab${sideTab === 'discover' && drawerOpen ? ' active' : ''}`}
-          onClick={() => openSideTab('discover')}
-          aria-expanded={drawerOpen && sideTab === 'discover'}
-        >
-          <Icon name="search" size={19} />
-          <span>发现</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab${sideTab === 'favorites' && drawerOpen ? ' active' : ''}`}
-          onClick={() => openSideTab('favorites')}
-          aria-expanded={drawerOpen && sideTab === 'favorites'}
-        >
-          <Icon name="star" size={19} />
-          <span>收藏{favorites.length ? ` · ${favorites.length}` : ''}</span>
-        </button>
-        {role === 'host' ? (
-          <button
-            type="button"
-            className={`mobile-tab${sideTab === 'parse' && drawerOpen ? ' active' : ''}`}
-            onClick={() => openSideTab('parse')}
-            aria-expanded={drawerOpen && sideTab === 'parse'}
-          >
-            <Icon name="monitor" size={19} />
-            <span>解析台</span>
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className={`mobile-tab${sideTab === 'chat' && drawerOpen ? ' active' : ''}`}
-          onClick={() => openSideTab('chat')}
-          aria-expanded={drawerOpen && sideTab === 'chat'}
-        >
-          <Icon name="message" size={19} />
-          <span>聊天{chat.length ? ` · ${chat.length}` : ''}</span>
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab${sideTab === 'settings' && drawerOpen ? ' active' : ''}`}
-          onClick={() => openSideTab('settings')}
-          aria-expanded={drawerOpen && sideTab === 'settings'}
-        >
-          <Icon name="settings" size={19} />
-          <span>设置</span>
-        </button>
-      </nav>
+        <MobileTabs
+          active={sideTab}
+          open={drawerOpen}
+          onSelect={openSideTab}
+          role={role}
+          favoriteCount={favorites.length}
+          chatCount={chat.length}
+        />
       ) : null}
 
       {bulkOpen ? (

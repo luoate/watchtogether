@@ -2,18 +2,15 @@
 
 ## 当前状态
 
-`App.jsx` 3634 行，30 个 `useEffect`，55 个组件内顶层函数。已从 6266 行减少 2632 行，低于原定 ~4360 行的目标。
+`App.jsx` 3042 行，29 个 `useEffect`，53 个组件内顶层函数。已从 6266 行减少 3224 行。
 
-已完成 Step 6 / 7 / 8 / 9 / 10 / 11：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，发现/搜索进 `room/useDiscovery.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`，房间生命周期进 `room/useRoomLifecycle.js`。
+已完成 Step 6 / 7 / 8 / 9 / 10 / 11 / 12 / 13：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，发现/搜索进 `room/useDiscovery.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`，房间生命周期进 `room/useRoomLifecycle.js`，侧边栏各 panel 进 `room/components/` 下的独立组件，status 提示进 `room/useStatus.js`。
 
-剩余臃肿集中在两个维度：
-
-1. **JSX return**（~1055 行）：一个超长 return，40+ 个条件分支，渲染全部 UI panel（Step 12）
-2. **status 提示**（~90 行）：`setStatus` 散落各处，自动消失与去重逻辑还没收口（Step 13）
+计划中的九个步骤全部完成。`App.jsx` 现在是组合层：持有根状态、组合所有 hook、渲染 panel 组件。
 
 ---
 
-## 提取顺序（共 9 步，预计再减少约 1400 行 → 约 4360 行）
+## 提取顺序（共 9 步，全部完成；实际减少约 3220 行 → 3042 行）
 
 ---
 
@@ -141,7 +138,7 @@
 
 ---
 
-### Step 12：`components/SidePanels/`（UI 拆分）
+### Step 12：`components/SidePanels/`（已完成：`room/components/` 下 10 个组件）
 
 **大小**：~600 行 JSX
 
@@ -154,9 +151,11 @@
 - Admin panel（管理界面）
 - 每个 panel 提取为独立组件（`ChatPanel`、`QueueManager`、`DiscoveryPanel` 等），通过 props 接收数据和回调
 
+**完成情况**：拆为 `SideTabs`、`MobileTabs`、`MembersMenu`、`QueuePanel` + `TopicStrip`、`DiscoveryPanel`、`FavoritesPanel`、`ParsePanel`、`SettingsPanel`、`ManagePanel`、`ChatPanel`、`RoomInfoPanel`，统一放在 `apps/web/src/room/components/`（未再建 `SidePanels/` 子目录，与已有 `Player.jsx` / `AdminConsole.jsx` 平级）。组件只收数据和回调；`hidden={…}` 的可见性语义保持不变，所以切 tab 时 panel 仍常驻挂载，`chatListRef` 等 ref 不受影响。`ChatPanel` 的时间格式化改用 `utils/time.js` 新增的 `formatClock`（原先定义在 App.jsx）。`RecommendationPanel` 未重拆，继续由 `DiscoveryPanel` 直接渲染；admin panel 早在 Step 9 已拆出为 `AdminConsole.jsx`。App.jsx 的 JSX return 从 ~1055 行降到 ~415 行。
+
 ---
 
-### Step 13：`useStatus.js`（清理）
+### Step 13：`useStatus.js`（已完成，25 行）
 
 **大小**：~90 行
 
@@ -167,6 +166,8 @@
 - 自动消失逻辑（3s 后 clear）、队列确认弹窗的 status 特殊处理
 
 **备注**：此 hook 规模小，可以在任何时候并行提取。
+
+**完成情况**：`useStatus()` 返回 `{ statusMessage, setStatus }`，内部持有本轮唯一的 toast 文本和自动消失 effect（>120 字的提示 3.6s，其余 2.4s）。例行状态（“正在…/已连接/已暂停/…”）依旧清空 popup 而不替换。原计划里的 5s 去重没有落地：现有调用方没有重复触发的场景，加上去反而会让连续两次“已收藏”之类的提示只显示一次，属于行为变化，故保持原语义。
 
 ---
 
@@ -179,8 +180,8 @@ Step 11 components/Player     ✔ 已完成
 Step 9  useAdminRoom          ✔ 已完成
 Step 8  useDiscovery          ✔ 已完成
 Step 10 useRoomLifecycle      ✔ 已完成
-Step 12 components/SidePanels （下一步：各 panel 独立，依赖上面多个 hook）
-Step 13 useStatus             （扫尾，随时做）
+Step 12 components/SidePanels ✔ 已完成
+Step 13 useStatus             ✔ 已完成
 ```
 
 ---
@@ -213,13 +214,13 @@ Step 13 useStatus             （扫尾，随时做）
 
 ---
 
-## 预期最终状态
+## 预期最终状态（已完成）
 
-| 指标 | 现在 | 最终 |
+| 指标 | 起点 | 最终 |
 |---|---|---|
-| App.jsx 行数 | 3634 | ~3000 |
-| 单文件顶层函数数 | 55 | ~35 |
-| `room/` 下 hook 文件数 | 8 | ~10 |
-| JSX return 行数 | ~1055 | ~400 |
+| App.jsx 行数 | 6266 | 3042 |
+| 单文件顶层函数数 | — | 53 |
+| `room/` 下 hook 文件数 | 5 | 9 |
+| JSX return 行数 | ~1055 | ~415 |
 
-App.jsx 已从 6266 行降到 3634 行；剩余两步（12 / 13）做完后应落在 3000 行上下，本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
+App.jsx 已从 6266 行降到 3042 行，本质上是一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。

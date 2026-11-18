@@ -6,6 +6,18 @@ export function formatTime(seconds) {
   return `${minutes}:${String(rest).padStart(2, '0')}`;
 }
 
+export function formatClock(ms) {
+  try {
+    return new Date(ms || Date.now()).toLocaleTimeString('zh-CN', {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 export function formatRelativeTime(ms) {
   const value = Number(ms);
   if (!Number.isFinite(value) || value <= 0) return '刚刚';
