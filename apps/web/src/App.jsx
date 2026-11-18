@@ -14,7 +14,6 @@ import {
   RECOMMEND_REQUEST_TTL_MS,
   ROOM_CAPACITY,
   buildSeenBloom,
-  generateRoomKey,
   planInitialSources,
   planRecommendationSources,
   publicRoomKey,
@@ -37,17 +36,18 @@ import { usePrefetch } from './room/usePrefetch.js';
 import { useSeek, createSeekRefs } from './room/useSeek.js';
 import { useQueue } from './room/useQueue.js';
 import { usePlaybackEngine } from './room/usePlaybackEngine.js';
+import { useAdminRoom } from './room/useAdminRoom.js';
+import { ROOM_MODE_LABEL } from './room/constants.js';
 import { createValueStore } from './room/position-store.js';
 import { dispatchRoomEvent } from './room/handlers.js';
 import Player from './room/components/Player.jsx';
-import { formatTime } from './utils/time.js';
+import AdminConsole from './room/components/AdminConsole.jsx';
+import { AGENT_URL, SERVER_URL } from './config.js';
+import { formatRelativeTime, formatTime } from './utils/time.js';
 import { createCipher } from './crypto.js';
 import {
-  deliverRoomKey,
+  deliverRoomKeyToComputer,
   getComputerKey,
-  pairComputerExtension,
-  requestComputerRooms,
-  wrapRoomKeyForComputer,
 } from './computer-key.js';
 import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAccount } from './account.js';
 import { Icon } from './icons.jsx';
@@ -112,29 +112,6 @@ import {
 import { useTheme } from './theme.js';
 import './styles.css';
 
-const SERVER_URL =
-  import.meta.env.VITE_SERVER_URL ||
-  (location.port === '5173'
-    ? `${location.protocol}//${location.hostname}:8080`
-    : location.origin);
-
-function deriveAgentUrl(serverUrl) {
-  if (import.meta.env.VITE_TRANSPORT === 'polling') return new URL('/api', serverUrl).toString();
-  try {
-    const url = new URL(serverUrl);
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-    url.port = '8081';
-    url.pathname = '/agent';
-    url.search = '';
-    url.hash = '';
-    return url.toString();
-  } catch {
-    return 'ws://localhost:8081/agent';
-  }
-}
-
-const AGENT_URL = import.meta.env.VITE_AGENT_URL || deriveAgentUrl(SERVER_URL);
-
 function getOrCreate(storageKey, factory) {
   let value = sessionStorage.getItem(storageKey);
   if (!value) {
@@ -154,16 +131,6 @@ function keyFromHash() {
   return new URLSearchParams(raw).get('k') || '';
 }
 
-function formatRelativeTime(ms) {
-  const value = Number(ms);
-  if (!Number.isFinite(value) || value <= 0) return '刚刚';
-  const diff = Math.max(0, Date.now() - value);
-  if (diff < 60_000) return '刚刚';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  return `${Math.floor(diff / 86_400_000)} 天前`;
-}
-
 function formatClock(ms) {
   try {
     return new Date(ms || Date.now()).toLocaleTimeString('zh-CN', {
@@ -175,8 +142,6 @@ function formatClock(ms) {
     return '';
   }
 }
-
-const ROOM_MODE_LABEL = { solo: '单人', shared: '一起看', public: '公开' };
 
 function Brand({ compact = false, onNavigate }) {
   return (
@@ -289,46 +254,20 @@ function LoginScreen({ onLogin }) {
 }
 
 function Home({ account, onLogout }) {
-  const [roomId, setRoomId] = useState('');
-  const [roomKey, setRoomKey] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [mode, setMode] = useState('shared');
-  const [publicName, setPublicName] = useState('');
   const [publicRooms, setPublicRooms] = useState([]);
   const [publicError, setPublicError] = useState('');
   const [myRooms, setMyRooms] = useState([]);
   const [myRoomsError, setMyRoomsError] = useState('');
   const [myRoomsLoaded, setMyRoomsLoaded] = useState(false);
   const [listVersion, setListVersion] = useState(0);
-  const [extensionId, setExtensionId] = useState(
-    () => localStorage.getItem('wt:extensionId') || '',
-  );
-  const [computerOnline, setComputerOnline] = useState(false);
-  const [computerKeyId, setComputerKeyId] = useState('');
-  const [adminRooms, setAdminRooms] = useState([]);
-  const [adminRoomDestroying, setAdminRoomDestroying] = useState('');
-  const [adminRoomDestroyConfirm, setAdminRoomDestroyConfirm] = useState('');
-  const [adminUsers, setAdminUsers] = useState([]);
-  const [newUsername, setNewUsername] = useState('');
-  const [userCreateError, setUserCreateError] = useState('');
-  const [userCreateBusy, setUserCreateBusy] = useState(false);
-  const [userDeleteBusy, setUserDeleteBusy] = useState('');
-  const [userDeleteConfirm, setUserDeleteConfirm] = useState('');
-  const [userDeleteError, setUserDeleteError] = useState('');
-  const [homeToast, setHomeToast] = useState('');
-  const [computerBusy, setComputerBusy] = useState(false);
-  const [computerNotice, setComputerNotice] = useState('');
-  const [computerError, setComputerError] = useState('');
   const [theme, toggleTheme] = useTheme();
-  const isPublic = mode === 'public';
   const user = account.user;
-
-  useEffect(() => {
-    if (!homeToast) return undefined;
-    const timer = setTimeout(() => setHomeToast(''), 2400);
-    return () => clearTimeout(timer);
-  }, [homeToast]);
+  const admin = useAdminRoom({ account });
+  const {
+    roomId, setRoomId, roomKey, setRoomKey, busy, error, mode, setMode,
+    publicName, setPublicName, isPublic, createRoom, joinRoom, joinPublic,
+    homeToast, setHomeToast,
+  } = admin;
 
   useEffect(() => {
     let alive = true;
@@ -393,217 +332,6 @@ function Home({ account, onLogout }) {
     if (latest?.roomId) location.href = `/r/${latest.roomId}`;
   }, [myRoomsLoaded, myRooms, user.isComputer]);
 
-  // The computer account home is a read-only console: the extension polls
-  // /api/computer/rooms as its heartbeat, so this list shows exactly the rooms
-  // the resolver is serving and whether it is online.
-  useEffect(() => {
-    if (!user.isComputer) return undefined;
-    let alive = true;
-    async function pollComputer() {
-      const info = await getComputerKey(SERVER_URL);
-      if (!alive) return;
-      setComputerOnline(Boolean(info?.online));
-      if (info?.keyId) setComputerKeyId(info.keyId);
-      try {
-        const data = await requestComputerRooms(SERVER_URL, account.token);
-        if (!alive) return;
-        setComputerKeyId(data?.keyId || info?.keyId || '');
-        const [userResponse, roomResponse] = await Promise.all([
-          fetch(`${SERVER_URL}/api/admin/users`, {
-            headers: { Authorization: `Bearer ${account.token}` },
-          }),
-          fetch(`${SERVER_URL}/api/admin/rooms`, {
-            headers: { Authorization: `Bearer ${account.token}` },
-          }),
-        ]);
-        if (userResponse.ok) {
-          const userData = await userResponse.json();
-          setAdminUsers(Array.isArray(userData.users) ? userData.users : []);
-        }
-        if (roomResponse.ok) {
-          const roomData = await roomResponse.json();
-          setAdminRooms(Array.isArray(roomData.rooms) ? roomData.rooms : []);
-        }
-        setComputerError('');
-      } catch (err) {
-        if (alive) setComputerError(err.status === 403 ? '当前账号不是电脑端账号' : `房间状态读取失败：${err.message}`);
-      }
-    }
-    pollComputer();
-    const timer = setInterval(pollComputer, 5_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [user.isComputer, account.token]);
-
-  async function createManagedUser(event) {
-    event.preventDefault();
-    const username = newUsername.trim();
-    setUserCreateBusy(true);
-    setUserCreateError('');
-    setHomeToast('正在添加用户…');
-    try {
-      const response = await fetch(`${SERVER_URL}/api/admin/users`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${account.token}` },
-        body: JSON.stringify({ username }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error === 'username_taken' ? '这个用户名已存在' : data.error === 'bad_username' ? '用户名格式不符合要求' : data.error || `HTTP ${response.status}`);
-      setAdminUsers(users => [...users, data.user].sort((a, b) => a.username.localeCompare(b.username)));
-      setNewUsername('');
-      setHomeToast(`已添加用户「${data.user.displayName}」`);
-    } catch (err) {
-      setUserCreateError(`添加用户失败：${err.message}`);
-      setHomeToast(`添加用户失败：${err.message}`);
-    } finally {
-      setUserCreateBusy(false);
-    }
-  }
-
-  async function deleteManagedUser(managedUser) {
-    setUserDeleteBusy(managedUser.id);
-    setUserDeleteError('');
-    setHomeToast(`正在删除用户「${managedUser.displayName}」…`);
-    try {
-      const response = await fetch(`${SERVER_URL}/api/admin/users/${encodeURIComponent(managedUser.id)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${account.token}` },
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error === 'computer_account' ? '电脑端账号不能删除' : data.error || `HTTP ${response.status}`);
-      setAdminUsers(users => users.filter(user => user.id !== managedUser.id));
-      setAdminRooms(rooms => rooms.filter(room => room.ownerUserId !== managedUser.id));
-      setUserDeleteConfirm('');
-      setHomeToast(`已删除用户「${managedUser.displayName}」及其拥有的房间`);
-    } catch (err) {
-      setUserDeleteError(`删除用户失败：${err.message}`);
-      setHomeToast(`删除用户失败：${err.message}`);
-    } finally {
-      setUserDeleteBusy('');
-    }
-  }
-
-  async function destroyAdminRoom(roomId) {
-    setAdminRoomDestroying(roomId);
-    setComputerError('');
-    setHomeToast(`正在销毁房间 ${roomId}…`);
-    try {
-      const response = await fetch(`${SERVER_URL}/api/admin/rooms/${roomId}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${account.token}` },
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      setAdminRooms(rooms => rooms.filter(room => room.roomId !== roomId));
-      setAdminRoomDestroyConfirm('');
-      setHomeToast(`房间 ${roomId} 已销毁`);
-    } catch (err) {
-      setComputerError(`销毁房间失败：${err.message}`);
-      setHomeToast(`销毁房间失败：${err.message}`);
-    } finally {
-      setAdminRoomDestroying('');
-    }
-  }
-
-  async function pairComputer() {
-    setComputerBusy(true);
-    setComputerNotice('');
-    setComputerError('');
-    setHomeToast('正在连接电脑端扩展…');
-    try {
-      await pairComputerExtension(extensionId, {
-        serverUrl: SERVER_URL,
-        agentUrl: AGENT_URL,
-        computerToken: account.token,
-      });
-      localStorage.setItem('wt:extensionId', extensionId.trim());
-      setComputerNotice('已连接。扩展会保持在线，自动服务所有房间。');
-      setHomeToast('电脑端扩展已连接');
-    } catch (err) {
-      setComputerError(`配对失败：${err.message}`);
-      setHomeToast(`配对失败：${err.message}`);
-    } finally {
-      setComputerBusy(false);
-    }
-  }
-
-  async function createRoom() {
-    setBusy(true);
-    setError('');
-    try {
-      const response = await fetch(`${SERVER_URL}/api/rooms`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${account.token}`,
-        },
-        body: JSON.stringify({
-          mode,
-          ...(isPublic ? { name: publicName.trim() } : {}),
-        }),
-      });
-      if (!response.ok) {
-        throw new Error(response.status === 401 ? '登录已失效，请重新登录' : `HTTP ${response.status}`);
-      }
-      const data = await response.json();
-      // The owner token is the only proof of ownership. Keep it in this
-      // browser so the room can be renamed or destroyed after a reload.
-      if (data.ownerToken) {
-        localStorage.setItem(`wt:owner:${data.roomId}`, data.ownerToken);
-      }
-      const key = isPublic ? publicRoomKey(data.roomId) : generateRoomKey();
-      // Room keys live only in this tab (sessionStorage) and, for private
-      // rooms, in the invite-link fragment. They are never written to
-      // localStorage: a long-lived cache would let a reused room id decrypt
-      // into a stale, wrong key and silently fail.
-      sessionStorage.setItem(`wt:key:${data.roomId}`, key);
-      // Hand the key to the always-online computer before leaving for the
-      // room. This is best effort; the room page retries if it fails.
-      if (!user.isComputer) {
-        const delivery = await deliverRoomKeyToComputer(
-          data.roomId,
-          key,
-          data.ownerToken || '',
-          account.token,
-        );
-        if (!delivery.ok) {
-          sessionStorage.setItem(
-            `wt:computer-pending:${data.roomId}`,
-            delivery.error || 'pending',
-          );
-        }
-      }
-      location.href = isPublic
-        ? `/r/${data.roomId}`
-        : `/r/${data.roomId}#k=${key}`;
-    } catch (err) {
-      setError(`创建失败：${err.message}`);
-      setBusy(false);
-    }
-  }
-
-  function joinRoom(event) {
-    event.preventDefault();
-    const id = roomId.trim().toUpperCase();
-    if (!/^[A-Z0-9]{6}$/.test(id)) {
-      setError('房间号是 6 位字母数字');
-      return;
-    }
-    const key = roomKey.trim();
-    if (key) sessionStorage.setItem(`wt:key:${id}`, key);
-    else sessionStorage.removeItem(`wt:key:${id}`);
-    // A public room derives its key from the room ID on the room page; a
-    // private room without a key will ask for one there.
-    location.href = `/r/${id}`;
-  }
-
-  function joinPublic(room) {
-    sessionStorage.removeItem(`wt:key:${room.roomId}`);
-    location.href = `/r/${room.roomId}`;
-  }
-
   return (
     <div className="entry">
       <header className="entry-top">
@@ -636,128 +364,7 @@ function Home({ account, onLogout }) {
         </section>
 
         {user.isAdmin ? (
-          <section className="entry-card" aria-labelledby="computer-card-title">
-            <div className="entry-card-head">
-              <h2 id="computer-card-title">电脑端</h2>
-              <span className="meta">{computerOnline ? '在线' : '离线'}</span>
-            </div>
-
-            <p className="entry-note">
-              <Icon name="monitor" size={14} />
-              只负责在线解析，不占观看席位。配对一次后扩展保持在线，创建房间时自动接管，不用再打开房间页。
-            </p>
-
-            <label className="field">
-              <span>扩展 ID</span>
-              <input
-                className="input"
-                value={extensionId}
-                onChange={(event) => setExtensionId(event.target.value.trim())}
-                placeholder="abcdefghijklmnop"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <button
-              className="btn primary block"
-              type="button"
-              onClick={pairComputer}
-              disabled={computerBusy}
-            >
-              {computerBusy ? '正在连接' : '连接电脑端扩展'}
-            </button>
-
-            {computerNotice ? <p className="panel-note">{computerNotice}</p> : null}
-            {computerError ? <p className="error" role="alert">{computerError}</p> : null}
-
-            <div className="computer-rooms">
-              <div className="computer-rooms-head">
-                <span>所有房间</span>
-                <span className="meta">{adminRooms.length}</span>
-              </div>
-              {adminRooms.length ? (
-                <div className="computer-room-list">
-                  {adminRooms.map((room) => (
-                    <article className="public-card admin-room-card" key={room.roomId}>
-                      <div className="public-card-copy">
-                        <strong className="mono">{room.roomId}</strong>
-                        <span className="public-meta">
-                          <span className={`room-mode-pill mode-${room.mode || 'shared'}`}>{ROOM_MODE_LABEL[room.mode] || room.mode || '房间'}</span>
-                          <span>{room.visibility === 'public' ? (room.name || '公开房间') : '私密房间'}</span>
-                          <span>{room.participants}/{room.capacity} 人</span>
-                          <span className={room.agentConnected ? 'public-live' : ''}>
-                            {room.agentConnected ? '解析中' : '等待连接'}
-                          </span>
-                        </span>
-                        <span className="public-meta">
-                          <span>房主 {room.ownerName || '未知'}</span>
-                          <span>{formatRelativeTime(room.lastActive)}</span>
-                        </span>
-                      </div>
-                      {adminRoomDestroyConfirm === room.roomId ? (
-                        <div className="button-row">
-                          <button className="btn danger" type="button" disabled={Boolean(adminRoomDestroying)} onClick={() => destroyAdminRoom(room.roomId)}>
-                            {adminRoomDestroying === room.roomId ? '正在销毁' : '确认销毁'}
-                          </button>
-                          <button className="btn secondary" type="button" onClick={() => setAdminRoomDestroyConfirm('')}>取消</button>
-                        </div>
-                      ) : (
-                        <button className="text-button queue-remove" type="button" onClick={() => setAdminRoomDestroyConfirm(room.roomId)}>销毁房间</button>
-                      )}
-                    </article>
-                  ))}
-                </div>
-              ) : (
-                <p className="panel-note">
-                  还没有房间。任何人创建房间后都会出现在这里。
-                </p>
-              )}
-            </div>
-
-            <div className="computer-rooms">
-              <div className="computer-rooms-head">
-                <span>用户管理</span>
-                <span className="meta">{adminUsers.length}</span>
-              </div>
-              <form className="form-stack" onSubmit={createManagedUser}>
-                <label className="field">
-                  <span>新用户名</span>
-                  <input className="input" value={newUsername} onChange={event => setNewUsername(event.target.value)} maxLength={20} autoComplete="off" />
-                </label>
-                <button className="btn secondary block" type="submit" disabled={userCreateBusy || !newUsername.trim()}>
-                  {userCreateBusy ? '正在添加' : '添加用户'}
-                </button>
-              </form>
-              {userCreateError ? <p className="error" role="alert">{userCreateError}</p> : null}
-              {userDeleteError ? <p className="error" role="alert">{userDeleteError}</p> : null}
-              <div className="computer-room-list">
-                {adminUsers.map(managedUser => (
-                  <div className="public-card admin-user-card" key={managedUser.id}>
-                    <div className="public-card-copy">
-                      <strong>{managedUser.displayName}</strong>
-                      <span className="meta">{managedUser.username}</span>
-                    </div>
-                    {userDeleteConfirm === managedUser.id ? (
-                      <div className="button-row">
-                        <button className="btn danger" type="button" disabled={userDeleteBusy === managedUser.id} onClick={() => deleteManagedUser(managedUser)}>
-                          {userDeleteBusy === managedUser.id ? '正在删除' : '确认删除'}
-                        </button>
-                        <button className="btn secondary" type="button" onClick={() => setUserDeleteConfirm('')}>取消</button>
-                      </div>
-                    ) : (
-                      <button className="text-button queue-remove" type="button" onClick={() => setUserDeleteConfirm(managedUser.id)}>删除用户</button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <p className="entry-note">
-              <Icon name="lock" size={14} />
-              房间密钥在房主浏览器里包装后交给服务器，扩展本地解包；服务器看不到密钥。
-              {computerKeyId ? <> 当前公钥 <code>{computerKeyId}</code></> : null}
-            </p>
-          </section>
+          <AdminConsole admin={admin} />
         ) : (
         <section className="entry-card" aria-labelledby="entry-card-title">
           <div className="entry-card-head">
@@ -1259,8 +866,8 @@ function Room({ roomId, account, onLogout }) {
 
   // applyPlayback — delegates to the hook's applyPlayback with the App-level deps
   // closed over so every call site in App.jsx can just call applyPlayback(...).
-  function applyPlayback(...args) {
-    return playbackEngine.applyPlayback(...args, {
+  function applyPlayback(next, options = {}) {
+    return playbackEngine.applyPlayback(next, options, {
       serverNow,
       clockSampleAtRef,
       setClockState,
@@ -1423,7 +1030,7 @@ function Room({ roomId, account, onLogout }) {
       computerDeliveryBusyRef.current = true;
       setComputerDelivery('delivering');
       try {
-        const result = await deliverRoomKeyToComputer(roomId, roomKey, ownerToken, account.token);
+        const result = await deliverRoomKeyToComputer(SERVER_URL, roomId, roomKey, ownerToken, account.token);
         if (!alive) return;
         if (result.ok) {
           sessionStorage.removeItem(`wt:computer-pending:${roomId}`);
@@ -4001,7 +3608,12 @@ function Room({ roomId, account, onLogout }) {
     isSoloRoom,
   });
 
-  
+  // Action bag for the memoized Player. A ref keeps its identity stable across
+  // renders, so memo() isn't defeated by freshly created closures; Player reads
+  // the latest handlers through api.current at call time. Declared up here so
+  // the hook order holds across the gates returned below.
+  const playerApiRef = useRef(null);
+
   if (!roomKey && roomInfoState === 'loading') {
     return (
       <div className="gate">
@@ -4217,10 +3829,7 @@ function Room({ roomId, account, onLogout }) {
       || senderId.slice(0, 8);
   };
 
-  // Action bag for the memoized Player. A ref keeps its identity stable across
-  // renders, so memo() isn't defeated by freshly created closures; Player reads
-  // the latest handlers through api.current at call time.
-  const playerApiRef = useRef(null);
+  // Action bag for the memoized Player, read through api.current at call time.
   playerApiRef.current = {
     setLoading, setBuffering, setMediaError, setIsMuted, setAutoplayBlocked, setSoundPrompt,
     setMoreOpen, setBulkOpen, setDebugVisible,

@@ -165,6 +165,38 @@ export async function deliverRoomKey(serverUrl, roomId, ownerToken, wrappedKey, 
   return data;
 }
 
+// Hands the room key to the always-online computer resolver. The key is wrapped
+// to the extension's published P-256 key in this browser; the server stores only
+// the wrapper. Delivery is best effort: the room page retries when the owner is
+// around and the computer is reachable.
+export async function deliverRoomKeyToComputer(serverUrl, roomId, roomKey, ownerToken, accountToken = '') {
+  if (!roomKey) return { ok: false, error: '房间密钥还没有准备好' };
+  const info = await getComputerKey(serverUrl);
+  if (!info?.publicKey) return { ok: false, error: '电脑端还没有登记公钥' };
+
+  const send = async (keyId, publicKey) => {
+    const wrapped = await wrapRoomKeyForComputer(publicKey, roomKey, roomId);
+    await deliverRoomKey(serverUrl, roomId, ownerToken, wrapped, { accountToken });
+    return { ok: true, keyId };
+  };
+
+  try {
+    return await send(info.keyId, info.publicKey);
+  } catch (error) {
+    // The extension registered a new keypair while this page held the old one.
+    // Re-read the key and wrap again, but only if it really changed.
+    if (error?.status === 409 && error.data?.error === 'computer_key_changed') {
+      const fresh = await getComputerKey(serverUrl);
+      if (fresh?.publicKey) return send(fresh.keyId, fresh.publicKey);
+    }
+    return {
+      ok: false,
+      error: error?.data?.error || error?.message || String(error),
+      status: error?.status || 0,
+    };
+  }
+}
+
 // The computer account home uses this as a read-only dashboard and heartbeat.
 export async function requestComputerRooms(serverUrl, computerToken) {
   const response = await fetch(new URL('/api/computer/rooms', serverUrl), {
