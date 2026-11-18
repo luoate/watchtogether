@@ -1,5 +1,6 @@
 // Tab strip for the side panel. The parse tab only exists for the host.
 
+import { memo } from 'react';
 import { Icon } from '../../icons.jsx';
 
 const TABS = [
@@ -9,7 +10,7 @@ const TABS = [
   { id: 'settings', label: '设置', icon: 'settings', className: 'side-tab side-tab-settings' },
 ];
 
-export default function SideTabs({ active, onSelect, onClose, role, favoriteCount, chatCount }) {
+function SideTabs({ active, onSelect, onClose, role, favoriteCount, chatCount }) {
   const tabs = role === 'host'
     ? [...TABS.slice(0, 2), { id: 'parse', label: '解析台', icon: 'monitor' }, ...TABS.slice(2)]
     : TABS;
@@ -49,3 +50,5 @@ export default function SideTabs({ active, onSelect, onClose, role, favoriteCoun
     </div>
   );
 }
+
+export default memo(SideTabs);

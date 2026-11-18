@@ -1,9 +1,10 @@
 // Chat panel: the room's encrypted message list and its composer.
 
+import { memo } from 'react';
 import { Icon } from '../../icons.jsx';
 import { formatClock } from '../../utils/time.js';
 
-export default function ChatPanel({ active, messages, input, onInput, onSend, ownClientId, listRef, senderName }) {
+function ChatPanel({ active, messages, input, onInput, onSend, ownClientId, listRef, senderName }) {
   return (
     <section className="panel chat-panel" aria-labelledby="chat-title" hidden={!active}>
       <div className="panel-head">
@@ -40,3 +41,5 @@ export default function ChatPanel({ active, messages, input, onInput, onSend, ow
     </section>
   );
 }
+
+export default memo(ChatPanel);

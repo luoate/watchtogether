@@ -1,12 +1,13 @@
 // Discover tab: keyword search through the paired computer, the account's
 // keyword shortcuts, and the recommendation queue.
 
+import { memo, useCallback, useMemo } from 'react';
 import { Icon } from '../../icons.jsx';
 import { MAX_SEARCH_QUERY } from '../sanitize.js';
 import { TOPIC_MAX_LENGTH } from '../../topics.js';
 import { RecommendationPanel } from '../../RecommendationPanel.jsx';
 
-export default function DiscoveryPanel({
+function DiscoveryPanel({
   active,
   isPublicRoom,
   agentConnected,
@@ -35,6 +36,15 @@ export default function DiscoveryPanel({
     requestSearch,
     randomSearch,
   } = search;
+  const queueIds = useMemo(() => new Set(queue.map(item => item.id)), [queue]);
+  const acceptCandidate = useCallback(
+    (item, placement) => onRecommendCandidate(item, 'accept', placement),
+    [onRecommendCandidate],
+  );
+  const rejectCandidate = useCallback(
+    (item) => onRecommendCandidate(item, 'reject'),
+    [onRecommendCandidate],
+  );
 
   return (
     <section className="panel" aria-labelledby="discover-title" hidden={!active}>
@@ -157,11 +167,11 @@ export default function DiscoveryPanel({
         state={recommendation}
         agentConnected={agentConnected}
         currentId={currentItem?.id || ''}
-        queueIds={new Set(queue.map(item => item.id))}
+        queueIds={queueIds}
         onRefresh={onRequestRecommendation}
-        onAccept={(item, placement) => onRecommendCandidate(item, 'accept', placement)}
+        onAccept={acceptCandidate}
         onAcceptAll={onAcceptAll}
-        onReject={(item) => onRecommendCandidate(item, 'reject')}
+        onReject={rejectCandidate}
         onToggleAuto={onToggleAutoRefill}
       />
       <p className="panel-note">
@@ -172,3 +182,5 @@ export default function DiscoveryPanel({
     </section>
   );
 }
+
+export default memo(DiscoveryPanel);

@@ -1,6 +1,6 @@
 // A small, single-family line icon set. Paths follow Lucide's 24px grid
 // (ISC license) so the whole interface shares one stroke and one visual voice.
-import React from 'react';
+import React, { memo } from 'react';
 
 const paths = {
   sun: (
@@ -153,7 +153,7 @@ const paths = {
   x: <path d="M18 6 6 18M6 6l12 12" />,
 };
 
-export function Icon({ name, size = 18, strokeWidth = 1.7, className = '', ...rest }) {
+export const Icon = memo(function Icon({ name, size = 18, strokeWidth = 1.7, className = '', ...rest }) {
   const content = paths[name];
   if (!content) return null;
   return (
@@ -174,4 +174,4 @@ export function Icon({ name, size = 18, strokeWidth = 1.7, className = '', ...re
       {content}
     </svg>
   );
-}
+});

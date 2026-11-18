@@ -1,8 +1,9 @@
 // Bottom tab bar on narrow screens; it drives the same side panel drawer.
 
+import { memo } from 'react';
 import { Icon } from '../../icons.jsx';
 
-export default function MobileTabs({ active, open, onSelect, role, favoriteCount, chatCount }) {
+function MobileTabs({ active, open, onSelect, role, favoriteCount, chatCount }) {
   const tabs = [
     { id: 'discover', label: '发现', icon: 'search' },
     { id: 'favorites', label: `收藏${favoriteCount ? ` · ${favoriteCount}` : ''}`, icon: 'star' },
@@ -28,3 +29,5 @@ export default function MobileTabs({ active, open, onSelect, role, favoriteCount
     </nav>
   );
 }
+
+export default memo(MobileTabs);

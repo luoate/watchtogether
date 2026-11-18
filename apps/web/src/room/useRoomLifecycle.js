@@ -60,7 +60,7 @@ export function useRoomLifecycle(deps) {
       agentConnectedRef, presenceUsersRef, peerSeenRef, playbackRef,
       pingClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast,
       setStatus, setRoomState, setJoinConnecting, setClockState, setJoined,
-      setParticipants, setAgentConnected, setEnvelopes,
+      setParticipants, setAgentConnected, envelopeLog,
     } = depsRef.current;
     if (!cipherRef.current) {
       setStatus('房间密钥尚未准备好');
@@ -128,7 +128,7 @@ export function useRoomLifecycle(deps) {
       setParticipants(snapshot.participants || []);
       agentConnectedRef.current = Boolean(snapshot.agentConnected);
       setAgentConnected(Boolean(snapshot.agentConnected));
-      setEnvelopes(snapshot.envelopes || []);
+      envelopeLog.reset(snapshot.envelopes);
       replayingRef.current = true;
       const sorted = [...(snapshot.envelopes || [])].sort((a, b) => a.seq - b.seq);
       try {
@@ -160,7 +160,7 @@ export function useRoomLifecycle(deps) {
     socket.on('room:msg', (envelope) => {
       void ingress(async () => {
       if (socketRef.current !== socket || roomClosedRef.current) return;
-      setEnvelopes((previous) => [...previous.slice(-499), envelope]);
+      envelopeLog.push(envelope);
       await handleEnvelope(envelope);
       }).catch(() => setStatus('房间消息恢复失败'));
     });
@@ -373,7 +373,11 @@ export function useRoomLifecycle(deps) {
       buffering: bufferingRef.current, gesture: autoplayBlockedRef.current, error: Boolean(video?.error),
       bufferedAhead: video ? bufferedAhead(video) : 0,
       ready: localPlaybackEnabledRef.current && !document.hidden && mediaReady(video, expectedSourceRef.current, autoplayBlockedRef.current, roomPositionMs(playbackRef.current, now) / 1000) };
-    const key = JSON.stringify({ ...event, positionMs: 0, sampleAt: 0, bufferedAhead: 0 });
+    const key = [
+      event.enabled, event.visible, event.restored, event.generation,
+      event.itemId, event.playbackVersion, event.clockFresh, event.paused,
+      event.buffering, event.gesture, event.error, event.ready,
+    ].join('\u0001');
     const last = statusSentRef.current;
     if (now - last.at < 500 || (key === last.key && now - last.at < 3000)) return;
     statusSentRef.current = { at: now, key };

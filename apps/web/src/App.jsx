@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BloomFilter,
   MAX_FEED_BATCH,
@@ -23,6 +23,8 @@ import { useRoomLifecycle } from './room/useRoomLifecycle.js';
 import { useAdminRoom } from './room/useAdminRoom.js';
 import { ROOM_MODE_LABEL } from './room/constants.js';
 import { createValueStore } from './room/position-store.js';
+import { createEnvelopeLog } from './room/envelope-log.js';
+import { useEvent } from './room/useEvent.js';
 import { dispatchRoomEvent } from './room/handlers.js';
 import Player from './room/components/Player.jsx';
 import AdminConsole from './room/components/AdminConsole.jsx';
@@ -603,7 +605,10 @@ function Room({ roomId, account, onLogout }) {
 
   const [chat, setChat] = useState([]);
   const [chatInput, setChatInput] = useState('');
-  const [envelopes, setEnvelopes] = useState([]);
+  // The relay log can hold 500 envelopes; keeping it out of React state means a
+  // message no longer copies that array or re-renders the room to show it.
+  const envelopeLogRef = useRef(null);
+  if (!envelopeLogRef.current) envelopeLogRef.current = createEnvelopeLog();
 
   const [variantIndex, setVariantIndex] = useState(0);
   // Mobile browsers block unmuted autoplay until the page has been touched.
@@ -668,12 +673,15 @@ function Room({ roomId, account, onLogout }) {
   soloRoomRef.current = !roomInfo || isSoloRoom;
   // The resolver is a participant on the wire but not a person in the room.
   // Deduplicate the owner's own devices by account, not by tab.
-  const viewers = new Map();
-  for (const participant of participants) {
-    if (participant.isComputer) continue;
-    viewers.set(participant.userId || participant.clientId, participant);
-  }
-  const people = [...viewers.values()];
+  const people = useMemo(() => {
+    const viewers = new Map();
+    for (const participant of participants) {
+      if (participant.isComputer) continue;
+      viewers.set(participant.userId || participant.clientId, participant);
+    }
+    return [...viewers.values()];
+  }, [participants]);
+  const favoriteIds = useMemo(() => favoriteIdSet(favorites), [favorites]);
   const capacity = isSoloRoom ? 1 : ROOM_CAPACITY;
 
   const [ownerToken, setOwnerToken] = useState(
@@ -1304,7 +1312,7 @@ function Room({ roomId, account, onLogout }) {
     setPlayback, setPositionMs,
     pingClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast, serverNow,
     setStatus, setRoomState, setJoinConnecting, setClockState, setJoined,
-    setParticipants, setAgentConnected, setEnvelopes, setRoomClosed, setTheater,
+    setParticipants, setAgentConnected, envelopeLog: envelopeLogRef.current, setRoomClosed, setTheater,
     setOwnerToken, setPeerStatusTick,
   });
   roomLifecycleRef.current = roomLifecycle;
@@ -2312,6 +2320,42 @@ function Room({ roomId, account, onLogout }) {
   // the hook order holds across the gates returned below.
   const playerApiRef = useRef(null);
 
+  // Stable identities for the memoized side panels. Their data props still
+  // change when the queue, chat or favorites change; the handlers do not, so a
+  // status signal or an unrelated state update no longer re-renders them.
+  const requestSearchStable = useEvent(requestSearch);
+  const randomSearchStable = useEvent(randomSearch);
+  const onSelectTab = useEvent(openSideTab);
+  const onCloseDrawer = useEvent(() => setDrawerOpen(false));
+  const onToggleManaging = useEvent(() => setQueueManaging(value => !value));
+  const onOpenBulk = useEvent(() => setBulkOpen(true));
+  const onJumpToItem = useEvent((index) => queueJump(index));
+  const onManageQueue = useEvent((action, itemId) => manageQueue(action, itemId));
+  const onToggleFavoriteItem = useEvent((item) => toggleFavoriteItem(item));
+  const onToggleTopicsEditing = useEvent(() => setTopicsEditing(value => !value));
+  const onAddTopic = useEvent(() => addTopicPreset());
+  const onRemoveTopic = useEvent((topic) => removeTopicPreset(topic));
+  const onSearchTopic = useEvent((topic) => searchTopic(topic));
+  const onRequestRecommendation = useEvent((mode) => requestRecommendation({ origin: 'manual', mode }));
+  const onRecommendCandidate = useEvent((item, action, placement) => recommendCandidateAction(item, action, placement));
+  const onAcceptAllCandidates = useEvent(() => acceptAllCandidates());
+  const onToggleAutoRefill = useEvent(() => toggleAutoRefill());
+  const onUseFavoritesAsQueue = useEvent(() => useFavoritesAsQueue());
+  const onPlayFavorite = useEvent((item) => playFavorite(item));
+  const onQueueFavorite = useEvent((item) => queueFavorite(item));
+  const onRemoveFavorite = useEvent((id) => dropFavorite(id));
+  const onOpenDiscover = useEvent(() => openSideTab('discover'));
+  const onSendChat = useEvent((event) => sendChat(event));
+  const senderName = useEvent((senderId) => {
+    if (senderId === 'agent') return '电脑端';
+    return participants.find((participant) => participant.clientId === senderId)?.name
+      || senderId.slice(0, 8);
+  });
+  const search = useMemo(() => ({
+    searchQuery, setSearchQuery, searchBusy,
+    requestSearch: requestSearchStable, randomSearch: randomSearchStable,
+  }), [searchQuery, searchBusy, requestSearchStable, randomSearchStable]);
+
   if (!roomKey && roomInfoState === 'loading') {
     return (
       <div className="gate">
@@ -2499,7 +2543,6 @@ function Room({ roomId, account, onLogout }) {
 
   const variant = currentItem?.variants?.[variantIndex] || null;
   expectedSourceRef.current = variant?.url ? new URL(variant.url, location.href).href : '';
-  const favoriteIds = favoriteIdSet(favorites);
   const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
   const playbackState = localPlaybackState({
     enabled: localPlaybackEnabled,
@@ -2521,12 +2564,6 @@ function Room({ roomId, account, onLogout }) {
     localState: playbackState,
     sharedPaused: playback?.paused !== false,
   });
-  const senderName = (senderId) => {
-    if (senderId === 'agent') return '电脑端';
-    return participants.find((participant) => participant.clientId === senderId)?.name
-      || senderId.slice(0, 8);
-  };
-
   // Action bag for the memoized Player, read through api.current at call time.
   playerApiRef.current = {
     setLoading, setBuffering, setMediaError, setIsMuted, setAutoplayBlocked, setSoundPrompt,
@@ -2699,18 +2736,18 @@ function Room({ roomId, account, onLogout }) {
                 isSoloRoom={isSoloRoom}
                 managing={queueManaging}
                 favoriteIds={favoriteIds}
-                onToggleManaging={() => setQueueManaging(value => !value)}
-                onBulkOpen={() => setBulkOpen(true)}
-                onJump={queueJump}
-                onManage={manageQueue}
-                onToggleFavorite={toggleFavoriteItem}
+                onToggleManaging={onToggleManaging}
+                onBulkOpen={onOpenBulk}
+                onJump={onJumpToItem}
+                onManage={onManageQueue}
+                onToggleFavorite={onToggleFavoriteItem}
               />
 
               <TopicStrip
                 topics={topics}
                 agentConnected={agentConnected}
                 searchBusy={searchBusy}
-                onSearchTopic={searchTopic}
+                onSearchTopic={onSearchTopic}
               />
 
               {prefetchUrl ? (
@@ -2779,8 +2816,8 @@ function Room({ roomId, account, onLogout }) {
         <aside className={`side${drawerOpen ? ' drawer-open' : ''}`}>
           <SideTabs
             active={sideTab}
-            onSelect={openSideTab}
-            onClose={() => setDrawerOpen(false)}
+            onSelect={onSelectTab}
+            onClose={onCloseDrawer}
             role={role}
             favoriteCount={favorites.length}
             chatCount={chat.length}
@@ -2794,29 +2831,23 @@ function Room({ roomId, account, onLogout }) {
             active={sideTab === 'discover'}
             isPublicRoom={isPublicRoom}
             agentConnected={agentConnected}
-            search={{
-              searchQuery,
-              setSearchQuery,
-              searchBusy,
-              requestSearch,
-              randomSearch,
-            }}
+            search={search}
             topics={topics}
             topicsEditing={topicsEditing}
             topicDraft={topicDraft}
-            onToggleTopicsEditing={() => setTopicsEditing((value) => !value)}
+            onToggleTopicsEditing={onToggleTopicsEditing}
             onTopicDraft={setTopicDraft}
-            onAddTopic={addTopicPreset}
-            onRemoveTopic={removeTopicPreset}
-            onSearchTopic={searchTopic}
+            onAddTopic={onAddTopic}
+            onRemoveTopic={onRemoveTopic}
+            onSearchTopic={onSearchTopic}
             currentItemRef={currentItemRef}
             recommendation={recommendation}
             currentItem={currentItem}
             queue={queue}
-            onRequestRecommendation={(mode) => requestRecommendation({ origin: 'manual', mode })}
-            onRecommendCandidate={recommendCandidateAction}
-            onAcceptAll={acceptAllCandidates}
-            onToggleAutoRefill={toggleAutoRefill}
+            onRequestRecommendation={onRequestRecommendation}
+            onRecommendCandidate={onRecommendCandidate}
+            onAcceptAll={onAcceptAllCandidates}
+            onToggleAutoRefill={onToggleAutoRefill}
           />
 
           <FavoritesPanel
@@ -2824,11 +2855,11 @@ function Room({ roomId, account, onLogout }) {
             favorites={favorites}
             queue={queue}
             currentItem={currentItem}
-            onUseAsQueue={() => useFavoritesAsQueue()}
-            onPlay={playFavorite}
-            onQueue={queueFavorite}
-            onRemove={dropFavorite}
-            onOpenDiscover={() => openSideTab('discover')}
+            onUseAsQueue={onUseFavoritesAsQueue}
+            onPlay={onPlayFavorite}
+            onQueue={onQueueFavorite}
+            onRemove={onRemoveFavorite}
+            onOpenDiscover={onOpenDiscover}
           />
 
           <SettingsPanel
@@ -2877,7 +2908,7 @@ function Room({ roomId, account, onLogout }) {
             messages={chat}
             input={chatInput}
             onInput={setChatInput}
-            onSend={sendChat}
+            onSend={onSendChat}
             ownClientId={clientIdRef.current}
             listRef={chatListRef}
             senderName={senderName}
@@ -2889,7 +2920,7 @@ function Room({ roomId, account, onLogout }) {
             isPublicRoom={isPublicRoom}
             roomInfo={roomInfo}
             decryptFailures={decryptFailures}
-            envelopes={envelopes}
+            envelopeLog={envelopeLogRef.current}
             serverUrl={SERVER_URL}
             agentUrl={AGENT_URL}
           />
@@ -2909,7 +2940,7 @@ function Room({ roomId, account, onLogout }) {
         <MobileTabs
           active={sideTab}
           open={drawerOpen}
-          onSelect={openSideTab}
+          onSelect={onSelectTab}
           role={role}
           favoriteCount={favorites.length}
           chatCount={chat.length}

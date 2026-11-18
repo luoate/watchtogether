@@ -1,10 +1,10 @@
-import React from 'react';
+import React, { memo } from 'react';
 import { Icon } from './icons.jsx';
 import { RECOMMEND_AUTO_LIMIT, recommendationSourceLabel } from '@wt/shared';
 
 // One shared candidate batch. Nothing here touches the queue or playback by
 // itself: every action is an explicit click and is broadcast to the room.
-export function RecommendationPanel({
+function RecommendationPanelView({
   state,
   agentConnected,
   currentId,
@@ -140,3 +140,5 @@ export function RecommendationPanel({
     </div>
   );
 }
+
+export const RecommendationPanel = memo(RecommendationPanelView);

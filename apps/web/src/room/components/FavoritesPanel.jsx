@@ -1,8 +1,9 @@
 // Favorites tab: the account's saved videos, playable straight into the room.
 
+import { memo, useMemo } from 'react';
 import { Icon } from '../../icons.jsx';
 
-export default function FavoritesPanel({
+function FavoritesPanel({
   active,
   favorites,
   queue,
@@ -13,7 +14,7 @@ export default function FavoritesPanel({
   onRemove,
   onOpenDiscover,
 }) {
-  const inQueue = new Set(queue.map(item => item.id));
+  const inQueue = useMemo(() => new Set(queue.map(item => item.id)), [queue]);
   return (
     <section className="panel favorites-panel" aria-labelledby="favorites-title" hidden={!active}>
       <div className="panel-head">
@@ -105,3 +106,5 @@ export default function FavoritesPanel({
     </section>
   );
 }
+
+export default memo(FavoritesPanel);

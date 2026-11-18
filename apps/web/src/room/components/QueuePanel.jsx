@@ -1,9 +1,10 @@
 // Queue under the player: the current queue strip, edit mode with its
 // reorder/remove controls, and the per-item favorite toggle.
 
+import { memo } from 'react';
 import { Icon } from '../../icons.jsx';
 
-export default function QueuePanel({
+function QueuePanel({
   queue,
   queueCursor,
   isSoloRoom,
@@ -94,7 +95,7 @@ export default function QueuePanel({
 }
 
 // Row of keyword shortcuts under the queue: one tap searches and queues.
-export function TopicStrip({ topics, agentConnected, searchBusy, onSearchTopic }) {
+function TopicStripView({ topics, agentConnected, searchBusy, onSearchTopic }) {
   if (!topics.length) return null;
   return (
     <div className="queue-topics">
@@ -118,3 +119,6 @@ export function TopicStrip({ topics, agentConnected, searchBusy, onSearchTopic }
     </div>
   );
 }
+
+export default memo(QueuePanel);
+export const TopicStrip = memo(TopicStripView);
