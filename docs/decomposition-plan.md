@@ -2,14 +2,14 @@
 
 ## 当前状态
 
-`App.jsx` 4238 行，88 个函数定义（含 32 个 `useEffect`）。已从 6266 行减少 2028 行，低于原定 ~4360 行的目标。
+`App.jsx` 4063 行，31 个 `useEffect`，68 个顶层函数。已从 6266 行减少 2203 行，低于原定 ~4360 行的目标。
 
-已完成 Step 6 / 7 / 9 / 11：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`。
+已完成 Step 6 / 7 / 8 / 9 / 11：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，发现/搜索进 `room/useDiscovery.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`。
 
 剩余臃肿集中在两个维度：
 
 1. **JSX return**（~1055 行）：一个超长 return，40+ 个条件分支，渲染全部 UI panel（Step 12）
-2. **Discovery 与房间生命周期**（~800 行）：搜索/自动补仓、socket 加入与重连、`sendEvent` / `stampIntent` 仍散在组件里（Step 8 / 10）
+2. **房间生命周期**（~420 行）：socket 加入与重连、`sendEvent` / `stampIntent` / signal 处理仍散在组件里（Step 10）
 
 ---
 
@@ -63,9 +63,9 @@
 
 ---
 
-### Step 8：`useDiscovery.js`
+### Step 8：`useDiscovery.js`（已完成，245 行）
 
-**大小**：~490 行
+**大小**：~490 行（实际 245 行）
 
 **负责**：
 - Discovery refs：`lastDiscoveryRef`、`searchPendingRef`、`searchTimeoutRef`、`searchRequestIdRef`
@@ -82,6 +82,8 @@
 **App.jsx 保留**：discovery state（topics / topicDraft / searchQuery 等已有 state）
 
 **提取难点**：topic/topicDraft state 是否移到 hook 还是留在 App；search results 直接渲染在 App.jsx（需要确认 state 归属）。
+
+**完成情况**：`searchQuery` / `searchBusy` / `requestFeedback` 和全部 discovery refs 移入 hook；见 `useDiscovery.js`。自动补仓 effect 留在 App（它还依赖 `recommendPendingRef` 和 `recommendation.autoRefill`），通过 hook 暴露的 `canRequestDiscovery` / `searchPendingRef` 与 discovery 交互。topics / topicDraft 按原计划留在 App。
 
 ---
 
@@ -173,8 +175,8 @@ Step 6  usePlaybackEngine     ✔ 已完成
 Step 7  useRecommendation     ✔ 已完成
 Step 11 components/Player     ✔ 已完成
 Step 9  useAdminRoom          ✔ 已完成
-Step 8  useDiscovery          （下一步：discovery 是独立功能域）
-Step 10 useRoomLifecycle      （需要 sendEvent 暴露，影响面广）
+Step 8  useDiscovery          ✔ 已完成
+Step 10 useRoomLifecycle      （下一步：需要 sendEvent 暴露，影响面最广）
 Step 12 components/SidePanels （各 panel 独立，依赖上面多个 hook）
 Step 13 useStatus             （扫尾，随时做）
 ```
@@ -213,9 +215,9 @@ Step 13 useStatus             （扫尾，随时做）
 
 | 指标 | 现在 | 最终 |
 |---|---|---|
-| App.jsx 行数 | 4238 | ~3000 |
-| 单文件函数数 | 88 | ~40 |
-| `room/` 下 hook 文件数 | 6 | ~10 |
+| App.jsx 行数 | 4063 | ~3000 |
+| 单文件顶层函数数 | 68 | ~35 |
+| `room/` 下 hook 文件数 | 7 | ~10 |
 | JSX return 行数 | ~1055 | ~400 |
 
-App.jsx 已从 6266 行降到 4238 行；剩余四步（8 / 10 / 12 / 13）做完后应落在 3000 行上下，本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
+App.jsx 已从 6266 行降到 4063 行；剩余三步（10 / 12 / 13）做完后应落在 3000 行上下，本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
