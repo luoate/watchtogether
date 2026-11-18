@@ -18,12 +18,17 @@ import {
 import {
   computerKeyInfo,
   computerUser,
+  createManagedUser,
+  deleteManagedUser,
   getComputerSettings,
+  listManagedUsers,
+  loginAdmin,
   loginUser,
   publicUser,
   setComputerPublicKey,
   setComputerSettings,
   touchComputer,
+  userById,
   userForToken,
 } from './accounts.js';
 import { listLibrary, saveLibrary } from './library.js';
@@ -159,6 +164,21 @@ function canManageRoom(room, req) {
   if (ownerMatches(room, ownerTokenFrom(req))) return true;
   const user = sessionUser(req);
   return Boolean(user && room.ownerUserId && room.ownerUserId === user.id);
+}
+
+// Admin routes answer 401/403 themselves and return null so callers can bail
+// out with a bare `if (!requireAdmin(req, res)) return;`.
+function requireAdmin(req, res) {
+  const user = sessionUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'auth_required' });
+    return null;
+  }
+  if (!user.isAdmin) {
+    res.status(403).json({ error: 'admin_only' });
+    return null;
+  }
+  return user;
 }
 
 const ROOM_IDLE_MS = 30 * 60_000;
@@ -301,10 +321,19 @@ app.get('/api/config', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   const result = loginUser(req.body?.username);
-  if (!result) {
-    return res.status(400).json({ error: 'bad_username' });
+  if (result.error) {
+    return res.status(result.error === 'bad_username' ? 400 : 404).json({ error: result.error });
   }
   return res.json(result);
+});
+
+// Fixed admin entry. The web client's desktop login screen defaults to it; it
+// signs in as the reserved computer account, which is also the resolver.
+app.post('/api/auth/admin-login', (req, res) => {
+  if (req.body?.username !== 'admin' || req.body?.password !== 'admin') {
+    return res.status(401).json({ error: 'bad_credentials' });
+  }
+  return res.json(loginAdmin());
 });
 
 app.get('/api/auth/me', (req, res) => {
@@ -419,6 +448,67 @@ app.get('/api/computer/rooms', (req, res) => {
   }
   list.sort((a, b) => b.lastActive - a.lastActive);
   return res.json({ keyId, settings, rooms: list });
+});
+
+// Admin console on the computer account's home: the user roster and every live
+// room. Room payloads stay ciphertext; this only exposes metadata.
+app.get('/api/admin/users', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  res.json({ users: listManagedUsers() });
+});
+
+app.post('/api/admin/users', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const result = createManagedUser(req.body?.username);
+  if (result.error) {
+    return res.status(result.error === 'username_taken' ? 409 : 400).json({ error: result.error });
+  }
+  return res.status(201).json(result);
+});
+
+app.delete('/api/admin/users/:id', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const result = deleteManagedUser(req.params.id);
+  if (result.error === 'computer_account') {
+    return res.status(403).json({ error: result.error });
+  }
+  if (result.error) return res.status(404).json({ error: result.error });
+  for (const room of [...rooms.values()]) {
+    if (room.ownerUserId === result.user.id) closeRoom(room, 'expired_or_deleted');
+  }
+  return res.json({ ok: true, userId: result.user.id, username: result.user.username });
+});
+
+app.get('/api/admin/rooms', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const list = [];
+  for (const room of rooms.values()) {
+    if (!isRoomLive(room)) continue;
+    const owner = room.ownerUserId ? userById(room.ownerUserId) : null;
+    list.push({
+      roomId: room.id,
+      mode: room.mode,
+      visibility: room.visibility,
+      name: room.name,
+      ownerUserId: room.ownerUserId,
+      ownerName: owner?.displayName || '',
+      participants: viewerCount(room),
+      capacity: ROOM_CAPACITY,
+      agentConnected: room.agents.size > 0,
+      createdAt: room.createdAt,
+      lastActive: room.lastActive,
+    });
+  }
+  list.sort((a, b) => b.lastActive - a.lastActive);
+  res.json({ rooms: list });
+});
+
+app.delete('/api/admin/rooms/:roomId', (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  const room = rooms.get(String(req.params.roomId || '').toUpperCase());
+  if (!room) return res.status(404).json({ error: 'room_not_found' });
+  closeRoom(room, 'expired_or_deleted');
+  return res.json({ ok: true, roomId: room.id, mode: room.mode });
 });
 
 app.post('/api/rooms', (req, res) => {
