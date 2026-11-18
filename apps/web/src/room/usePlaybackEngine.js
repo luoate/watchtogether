@@ -1,0 +1,275 @@
+// Video playback engine: player state, refs, and controls.
+// Separates playback state (managed here) from room-sync concerns (stay in Room).
+// Video event handlers live in Room; hook functions handle the inner logic.
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { playbackCorrection, clockIsFresh, NOOP_DRIFT_MS } from '../playback-sync.js';
+
+export function usePlaybackEngine({ videoRef }) {
+
+  // ── Hook-owned refs ───────────────────────────────────────────────────────
+
+  const playbackRef = useRef(null);
+  const seekingRef = useRef(false);
+  const localAnchorRef = useRef({ at: 0, anchorServerMs: 0 });
+  const startGraceUntilRef = useRef(0);
+
+  const correctionRef = useRef({});
+  const followPendingRef = useRef(false);
+
+  const mediaProgressRef = useRef({ position: 0, at: 0 });
+  const autoplayBlockedRef = useRef(false);
+  const bufferingRef = useRef(false);
+
+  const controlsTimerRef = useRef(0);
+  const soundEnabledRef = useRef(false);
+  const userMutedRef = useRef(false);
+
+  const futureStartRef = useRef(0);
+
+  // ── React state ───────────────────────────────────────────────────────────
+
+  const [playback, setPlayback] = useState(null);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [soundPrompt, setSoundPrompt] = useState(false);
+  const [controlsAwake, setControlsAwake] = useState(true);
+  const [following, setFollowing] = useState(false);
+  const [mediaSample, setMediaSample] = useState({ paused: true, seeking: false, advancing: false, drift: Infinity });
+  const [loading, setLoading] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [mediaError, setMediaError] = useState('');
+  const [videoAspect, setVideoAspect] = useState(16 / 9);
+
+  // Reflect state into refs so any call site can always read the latest value.
+  autoplayBlockedRef.current = autoplayBlocked;
+
+  // ── Core playback helpers (close over hook-owned refs) ─────────────────────
+
+  function sampleMedia({ serverNow = null, roomPositionMs = null } = {}) {
+    const video = videoRef.current;
+    if (!video) return;
+    const now = Date.now();
+    const previous = mediaProgressRef.current;
+    const advancing = !video.paused && !video.seeking && video.currentTime > previous.position + 0.01;
+    mediaProgressRef.current = {
+      position: video.currentTime,
+      at: advancing && Math.abs(video.currentTime - previous.position) < 2 ? now : previous.at,
+    };
+    setMediaSample({
+      paused: video.paused,
+      seeking: video.seeking,
+      advancing: !video.paused && now - mediaProgressRef.current.at < 2500 && document.visibilityState === 'visible',
+      drift: playbackRef.current && serverNow && roomPositionMs
+        ? roomPositionMs(playbackRef.current, serverNow) / 1000 - video.currentTime
+        : Infinity,
+    });
+  }
+
+  async function playVideo({ userGesture = false, localPlaybackEnabledRef, setStatusRef }) {
+    if (!localPlaybackEnabledRef.current) return false;
+    const video = videoRef.current;
+    if (!video) return false;
+    if (video.ended && !userGesture) return false;
+    if (userGesture) {
+      video.muted = false;
+      soundEnabledRef.current = true;
+      userMutedRef.current = false;
+    } else if (soundEnabledRef.current && video.muted) {
+      video.muted = false;
+    }
+    try {
+      await video.play();
+      setIsMuted(video.muted);
+      if (video.muted) {
+        setAutoplayBlocked(false);
+        setSoundPrompt(!userMutedRef.current);
+        if (!userMutedRef.current) soundEnabledRef.current = false;
+      } else {
+        setAutoplayBlocked(false);
+        setSoundPrompt(false);
+        soundEnabledRef.current = true;
+      }
+      return true;
+    } catch (error) {
+      if (error?.name === 'AbortError') return false;
+      if (userGesture) {
+        setAutoplayBlocked(true);
+        setSoundPrompt(false);
+        setStatusRef?.('浏览器仍然阻止了播放，请再点一次画面');
+        return false;
+      }
+      if (error?.name === 'NotAllowedError' && !video.muted) {
+        try {
+          video.muted = true;
+          userMutedRef.current = false;
+          await video.play();
+          setIsMuted(true);
+          setAutoplayBlocked(false);
+          setSoundPrompt(true);
+          setStatusRef?.('已静音播放，点画面开启声音');
+          return true;
+        } catch (mutedError) {
+          if (mutedError?.name === 'AbortError') return false;
+          setAutoplayBlocked(true);
+          setSoundPrompt(false);
+          setStatusRef?.('浏览器阻止了自动播放，请点一下画面开始');
+          return false;
+        }
+      }
+      setStatusRef?.(`播放失败：${error?.message || '未知错误'}`);
+      return false;
+    }
+  }
+
+  // applyPlayback: accepts all deps as explicit params so the hook doesn't import
+  // App.jsx internals but still closes over playback/seeking/buffering refs.
+  // App.jsx passes its own refs here at each call site.
+  function applyPlayback(next, { sampled = false, force = false } = {},
+    { serverNow, clockSampleAtRef, setClockState, currentItemRef,
+      localPlaybackEnabledRef, soloRoomRef, replayingRef, roomClosedRef, socketRef } = {}
+  ) {
+    if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
+    if (soloRoomRef.current) {
+      const video = videoRef.current;
+      if (!video || !next || video.dataset.itemId !== next.itemId) return false;
+      if (next.paused) { if (!video.paused) video.pause(); }
+      else if (video.paused && !video.ended && !autoplayBlockedRef.current) {
+        void playVideo({ localPlaybackEnabledRef });
+      }
+      return true;
+    }
+    const video = videoRef.current;
+    if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
+    if (video.dataset.itemId !== next.itemId) return false;
+    if (!next.paused && next.anchorServerMs > serverNow()) {
+      video.pause();
+      clearTimeout(futureStartRef.current);
+      futureStartRef.current = setTimeout(() => {
+        if (playbackRef.current === next && !roomClosedRef.current) {
+          applyPlayback(next, { force }, { serverNow, clockSampleAtRef, setClockState, currentItemRef, localPlaybackEnabledRef, soloRoomRef, replayingRef, roomClosedRef, socketRef });
+        }
+      }, Math.min(2000, Math.max(0, next.anchorServerMs - serverNow())));
+      return false;
+    }
+    if (next.paused && !video.paused) video.pause();
+    const now = Date.now();
+    const fresh = clockIsFresh(clockSampleAtRef?.current ?? 0, now) && socketRef?.current?.connected;
+    if (!fresh) setClockState('stale');
+    const decision = playbackCorrection({
+      playback: next,
+      now: serverNow(),
+      currentTime: video.currentTime,
+      duration: video.duration,
+      ready: video.readyState >= (next.paused ? 1 : 3),
+      blocked: seekingRef.current || video.seeking || bufferingRef.current,
+      clockFresh: fresh,
+      sampled,
+      force: force || followPendingRef.current,
+      ended: video.ended,
+      graceUntil: startGraceUntilRef.current,
+    }, correctionRef.current);
+    correctionRef.current = decision.state;
+    try {
+      video.playbackRate = decision.rate;
+      if (decision.action === 'seek') video.currentTime = decision.target;
+      if (decision.action === 'seek' || Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000) {
+        followPendingRef.current = false;
+      }
+    } catch { /* Retry on next ready/tick. */ }
+    if (next.paused) {
+      setAutoplayBlocked(false);
+      setSoundPrompt(false);
+    } else if (video.paused && !video.ended && !autoplayBlockedRef.current && !seekingRef.current) {
+      void playVideo({ localPlaybackEnabledRef });
+    }
+    sampleMedia({ serverNow, roomPositionMs: null });
+    return decision.action === 'seek' || (fresh && Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000);
+  }
+
+  // ── Controls: wake / toggle ───────────────────────────────────────────────
+
+  const isTouchUi = typeof window !== 'undefined'
+    && (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth <= 600);
+
+  const wakeControls = useCallback(({ isFullscreen = false, theater = false } = {}) => {
+    setControlsAwake(true);
+    window.clearTimeout(controlsTimerRef.current);
+    if (!isTouchUi || isFullscreen || theater) return;
+    controlsTimerRef.current = window.setTimeout(() => {
+      if (playbackRef.current?.paused === false) setControlsAwake(false);
+    }, 2500);
+  }, [isTouchUi]);
+
+  const toggleControls = useCallback(() => {
+    window.clearTimeout(controlsTimerRef.current);
+    setControlsAwake((awake) => !awake);
+  }, []);
+
+  // Controls auto-hide on idleness.
+  useEffect(() => {
+    window.clearTimeout(controlsTimerRef.current);
+    if (playback?.paused !== false) {
+      setControlsAwake(true);
+      return undefined;
+    }
+    wakeControls({});
+    return () => window.clearTimeout(controlsTimerRef.current);
+  }, [playback?.paused, playback?.itemId, wakeControls]);
+
+  // Always clear the timer on unmount.
+  useEffect(() => () => window.clearTimeout(controlsTimerRef.current), []);
+
+  // ── Expose ───────────────────────────────────────────────────────────────
+
+  return {
+    // Refs
+    playbackRef,
+    seekingRef,
+    localAnchorRef,
+    startGraceUntilRef,
+    correctionRef,
+    followPendingRef,
+    mediaProgressRef,
+    bufferingRef,
+    autoplayBlockedRef,
+    controlsTimerRef,
+    soundEnabledRef,
+    userMutedRef,
+    futureStartRef,
+
+    // React state
+    playback,
+    setPlayback,
+    autoplayBlocked,
+    isMuted,
+    soundPrompt,
+    controlsAwake,
+    following,
+    setFollowing,
+    mediaSample,
+    loading,
+    buffering,
+    mediaError,
+    setMediaError,
+    videoAspect,
+    setVideoAspect,
+
+    // Setters
+    setLoading,
+    setBuffering,
+    setAutoplayBlocked,
+    setSoundPrompt,
+    setIsMuted,
+
+    // Core logic
+    sampleMedia,
+    playVideo,
+    applyPlayback,
+
+    // Controls
+    wakeControls,
+    toggleControls,
+    isTouchUi,
+  };
+}

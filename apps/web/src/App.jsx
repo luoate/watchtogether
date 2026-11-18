@@ -24,6 +24,20 @@ import {
   recommendationShuffle,
   seenExclusionIds,
 } from '@wt/shared';
+import {
+  MAX_SEARCH_QUERY,
+  PREFETCH_TARGET_SECONDS,
+  mergeQueue,
+  extractTweetIds,
+  sanitizeItem,
+  sanitizeItems,
+  sanitizeRecommendationItems,
+} from './room/sanitize.js';
+import { usePrefetch } from './room/usePrefetch.js';
+import { useSeek, createSeekRefs } from './room/useSeek.js';
+import { useQueue } from './room/useQueue.js';
+import { usePlaybackEngine } from './room/usePlaybackEngine.js';
+import { dispatchRoomEvent } from './room/handlers.js';
 import { createCipher } from './crypto.js';
 import {
   deliverRoomKey,
@@ -168,151 +182,6 @@ function formatClock(ms) {
 }
 
 const ROOM_MODE_LABEL = { solo: '单人', shared: '一起看', public: '公开' };
-
-function isHttpsHost(url, hostname) {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.hostname === hostname;
-  } catch {
-    return false;
-  }
-}
-
-function sanitizeAspect(raw) {
-  if (!Array.isArray(raw) || raw.length !== 2) return 0;
-  const width = Number(raw[0]);
-  const height = Number(raw[1]);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0;
-  return Math.min(3, Math.max(0.33, width / height));
-}
-
-// Hands the room key to the always-online computer resolver. The key is
-// wrapped to the extension's published P-256 key in this browser; the server
-// stores only the wrapper. Delivery is best effort: the room page retries when
-// the owner is around and the computer is reachable.
-async function deliverRoomKeyToComputer(roomId, roomKey, ownerToken, accountToken = '') {
-  if (!roomKey) return { ok: false, error: '房间密钥还没有准备好' };
-  const info = await getComputerKey(SERVER_URL);
-  if (!info?.publicKey) return { ok: false, error: '电脑端还没有登记公钥' };
-
-  const send = async (keyId, publicKey) => {
-    const wrapped = await wrapRoomKeyForComputer(publicKey, roomKey, roomId);
-    await deliverRoomKey(SERVER_URL, roomId, ownerToken, wrapped, { accountToken });
-    return { ok: true, keyId };
-  };
-
-  try {
-    return await send(info.keyId, info.publicKey);
-  } catch (error) {
-    // The extension registered a new keypair while this page held the old one.
-    // Re-read the key and wrap again, but only if it really changed.
-    if (error?.status === 409 && error.data?.error === 'computer_key_changed') {
-      const fresh = await getComputerKey(SERVER_URL);
-      if (fresh?.publicKey) {
-        const retried = await send(fresh.keyId, fresh.publicKey);
-        return retried;
-      }
-    }
-    return {
-      ok: false,
-      error: error?.data?.error || error?.message || String(error),
-      status: error?.status || 0,
-    };
-  }
-}
-
-// Feed items arrive inside encrypted room messages, but the sender is still an
-// untrusted room member. Only allow direct X CDN video URLs and pbs posters.
-function sanitizeItem(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const id = String(raw.id || '');
-  if (!/^\d{5,25}$/.test(id)) return null;
-
-  const seen = new Set();
-  const variants = (Array.isArray(raw.variants) ? raw.variants : [])
-    .filter((variant) => typeof variant?.url === 'string' && isHttpsHost(variant.url, 'video.twimg.com'))
-    .filter((variant) => {
-      if (seen.has(variant.url)) return false;
-      seen.add(variant.url);
-      return true;
-    })
-    .slice(0, 8)
-    .map((variant) => ({
-      url: variant.url,
-      bitrate: Number(variant.bitrate) || 0,
-      contentType: 'video/mp4',
-    }))
-    .sort((a, b) => b.bitrate - a.bitrate);
-  if (!variants.length) return null;
-
-  const poster = String(raw.poster || '');
-  return {
-    id,
-    handle: String(raw.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30),
-    text: String(raw.text || '')
-      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-      .trim()
-      .slice(0, 1000),
-    poster: isHttpsHost(poster, 'pbs.twimg.com') ? poster : '',
-    aspect: sanitizeAspect(raw.aspect),
-    variants,
-  };
-}
-
-function sanitizeItems(list, limit = MAX_FEED_BATCH) {
-  const seen = new Set();
-  const out = [];
-  for (const raw of Array.isArray(list) ? list : []) {
-    const item = sanitizeItem(raw);
-    if (!item || seen.has(item.id)) continue;
-    seen.add(item.id);
-    out.push(item);
-    if (out.length >= limit) break;
-  }
-  return out;
-}
-
-function mergeQueue(current, incoming) {
-  const seen = new Set(current.map((item) => item.id));
-  const next = [...current];
-  for (const item of incoming) {
-    if (!item || seen.has(item.id)) continue;
-    seen.add(item.id);
-    if (next.length >= MAX_QUEUE_ITEMS) break;
-    next.push(item);
-  }
-  return next;
-}
-
-// Insert new items directly after a known item, or append when that item is
-// already gone. Every client runs this same function over the same event, so
-// the resulting order is deterministic. Existing items are never dropped;
-// when the queue is full, the new tail is simply not accepted.
-// Implemented in ./queue.js so the ordering can be tested without a browser.
-
-const MAX_SEARCH_QUERY = 120;
-
-// Sync is deliberately loose: a sub-second difference is invisible when two
-// people watch on separate screens, and constant hard seeks are worse than a
-// little drift. Playback rate is nudged only for larger gaps, and a hard seek
-// happens only when the two devices have really drifted apart.
-// Watchability comes first: keep a generous window before correcting, then
-// nudge gently. Only a real desync (stall, channel change) is worth a seek.
-// How many seconds of the next queued video to keep buffered. Buffering is
-// measured in media seconds rather than wall-clock time, so a slow link warms
-// the next item for as long as it takes without stealing the current one's
-// bandwidth. Ten seconds covers a channel change with time to spare.
-const PREFETCH_TARGET_SECONDS = 10;
-const PREFETCH_MIN_START_SECONDS = 4;
-
-function extractTweetIds(text) {
-  const ids = [];
-  for (const token of String(text || '').split(/[\s,，;；]+/)) {
-    const match = token.match(/\/status\/(\d{5,25})/) || token.match(/^(\d{5,25})$/);
-    if (match?.[1]) ids.push(match[1]);
-  }
-  return [...new Set(ids)].slice(0, MAX_FEED_BATCH);
-}
 
 function Brand({ compact = false, onNavigate }) {
   return (
@@ -1172,28 +1041,19 @@ function Room({ roomId, account, onLogout }) {
   const [chatInput, setChatInput] = useState('');
   const [envelopes, setEnvelopes] = useState([]);
 
-  const [currentItem, setCurrentItem] = useState(null);
-  const [playback, setPlayback] = useState(null);
   const [variantIndex, setVariantIndex] = useState(0);
   // Mobile browsers block unmuted autoplay until the page has been touched.
   // We fall back to muted playback (picture immediately) and show a button
   // that turns sound on with the first real tap.
-  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
-  const [soundPrompt, setSoundPrompt] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [mediaError, setMediaError] = useState('');
   const [mediaRetry, setMediaRetry] = useState(0);
-  const [videoAspect, setVideoAspect] = useState(16 / 9);
   const [positionMs, setPositionMs] = useState(0);
   const [duration, setDuration] = useState(0);
   // End (seconds) of the buffered range that covers the playhead, shown behind
   // the seek track so the viewer can see where a drag will land instantly.
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [buffering, setBuffering] = useState(false);
   // Loading covers the gap before the browser has buffered enough to start a
   // new source; buffering covers a stall after playback began. Both share the
   // same overlay so a slow link never looks like a frozen player.
-  const [loading, setLoading] = useState(false);
   const [debugVisible, setDebugVisible] = useState(
     () => new URLSearchParams(window.location.search).has('debug'),
   );
@@ -1229,9 +1089,9 @@ function Room({ roomId, account, onLogout }) {
   const autoRefillSupportedRef = useRef(true);
   const recommendScopeRef = useRef(`${user.id}:${roomId}`);
   const actionBusyRef = useRef(false);
-  const [controlsAwake, setControlsAwake] = useState(true);
-  const [queue, setQueue] = useState([]);
-  const [queueCursor, setQueueCursor] = useState(-1);
+  const { queue, queueCursor, queueRef, queueCursorRef,
+    autoFeedSuppressedItemRef, commitQueue: hookCommitQueue,
+    setQueueCursor, nextItem } = useQueue();
   const [queueManaging, setQueueManaging] = useState(false);
   const [sideTab, setSideTab] = useState('discover');
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -1294,53 +1154,27 @@ function Room({ roomId, account, onLogout }) {
   const videoRef = useRef(null);
   const playerRef = useRef(null);
   const currentItemRef = useRef(null);
-  const playbackRef = useRef(null);
   const offsetRef = useRef(0);
   const clockSamplesRef = useRef([]);
   const clockSampleAtRef = useRef(0);
   const clockPingRef = useRef(0);
   const clockTimersRef = useRef(new Set());
-  const correctionRef = useRef({});
-  const followPendingRef = useRef(false);
   const replayingRef = useRef(false);
-  const mediaProgressRef = useRef({ position: 0, at: 0 });
-  const [mediaSample, setMediaSample] = useState({ paused: true, seeking: false, advancing: false, drift: Infinity });
-  const [following, setFollowing] = useState(false);
-  const autoplayBlockedRef = useRef(false);
-  autoplayBlockedRef.current = autoplayBlocked;
   const clockRttRef = useRef(0);
-  const bufferingRef = useRef(false);
   const debugVisibleRef = useRef(debugVisible);
   debugVisibleRef.current = debugVisible;
-  const controlsTimerRef = useRef(0);
   const moreMenuRef = useRef(null);
   const seenRef = useRef(new Set());
   const sendChainRef = useRef(Promise.resolve());
-  const seekingRef = useRef(false);
-  const seekValueRef = useRef(0);
-  const seekCommittedRef = useRef({ value: null, at: 0 });
-  const seekInputRef = useRef(null);
-  const pointerActiveRef = useRef(false);
-  const seekFallbackTimerRef = useRef(null);
-  // While a finger is on the bar, throttle real media seeks to already-buffered
-  // positions so the picture tracks the thumb without a flood of network seeks.
-  const seekLiveRef = useRef({ at: 0, value: null });
-  // Snapshot of the playhead-carried buffered range end for the buffer overlay.
-  const bufferedRangeEndRef = useRef(0);
-  // Debounces the room playback broadcast after a commit so a fast key-repeat
-  // scrub coalesces into one PLAYBACK carrying the last landed position.
+  const seekRefs = createSeekRefs();
+  const { seekValueRef, seekCommittedRef, pointerActiveRef,
+    seekFallbackTimerRef, seekLiveRef, bufferedRangeEndRef, seekKeyDebounceRef } = seekRefs;
+  // Debounces the room playback broadcast so a fast key-repeat scrub coalesces
+  // into one PLAYBACK carrying the last landed position.
   const seekBroadcastTimerRef = useRef(null);
-  // Debounces the keyboard commit itself: a held arrow key steps onSeek many
-  // times, but the picture and the room only need the final landed position.
-  const seekKeyDebounceRef = useRef(null);
   // Our own latest playback anchor. A remote broadcast anchored clearly before
   // it (a pre-seek or pre-pause position) must not yank the picture backwards.
-  const localAnchorRef = useRef({ at: 0, anchorServerMs: 0 });
   // New items get a few seconds to settle before automatic repositioning.
-  const startGraceUntilRef = useRef(0);
-  const queueRef = useRef([]);
-  const queueCursorRef = useRef(-1);
-  const autoFeedSuppressedItemRef = useRef('');
   const initialQueueRoomRef = useRef('');
   const discoveryRequestsRef = useRef(new Set());
   const ignoredDiscoveryRef = useRef(new Set());
@@ -1358,8 +1192,6 @@ function Room({ roomId, account, onLogout }) {
   const roomClosedRef = useRef(false);
   const suppressClickRef = useRef(0);
   const roleRef = useRef(role);
-  const soundEnabledRef = useRef(false);
-  const userMutedRef = useRef(false);
   const chatListRef = useRef(null);
   const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
   const sessionIdRef = useRef(getOrCreate('wt:sessionId', () => randomId('s-')));
@@ -1376,11 +1208,115 @@ function Room({ roomId, account, onLogout }) {
   participantsRef.current = participants;
   const recoveryRef = useRef(null);
   const waitRef = useRef(null);
-  const futureStartRef = useRef(0);
   const completedAdvancesRef = useRef(new Set());
   const signalBusyRef = useRef(false);
   const statusSentRef = useRef({ at: 0, key: '' });
   const expectedSourceRef = useRef('');
+  // ── usePlaybackEngine — provides all playback state, refs, and player controls.
+  // Call after videoRef/playerRef/currentItemRef are declared.
+  const playbackEngine = usePlaybackEngine({ videoRef });
+  const {
+    playbackRef: hookPlaybackRef,
+    seekingRef: hookSeekingRef,
+    localAnchorRef: hookLocalAnchorRef,
+    startGraceUntilRef: hookStartGraceUntilRef,
+    correctionRef: hookCorrectionRef,
+    followPendingRef: hookFollowPendingRef,
+    mediaProgressRef: hookMediaProgressRef,
+    bufferingRef: hookBufferingRef,
+    autoplayBlockedRef: hookAutoplayBlockedRef,
+    controlsTimerRef: hookControlsTimerRef,
+    soundEnabledRef: hookSoundEnabledRef,
+    userMutedRef: hookUserMutedRef,
+    futureStartRef: hookFutureStartRef,
+    playback,
+    setPlayback,
+    autoplayBlocked,
+    isMuted,
+    soundPrompt,
+    controlsAwake,
+    following,
+    setFollowing,
+    mediaSample,
+    loading,
+    buffering,
+    mediaError,
+    setMediaError,
+    videoAspect,
+    setVideoAspect,
+    setLoading,
+    setBuffering,
+    setAutoplayBlocked,
+    setSoundPrompt,
+    setIsMuted,
+    sampleMedia,
+    playVideo,
+    wakeControls,
+    toggleControls,
+    prepareShowItem,
+    setupRetry,
+    isTouchUi,
+  } = playbackEngine;
+
+  // applyPlayback — delegates to the hook's applyPlayback with the App-level deps
+  // closed over so every call site in App.jsx can just call applyPlayback(...).
+  function applyPlayback(...args) {
+    return playbackEngine.applyPlayback(...args, {
+      serverNow,
+      clockSampleAtRef,
+      setClockState,
+      currentItemRef,
+      localPlaybackEnabledRef,
+      soloRoomRef,
+      replayingRef,
+      roomClosedRef,
+      socketRef,
+    });
+  }
+
+  // resumeFromGesture — wrapper that the JSX onClick handlers use directly.
+  // Closes over App.jsx refs and calls playVideo with the local deps.
+  async function resumeFromGesture() {
+    if (Date.now() - suppressClickRef.current < 500) return;
+    const video = videoRef.current;
+    if (!video) return;
+    const wasMuted = video.muted;
+    const ok = await playVideo({ userGesture: true, localPlaybackEnabledRef, setStatusRef: setStatus });
+    if (!ok) return;
+    setStatus(wasMuted ? '声音已开启' : isSoloRoom ? '已开始播放' : '已开始播放，正在同步');
+    if (playbackRef.current?.paused) broadcastPlayback({ paused: false });
+  }
+
+  // Follow the room's playback position: ping clock, then apply current state.
+  async function followRoom() {
+    if (following || seekingRef.current) return;
+    setFollowing(true);
+    const item = currentItemRef.current;
+    try {
+      const fresh = await pingClock();
+      if (!fresh || item !== currentItemRef.current) { setStatus('暂时无法校准时钟，请稍后重试'); return; }
+      followPendingRef.current = true;
+      const applied = applyPlayback(playbackRef.current, { force: true });
+      setStatus(applied ? '已跟上房间进度' : '等待媒体就绪后自动跟进');
+    } finally { setFollowing(false); }
+  }
+
+  // App.jsx aliases — points to the same ref objects the hook manages.
+  // This lets every call site use the same names App.jsx has always used
+  // (correctionRef, seekingRef, etc.) without having to import the hook.
+  const correctionRef = hookCorrectionRef;
+  const followPendingRef = hookFollowPendingRef;
+  const mediaProgressRef = hookMediaProgressRef;
+  const bufferingRef = hookBufferingRef;
+  const controlsTimerRef = hookControlsTimerRef;
+  const seekingRef = hookSeekingRef;
+  const localAnchorRef = hookLocalAnchorRef;
+  const startGraceUntilRef = hookStartGraceUntilRef;
+  const soundEnabledRef = hookSoundEnabledRef;
+  const autoplayBlockedRef = hookAutoplayBlockedRef;
+  const futureStartRef = hookFutureStartRef;
+  const playbackRef = hookPlaybackRef;
+
   const [, setPeerStatusTick] = useState(0);
 
   useEffect(() => {
@@ -1732,39 +1668,7 @@ function Room({ roomId, account, onLogout }) {
   // Phones get a picture-first player: the transport fades out after a couple
   // of seconds of inactivity and any tap on the picture brings it back.
   // Fullscreen is different: the transport stays on screen until the picture
-  // is tapped, so it never disappears while the user is reaching for a button.
-  // A desktop pointer keeps the inline controls visible, because hover gives
-  // no signal that the user is done with them.
-  const isTouchUi = typeof window !== 'undefined'
-    && (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth <= 600);
 
-  const wakeControls = useCallback(() => {
-    setControlsAwake(true);
-    window.clearTimeout(controlsTimerRef.current);
-    // Fullscreen keeps the transport on screen until the picture is tapped;
-    // only the inline player uses the timed fade.
-    if (!isTouchUi || isFullscreen || theater) return;
-    controlsTimerRef.current = window.setTimeout(() => {
-      if (playbackRef.current?.paused === false) setControlsAwake(false);
-    }, 2500);
-  }, [isTouchUi, isFullscreen, theater]);
-
-  const toggleControls = useCallback(() => {
-    window.clearTimeout(controlsTimerRef.current);
-    setControlsAwake((awake) => !awake);
-  }, []);
-
-  useEffect(() => {
-    window.clearTimeout(controlsTimerRef.current);
-    if (playback?.paused !== false || moreOpen || bulkOpen) {
-      setControlsAwake(true);
-      return undefined;
-    }
-    wakeControls();
-    return () => window.clearTimeout(controlsTimerRef.current);
-  }, [playback?.paused, playback?.itemId, moreOpen, bulkOpen, isFullscreen, theater, wakeControls]);
-
-  useEffect(() => () => window.clearTimeout(controlsTimerRef.current), []);
 
   useEffect(() => {
     if (!moreOpen) return undefined;
@@ -1792,187 +1696,13 @@ function Room({ roomId, account, onLogout }) {
     return () => document.removeEventListener('keydown', closeOnEscape);
   }, [bulkOpen, drawerOpen]);
 
-  // Calls play() and, on mobile, degrades to muted autoplay when the browser
-  // refuses to start a video with sound without a user gesture. Muted playback
-  // still shows the picture; the player then asks for one tap to enable audio.
-  async function playVideo({ userGesture = false } = {}) {
-    if (!localPlaybackEnabledRef.current) return false;
-    const video = videoRef.current;
-    if (!video) return false;
-    // play() on an ended element restarts it at 0. Only a deliberate click may
-    // do that; background sync must leave the last frame on screen.
-    if (video.ended && !userGesture) return false;
-    if (userGesture) {
-      video.muted = false;
-      soundEnabledRef.current = true;
-      userMutedRef.current = false;
-    } else if (soundEnabledRef.current && video.muted) {
-      video.muted = false;
-    }
-    try {
-      await video.play();
-      setIsMuted(video.muted);
-      if (video.muted) {
-        setAutoplayBlocked(false);
-        setSoundPrompt(!userMutedRef.current);
-        if (!userMutedRef.current) soundEnabledRef.current = false;
-      } else {
-        setAutoplayBlocked(false);
-        setSoundPrompt(false);
-        soundEnabledRef.current = true;
-      }
-      return true;
-    } catch (error) {
-      if (error?.name === 'AbortError') return false;
-      if (userGesture) {
-        setAutoplayBlocked(true);
-        setSoundPrompt(false);
-        setStatus('浏览器仍然阻止了播放，请再点一次画面');
-        return false;
-      }
-      if (error?.name === 'NotAllowedError' && !video.muted) {
-        try {
-          video.muted = true;
-          userMutedRef.current = false;
-          await video.play();
-          setIsMuted(true);
-          setAutoplayBlocked(false);
-          setSoundPrompt(true);
-          setStatus('已静音播放，点画面开启声音');
-          return true;
-        } catch (mutedError) {
-          if (mutedError?.name === 'AbortError') return false;
-          setAutoplayBlocked(true);
-          setSoundPrompt(false);
-          setStatus('浏览器阻止了自动播放，请点一下画面开始');
-          return false;
-        }
-      }
-      setStatus(`播放失败：${error?.message || '未知错误'}`);
-      return false;
-    }
-  }
-
-  // A tap/click on the video area. If the shared state says "playing", this
-  // only fixes local playback; the 1 Hz sync loop catches it up without
-  // yanking the other viewers back to this device's clock.
-  async function resumeFromGesture() {
-    if (Date.now() - suppressClickRef.current < 500) return;
-    const video = videoRef.current;
-    if (!video) return;
-    const wasMuted = video.muted;
-    const ok = await playVideo({ userGesture: true });
-    if (!ok) return;
-    setStatus(wasMuted ? '声音已开启' : isSoloRoom ? '已开始播放' : '已开始播放，正在同步');
-    if (playbackRef.current?.paused) {
-      broadcastPlayback({ paused: false });
-    }
-  }
-
-  function sampleMedia() {
-    const video = videoRef.current;
-    if (!video) return;
-    const now = Date.now();
-    const previous = mediaProgressRef.current;
-    const advancing = !video.paused && !video.seeking && video.currentTime > previous.position + 0.01;
-    mediaProgressRef.current = { position: video.currentTime, at: advancing && Math.abs(video.currentTime - previous.position) < 2 ? now : previous.at };
-    setMediaSample({ paused: video.paused, seeking: video.seeking,
-      advancing: !video.paused && now - mediaProgressRef.current.at < 2500 && document.visibilityState === 'visible',
-      drift: playbackRef.current ? roomPositionMs(playbackRef.current, serverNow()) / 1000 - video.currentTime : Infinity });
-  }
-
-  function applyPlayback(next, { sampled = false, force = false } = {}) {
-    if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
-    if (soloRoomRef.current) {
-      const video = videoRef.current;
-      if (!video || !next || video.dataset.itemId !== next.itemId) return false;
-      // Local transport still starts newly mounted media; no room clock or seek.
-      if (next.paused) { if (!video.paused) video.pause(); }
-      else if (video.paused && !video.ended && !autoplayBlockedRef.current) void playVideo();
-      return true;
-    }
-    const video = videoRef.current;
-    if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
-    // A late event from the previous <video> element can still arrive while the
-    // new source is loading; never apply the new item's timeline to it.
-    if (video.dataset.itemId !== next.itemId) return false;
-    if (!next.paused && next.anchorServerMs > serverNow()) {
-      video.pause();
-      clearTimeout(futureStartRef.current);
-      futureStartRef.current = setTimeout(() => {
-        if (playbackRef.current === next && !roomClosedRef.current) applyPlayback(next);
-      }, Math.min(2000, Math.max(0, next.anchorServerMs - serverNow())));
-      return false;
-    }
-    if (next.paused && !video.paused) video.pause();
-    const now = Date.now();
-    const fresh = clockIsFresh(clockSampleAtRef.current, now) && socketRef.current?.connected;
-    if (!fresh) setClockState('stale');
-    const decision = playbackCorrection({ playback: next, now: serverNow(), currentTime: video.currentTime,
-      duration: video.duration, ready: video.readyState >= (next.paused ? 1 : 3),
-      blocked: seekingRef.current || video.seeking || bufferingRef.current,
-      clockFresh: fresh, sampled, force: force || followPendingRef.current,
-      ended: video.ended, graceUntil: startGraceUntilRef.current }, correctionRef.current);
-    correctionRef.current = decision.state;
-    try {
-      video.playbackRate = decision.rate;
-      if (decision.action === 'seek') video.currentTime = decision.target;
-      if (decision.action === 'seek' || Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000) followPendingRef.current = false;
-    } catch { /* Retry against the latest timeline on the next ready event/tick. */ }
-    if (next.paused) {
-      setAutoplayBlocked(false);
-      setSoundPrompt(false);
-    } else if (video.paused && !video.ended && !autoplayBlockedRef.current && !seekingRef.current) {
-      void playVideo();
-    }
-    if (debugVisibleRef.current) {
-      let buffered = 0;
-      try {
-        for (let i = 0; i < video.buffered.length; i++) {
-          if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) buffered = video.buffered.end(i) - video.currentTime;
-        }
-      } catch { /* Source may have changed. */ }
-      setDebugStats({ drift: decision.delta, target: decision.target, current: video.currentTime,
-        buffered, readyState: video.readyState, rate: video.playbackRate,
-        rtt: clockRttRef.current, buffering: bufferingRef.current });
-    }
-    sampleMedia();
-    return decision.action === 'seek' || (fresh && Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000);
-  }
-
-  async function followRoom() {
-    if (following || seekingRef.current) return;
-    setFollowing(true);
-    const item = currentItemRef.current;
-    try {
-      const fresh = await pingClock();
-      if (!fresh || item !== currentItemRef.current) { setStatus('暂时无法校准时钟，请稍后重试'); return; }
-      followPendingRef.current = true;
-      const applied = applyPlayback(playbackRef.current, { force: true });
-      setStatus(applied ? '已跟上房间进度' : '等待媒体就绪后自动跟进');
-    } finally { setFollowing(false); }
-  }
 
   function commitQueue(items) {
-    queueRef.current = items;
-    setQueue(items);
+    // Commits queue to state. queueRef is updated by useLayoutEffect in useQueue.
+    hookCommitQueue(items);
   }
 
-  function clearSeekTimers() {
-    if (seekFallbackTimerRef.current) {
-      clearTimeout(seekFallbackTimerRef.current);
-      seekFallbackTimerRef.current = null;
-    }
-    if (seekKeyDebounceRef.current) {
-      clearTimeout(seekKeyDebounceRef.current);
-      seekKeyDebounceRef.current = null;
-    }
-    if (seekBroadcastTimerRef.current) {
-      clearTimeout(seekBroadcastTimerRef.current);
-      seekBroadcastTimerRef.current = null;
-    }
-  }
-
+  
   function openSideTab(next) {
     if (next === sideTab) setDrawerOpen(open => !open);
     else {
@@ -1987,21 +1717,26 @@ function Room({ roomId, account, onLogout }) {
     return 0;
   }
 
+  const [currentItem, setCurrentItem] = useState(null);
+
   function showItem(items, index, options = {}) {
     clearTimeout(futureStartRef.current);
     expectedSourceRef.current = "";
     correctionRef.current = {};
     followPendingRef.current = false;
     seekCommittedRef.current = { value: null, at: 0 };
+    seekValueRef.current = 0;
     mediaProgressRef.current = { position: 0, at: 0 };
     ({ items, index } = selectQueueItem(items, index, currentItemRef.current?.id));
     const item = items[index];
     if (!item) return;
-    clearSeekTimers();
+    // Clear all seek timers (hook's two + the room broadcast coalescer).
+    if (seekFallbackTimerRef.current) { clearTimeout(seekFallbackTimerRef.current); seekFallbackTimerRef.current = null; }
+    if (seekKeyDebounceRef.current) { clearTimeout(seekKeyDebounceRef.current); seekKeyDebounceRef.current = null; }
+    if (seekBroadcastTimerRef.current) { clearTimeout(seekBroadcastTimerRef.current); seekBroadcastTimerRef.current = null; }
     seekingRef.current = false;
     pointerActiveRef.current = false;
     commitQueue(items);
-    queueCursorRef.current = index;
     setQueueCursor(index);
     currentItemRef.current = item;
     setCurrentItem(item);
@@ -2086,32 +1821,6 @@ function Room({ roomId, account, onLogout }) {
       recommendQuickRef.current = null;
       setExploreNextBusy(false);
     }
-  }
-
-  // Recommendation results go through the same item sanitizer as feed/search
-  // results. The source tag is only a short label; never trust it as markup.
-  function sanitizeRecommendationItems(list, limit) {
-    const seen = new Set();
-    const out = [];
-    for (const raw of Array.isArray(list) ? list : []) {
-      const item = sanitizeItem(raw);
-      if (!item || seen.has(item.id)) continue;
-      const kind = ['interest', 'related', 'explore'].includes(raw?.recommendSource?.kind)
-        ? raw.recommendSource.kind
-        : '';
-      if (kind) {
-        item.recommendSource = {
-          kind,
-          topic: String(raw.recommendSource.topic || '')
-            .replace(/[\u0000-\u001f\u007f]/g, ' ')
-            .slice(0, 40),
-        };
-      }
-      seen.add(item.id);
-      out.push(item);
-      if (out.length >= limit) break;
-    }
-    return out;
   }
 
   function recommendationRequestFields(seed) {
@@ -3250,7 +2959,7 @@ function Room({ roomId, account, onLogout }) {
 
   async function handleEnvelope(envelope) {
     if (!envelope || !cipherRef.current) return;
-    const dedupeKey = `${envelope.senderId}:${envelope.clientSeq}`;
+    const dedupeKey = String(envelope.senderId) + ":" + String(envelope.clientSeq);
     if (seenRef.current.has(dedupeKey)) return;
     seenRef.current.add(dedupeKey);
 
@@ -3266,329 +2975,33 @@ function Room({ roomId, account, onLogout }) {
       if (envelope.senderId === clientIdRef.current && !replayingRef.current) return;
       if (!replayingRef.current && (completedAdvancesRef.current.has(event.advanceId) || waitRef.current?.advanceId !== event.advanceId)) return;
     }
-    if (eventFields(event, currentItemRef.current?.id || '').length) {
-      intentClockRef.current.observe(event.version);
-    }
-    if (!acceptIntent(roomSyncRef.current, event, { local: envelope.senderId === clientIdRef.current, currentItemId: currentItemRef.current?.id || '' })) return;
+    if (eventFields(event, currentItemRef.current?.id || "").length) intentClockRef.current.observe(event.version);
+    if (!acceptIntent(roomSyncRef.current, event, { local: envelope.senderId === clientIdRef.current, currentItemId: currentItemRef.current?.id || "" })) return;
     if (event.type === MSG.PLAYBACK && event.advanceId) {
       completedAdvancesRef.current.add(event.advanceId);
       if (completedAdvancesRef.current.size > 100) completedAdvancesRef.current.delete(completedAdvancesRef.current.values().next().value);
     }
-    if (eventFields(event, currentItemRef.current?.id || '').some(field => field !== 'queue') && envelope.senderId !== clientIdRef.current) waitRef.current = event.advance || null;
-    if (event.type === MSG.SEEN_STATE) {
-      const senderUserId = String(event.userId || '');
-      if (!senderUserId || !/^[A-Za-z0-9_-]{1,80}$/.test(senderUserId)) return;
-      if (envelope.senderId === clientIdRef.current) return;
-      const bloom = BloomFilter.fromBase64(String(event.bloom || ''));
-      if (bloom) peerSeenRef.current.set(envelope.senderId, bloom);
-      return;
-    }
+    if (eventFields(event, currentItemRef.current?.id || "").some(f => f !== "queue") && envelope.senderId !== clientIdRef.current) waitRef.current = event.advance || null;
 
-    // Queueing an item is not watching it; notePlaybackProgress() records the
-    // seen keys once the item has actually played for a second.
-
-    if (event.type === MSG.CHAT) {
-      const text = String(event.text || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 500);
-      if (!text) return;
-      setChat((previous) => [
-        ...previous.slice(-199),
-        { key: dedupeKey, senderId: envelope.senderId, text, at: envelope.serverTime },
-      ]);
-      return;
-    }
-
-    if (event.type === MSG.ITEM) {
-      const item = sanitizeItem(event.item);
-      if (!item) {
-        setStatus('电脑端返回了无效的视频源');
-        return;
-      }
-      const mode = event.mode === 'append' ? 'append' : 'play';
-      const items = mergeQueue(queueRef.current, [item]);
-      const index = items.findIndex((entry) => entry.id === item.id);
-      const shouldSelect = mode === 'play' || queueCursorRef.current < 0;
-      if (shouldSelect) {
-        showItem(items, index, {
-          paused: true,
-          anchorServerMs: envelope.serverTime,
-          updatedBy: envelope.senderId,
-        });
-        setStatus(`已载入 @${item.handle || 'unknown'} 的视频`);
-      } else {
-        commitQueue(items);
-        setStatus(`已加入队列：@${item.handle || 'unknown'}（共 ${items.length} 条）`);
-      }
-      return;
-    }
-
-    if (event.type === MSG.QUEUE_ADD) {
-      const incoming = sanitizeItems(event.items);
-      if (!incoming.length) return;
-      const afterItemId = typeof event.afterItemId === 'string' ? event.afterItemId : '';
-      const items = afterItemId
-        ? insertQueue(queueRef.current, incoming, afterItemId).items
-        : mergeQueue(queueRef.current, incoming);
-      let index = queueCursorRef.current;
-      if (index < 0) index = 0;
-      if (typeof event.selectItemId === 'string') {
-        const found = items.findIndex((entry) => entry.id === event.selectItemId);
-        if (found >= 0) index = found;
-      }
-      if (index !== queueCursorRef.current) {
-        showItem(items, index, {
-          paused: true,
-          anchorServerMs: envelope.serverTime,
-          updatedBy: envelope.senderId,
-        });
-      } else {
-        commitQueue(items);
-      }
-      return;
-    }
-
-    // Favorites can replace the whole queue in one encrypted event. Every
-    // client applies the same list and starts on the same entry, paused, so a
-    // shared room stays in step.
-    if (event.type === MSG.QUEUE_SET) {
-      const incoming = sanitizeItems(event.items, MAX_QUEUE_ITEMS);
-      if (!incoming.length) return;
-      const selectItemId = typeof event.selectItemId === 'string' ? event.selectItemId : '';
-      let index = incoming.findIndex((item) => item.id === selectItemId);
-      if (index < 0) index = 0;
-      autoFeedSuppressedItemRef.current = '';
-      showItem(incoming, index, {
-        paused: true,
-        anchorServerMs: envelope.serverTime,
-        updatedBy: envelope.senderId,
-      });
-      setStatus(`收藏已载入队列：${incoming.length} 条`);
-      return;
-    }
-
-    if (event.type === MSG.SEARCH_REQUEST) {
-      if (event.requestId) discoveryRequestsRef.current.add(event.requestId);
-      return;
-    }
-
-    if (event.type === MSG.QUEUE_EDIT) {
-      const currentId = currentItemRef.current?.id || '';
-      const result = editQueue(queueRef.current, currentId, event);
-      if (event.action === 'clear-pending') {
-        for (const id of discoveryRequestsRef.current) ignoredDiscoveryRef.current.add(id);
-        discoveryRequestsRef.current.clear();
-        clearSearchPending();
-        setRequestFeedback(null);
-      }
-      autoFeedSuppressedItemRef.current = currentId;
-      if (!result.items.length) {
-        videoRef.current?.pause();
-        commitQueue([]);
-        queueCursorRef.current = -1;
-        setQueueCursor(-1);
-        currentItemRef.current = null;
-        setCurrentItem(null);
-        playbackRef.current = null;
-        setPlayback(null);
-        setPositionMs(0);
-        setDuration(0);
-      } else if (result.items[result.index]?.id !== currentId) {
-        showItem(result.items, result.index, {
-          paused: Boolean(playbackRef.current?.paused),
-          anchorServerMs: envelope.serverTime,
-          updatedBy: envelope.senderId,
-        });
-      } else {
-        commitQueue(result.items);
-        queueCursorRef.current = result.index;
-        setQueueCursor(result.index);
-      }
-      setStatus(isSoloRoom ? '队列已更新' : '队列已更新，已同步到所有设备');
-      return;
-    }
-
-    if (event.type === MSG.QUEUE_NEXT) {
-      const items = queueRef.current;
-      const index = queueCursorRef.current;
-      const current = items[index];
-      if (!current || (event.fromItemId && event.fromItemId !== current.id)) return;
-      const target = items[index + 1];
-      if (!target || (event.toItemId && event.toItemId !== target.id)) return;
-      showItem(items, index + 1, {
-        paused: Boolean(event.paused),
-        anchorServerMs: envelope.serverTime,
-        updatedBy: envelope.senderId,
-      });
-      return;
-    }
-
-    if (event.type === MSG.QUEUE_PREV) {
-      const items = queueRef.current;
-      const index = queueCursorRef.current;
-      const current = items[index];
-      if (!current || index <= 0 || (event.fromItemId && event.fromItemId !== current.id)) return;
-      const target = items[index - 1];
-      if (!target || (event.toItemId && event.toItemId !== target.id)) return;
-      showItem(items, index - 1, {
-        paused: Boolean(event.paused),
-        anchorServerMs: envelope.serverTime,
-        updatedBy: envelope.senderId,
-      });
-      return;
-    }
-
-    if (event.type === MSG.QUEUE_JUMP) {
-      const items = queueRef.current;
-      const index = Number(event.index);
-      const move = event.moveToFront === true && typeof event.toItemId === 'string';
-      if (!move && (!Number.isInteger(index) || index < 0 || index >= items.length)) return;
-      if (move && event.toItemId === event.fromItemId) return;
-      const targetIndex = move
-        ? items.findIndex(entry => entry.id === event.toItemId)
-        : index;
-      if (targetIndex < 0) return;
-      if (event.toItemId && items[targetIndex].id !== event.toItemId) return;
-      if (event.fromItemId && items[queueCursorRef.current]?.id !== event.fromItemId) return;
-      // New senders ask every client to move the picked item to the front
-      // before selecting it. Older senders keep the plain index jump.
-      const next = move ? moveToFront(items, event.toItemId) : items;
-      const nextIndex = move
-        ? next.findIndex(entry => entry.id === event.toItemId)
-        : targetIndex;
-      showItem(next, nextIndex, {
-        paused: Boolean(event.paused),
-        anchorServerMs: envelope.serverTime,
-        updatedBy: envelope.senderId,
-      });
-      return;
-    }
-
-    if (event.type === MSG.RECOMMEND_REQUEST) {
-      handleRecommendRequestEvent(event);
-      return;
-    }
-
-    if (event.type === MSG.RECOMMEND_ITEMS) {
-      handleRecommendItemsEvent(event);
-      return;
-    }
-
-    if (event.type === MSG.RECOMMEND_ACTION) {
-      handleRecommendActionEvent(event, envelope);
-      return;
-    }
-
-    if (event.type === MSG.RECOMMEND_SETTINGS) {
-      handleRecommendSettingsEvent(event);
-      return;
-    }
-
-    if (event.type === MSG.SEARCH_ITEMS) {
-      discoveryRequestsRef.current.delete(event.requestId);
-      if (ignoredDiscoveryRef.current.has(event.requestId)) return;
-      const isOwnRequest = !event.requestId
-        || event.requestId === searchRequestIdRef.current;
-      if (isOwnRequest) { clearSearchPending(); setRequestFeedback(null); }
-      const incoming = sanitizeItems(event.items);
-      const query = String(event.query || '').slice(0, MAX_SEARCH_QUERY);
-      if (!incoming.length) {
-        if (!isOwnRequest) return;
-        const rawCount = Number(event.rawCount);
-        setRequestFeedback({ message: `“${query}”这批没有新视频，可换关键词或重试`, retry: true });
-        setStatus(rawCount === 0
-          ? `没有搜到“${query}”的视频。换个关键词，或确认 x.com 已登录`
-          : `“${query}”这批没有新视频，已过滤本房间出现过的内容；可换个关键词再试`);
-        return;
-      }
-      const currentId = currentItemRef.current?.id || '';
-      const result = insertNext(queueRef.current, incoming, currentId);
-      autoFeedSuppressedItemRef.current = '';
-      if (!currentId && result.firstIndex >= 0) {
-        showItem(result.items, result.firstIndex, {
-          paused: false, anchorServerMs: envelope.serverTime, updatedBy: envelope.senderId,
-        });
-      } else {
-        commitQueue(result.items);
-        queueCursorRef.current = result.items.findIndex(item => item.id === currentId);
-        setQueueCursor(queueCursorRef.current);
-      }
-      setStatus(result.placed > 0
-        ? (currentId ? `已把 ${result.placed} 条“${query}”视频排到下一条，当前播放不变` : `已载入 ${result.placed} 条“${query}”视频`)
-        : '搜索结果没有可加入的条目，队列可能已满');
-      return;
-    }
-
-    if (event.type === MSG.PLAYBACK) {
-      if (!currentItemRef.current || event.itemId !== currentItemRef.current.id) return;
-      // Our own echo is not authoritative: while a finger is on the seek bar,
-      // an older broadcast can arrive after a newer local value and yank the
-      // slider backwards. Local state already reflects what we sent.
-      if (envelope.senderId === clientIdRef.current) return;
-      // While a finger is on the seek bar, the drag owns the position — never
-      // let a mid-drag broadcast yank the slider. But a remote play/pause made
-      // during the drag must not be discarded either: stash its state into the
-      // playback ref so the seek we broadcast on release inherits it instead of
-      // resurrecting the pre-drag paused flag and undoing the other viewer's
-      // action room-wide.
-      if (seekingRef.current) {
-        if (!playbackRef.current) return;
-        const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
-        playbackRef.current = {
-          ...playbackRef.current,
-          itemId: event.itemId,
-          generation: event.generation || roomSyncRef.current.generation,
-          paused: Boolean(event.paused),
-          anchorServerMs,
-          rate: Math.min(2, Math.max(0.5, Number(event.rate) || 1)),
-          updatedBy: event.updatedBy || envelope.senderId,
-        };
-        setPlayback(playbackRef.current);
-        return;
-      }
-      // Likewise, ignore remote playback anchored clearly before our own latest
-      // action (seek, pause, item change). This closes the race where the other
-      // device sends a pre-action position while ours is still in flight.
-      const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
-      const local = localAnchorRef.current;
-      if (Date.now() - local.at < 3000 && anchorServerMs < local.anchorServerMs - 1000) {
-        return;
-      }
-      const next = {
-        itemId: event.itemId,
-        generation: event.generation || roomSyncRef.current.generation,
-        positionMs: Math.max(0, Number(event.positionMs) || 0),
-        paused: Boolean(event.paused),
-        anchorServerMs,
-        rate: Math.min(2, Math.max(0.5, Number(event.rate) || 1)),
-        updatedBy: event.updatedBy || envelope.senderId,
-      };
-      // A pause broadcast delayed on the wire describes where playback was, not
-      // where it now is. Keep the pause but stay at the local frame instead of
-      // rewinding.
-      const video = videoRef.current;
-      const envelopeAge = serverNow() - (Number(envelope.serverTime) || serverNow());
-      if (next.paused && video && Number.isFinite(video.currentTime)
-        && envelopeAge > 2000 && video.currentTime > 0
-        && roomPositionMs(next, serverNow()) / 1000 < video.currentTime - 1.2) {
-        next.positionMs = Math.round(video.currentTime * 1000);
-        next.anchorServerMs = serverNow();
-      }
-      playbackRef.current = next;
-      setPlayback(next);
-      if (!replayingRef.current) applyPlayback(next, { force: event.seek === true });
-      return;
-    }
-
-    if (event.type === MSG.AGENT_ERROR) {
-      const requestId = String(event.requestId || '');
-      const isSearch = requestId && requestId === searchRequestIdRef.current;
-      if (!requestId || isSearch) {
-        setRequestFeedback({ message: `电脑端解析失败：${String(event.message || 'unknown').slice(0, 300)}`, retry: true });
-        clearSearchPending();
-      }
-      setStatus(`电脑端解析失败：${String(event.message || 'unknown').slice(0, 300)}`);
-    }
+    dispatchRoomEvent(envelope, event, {
+      MSG,
+      clientIdRef, seenRef, replayingRef,
+      intentClockRef, roomSyncRef, currentItemRef, seekingRef, playbackRef,
+      localAnchorRef, videoRef, roomPositionMs, serverNow, applyPlayback,
+      queueRef, queueCursorRef, autoFeedSuppressedItemRef,
+      showItem: (items, index, opts) => showItem(items, index, opts),
+      commitQueue: (items) => hookCommitQueue(items),
+      setQueueCursor: (v) => setQueueCursor(v),
+      setPlayback, setChat, setStatus,
+      setRequestFeedback, setPositionMs, setDuration,
+      clearSearchPending, discoveryRequestsRef, ignoredDiscoveryRef,
+      searchRequestIdRef,
+      handleRecommendRequestEvent, handleRecommendItemsEvent,
+      handleRecommendActionEvent, handleRecommendSettingsEvent,
+      eventFields, acceptIntent,
+      isSoloRoom,
+    });
   }
-
   function retryRoomConnection() {
     if (roomClosedRef.current) return;
     const socket = socketRef.current;
@@ -4316,135 +3729,43 @@ function Room({ roomId, account, onLogout }) {
     setOwnerToken('');
   }
 
-  // End of the buffered range that covers `position` (with a small margin), or
-  // 0 when the media has not buffered that far. Reading ranges here is cheap and
-  // not subject to the decode stalls a play()/seek would trigger.
-  function bufferedEndAt(position, video) {
-    const el = video || videoRef.current;
-    if (!el || !position || position <= 0) return 0;
-    try {
-      const ranges = el.buffered;
-      for (let i = 0; i < ranges.length; i += 1) {
-        if (ranges.start(i) <= position + 0.2 && ranges.end(i) >= position - 0.2) {
-          const end = ranges.end(i);
-          bufferedRangeEndRef.current = end;
-          return end;
-        }
-      }
-    } catch {
-      // The source may have been replaced mid-read.
-    }
-    return bufferedRangeEndRef.current;
-  }
-
   // Keep the buffer overlay in sync with how far ahead media is actually
   // loaded. Reads `video.buffered` cheaply and stores the playhead-carried end.
   function sampleBuffer() {
     const video = videoRef.current;
     if (!video) return;
-    const end = bufferedEndAt(video.currentTime, video);
+    const end = bufferedEndAt(video.currentTime);
     setBufferedEnd(end > 0 ? end : 0);
   }
 
+  // These are thin wrappers around the useSeek hook. The hook owns all mutable
+  // seek state (timers, pointer, drag position). The wrappers add the room-sync
+  // side-effects — setting seekingRef, correctionRef, and sendSeek — which are
+  // the only reasons these functions live in the Room component rather than in
+  // the hook itself.
   function beginSeek() {
-    pointerActiveRef.current = true;
+    hookBeginSeek();
     seekingRef.current = true;
-    seekValueRef.current = videoRef.current?.currentTime || 0;
-    bufferedEndAt(seekValueRef.current);
   }
-
   function onSeek(event) {
-    const value = Number(event.target.value);
-    if (!Number.isFinite(value)) return;
-    if (seekingRef.current && value === seekValueRef.current) return;
-    if (!seekingRef.current && value === seekCommittedRef.current.value && Date.now() - seekCommittedRef.current.at < 100) return;
-    seekingRef.current = true;
-    seekValueRef.current = value;
-    setPositionMs(value * 1000);
-
-    // Live seek: while a finger is on the bar, positions that are already
-    // buffered jump the picture immediately (throttled) instead of waiting for
-    // release. Unbuffered positions are still previewed only, so a fast scrub
-    // never floods the network with a seek far ahead of the buffer.
-    const el = videoRef.current;
-    const now = Date.now();
-    const buffered = bufferedEndAt(value, el);
-    const ready = (el?.readyState ?? 0) >= 2;
-    const fresh = ready && value > 0 && buffered > 0 && value <= buffered;
-    if (pointerActiveRef.current && fresh && (!el?.seeking)
-      && (now - seekLiveRef.current.at >= 140 || value < seekLiveRef.current.value - 2)) {
-      seekLiveRef.current = { at: now, value };
-      el.currentTime = value;
-      setPositionMs(value * 1000);
-    }
-
-    // Some mobile browsers fire only one change event on release, and some
-    // fire a trailing change after pointerup. Commit from a timer if no
-    // pointerup reaches us, so the shared position can never stay stale.
-    if (seekFallbackTimerRef.current) clearTimeout(seekFallbackTimerRef.current);
-    seekFallbackTimerRef.current = setTimeout(() => {
-      seekFallbackTimerRef.current = null;
-      if (!pointerActiveRef.current) endSeek();
-    }, 420);
+    const before = seekingRef.current;
+    hookOnSeek(event);
+    // seekingRef becomes true when onSeek modifies the drag value away from the
+    // last committed position (i.e. when the user is actively dragging the bar).
+    if (!before) seekingRef.current = true;
   }
-
-  // Keyboard commit is debounced so a held arrow key, which steps onSeek many
-  // times as it repeats, lands a single seek carrying the final position.
-  function commitSeekDebounced() {
-    if (seekKeyDebounceRef.current) clearTimeout(seekKeyDebounceRef.current);
-    seekKeyDebounceRef.current = setTimeout(() => {
-      seekKeyDebounceRef.current = null;
-      if (seekingRef.current) endSeek();
-    }, 150);
-  }
-
   function endSeek() {
     if (!seekingRef.current) return;
-    // Some mobile browsers only commit the range value on release. Read it
-    // back from the DOM so the final position can never fall back to the value
-    // from before the drag.
-    const inputValue = Number(seekInputRef.current?.value);
-    if (Number.isFinite(inputValue)) seekValueRef.current = inputValue;
-    const value = seekValueRef.current;
-    seekCommittedRef.current = { value, at: Date.now() };
+    hookEndSeek();
     seekingRef.current = false;
-    pointerActiveRef.current = false;
-    clearSeekTimers();
-    seekLiveRef.current.value = null;
-    try {
-      if (videoRef.current) videoRef.current.currentTime = value;
-      correctionRef.current = { lastSeekAt: serverNow() };
-    } catch {
-      // Metadata may not be ready yet.
-    }
-    setPositionMs(value * 1000);
-    sendSeek(value);
+    correctionRef.current = { lastSeekAt: serverNow() };
+    sendSeek(seekRef.seekValueRef.current);
   }
 
-  useEffect(() => {
-    function finishAnywhere() {
-      pointerActiveRef.current = false;
-      if (seekingRef.current) endSeek();
-    }
-    function releasePointer() {
-      pointerActiveRef.current = false;
-    }
-    window.addEventListener('pointerup', finishAnywhere);
-    window.addEventListener('touchend', finishAnywhere);
-    window.addEventListener('touchcancel', finishAnywhere);
-    window.addEventListener('blur', releasePointer);
-    return () => {
-      window.removeEventListener('pointerup', finishAnywhere);
-      window.removeEventListener('touchend', finishAnywhere);
-      window.removeEventListener('touchcancel', finishAnywhere);
-      window.removeEventListener('blur', releasePointer);
-      // A pending seek commit or playback broadcast must not touch a torn-down
-      // component. Guarded lest the timers fire after unmount.
-      if (seekFallbackTimerRef.current) { clearTimeout(seekFallbackTimerRef.current); seekFallbackTimerRef.current = null; }
-      if (seekKeyDebounceRef.current) { clearTimeout(seekKeyDebounceRef.current); seekKeyDebounceRef.current = null; }
-      if (seekBroadcastTimerRef.current) { clearTimeout(seekBroadcastTimerRef.current); seekBroadcastTimerRef.current = null; }
-    };
-  }, []);
+  // Hook instance — owns all seek refs, timers, and global pointer listeners.
+  const { beginSeek: hookBeginSeek, onSeek: hookOnSeek, endSeek: hookEndSeek,
+    commitSeekDebounced, clearSeekTimers, bufferedEndAt, seekInputRef } =
+    useSeek({ videoRef, seekRef: seekRefs });
 
   function onLoadedMetadata(event) {
     const video = videoRef.current;
@@ -4673,106 +3994,15 @@ function Room({ roomId, account, onLogout }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const nextItem = queueCursor >= 0 ? queue[queueCursor + 1] || null : queue[0] || null;
-  const nextVariant = nextItem?.variants?.length
-    ? nextItem.variants[qualityPref === 'data' ? nextItem.variants.length - 1 : 0]
-    : null;
-  const prefetchUrl = localPlaybackEnabled && joined ? nextVariant?.url || '' : '';
-  const prefetchRef = useRef(null);
+  const { prefetchRef, prefetchUrl } = usePrefetch({
+    nextItem,
+    qualityPref,
+    joined,
+    localEnabled: localPlaybackEnabled,
+    isSoloRoom,
+  });
 
-  // Warm the exact variant that showItem will use next. The scheduler watches
-  // media seconds, not a fixed timer: it reduces speculative loading whenever
-  // the visible video is still filling, stops once the next item has a useful head
-  // start, and does nothing on Save-Data or a slow mobile link. A solo room has
-  // one player, so it starts prefetching earlier and with a smaller head: the
-  // bytes are only for the local screen, not for a room of viewers sharing one
-  // connection budget.
-  useEffect(() => {
-    const video = prefetchRef.current;
-    if (!video || !prefetchUrl || !joined) return undefined;
-    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const effectiveType = String(connection?.effectiveType || '');
-    if (connection?.saveData || /(^|-)2g$/.test(effectiveType) || effectiveType === '3g') {
-      return undefined;
-    }
-    if (document.visibilityState !== 'visible') return undefined;
-
-    const minStartSeconds = isSoloRoom ? 1.5 : PREFETCH_MIN_START_SECONDS;
-    const headSeconds = isSoloRoom ? 2 : 8;
-
-    let cancelled = false;
-    let warming = false;
-    let pollTimer = 0;
-
-    function bufferedSeconds() {
-      try {
-        const ranges = video.buffered;
-        const end = ranges.length ? ranges.end(ranges.length - 1) : 0;
-        return video.duration && Number.isFinite(video.duration)
-          ? Math.min(end, video.duration)
-          : end;
-      } catch {
-        return 0;
-      }
-    }
-
-    function schedule(delay) {
-      window.clearTimeout(pollTimer);
-      pollTimer = window.setTimeout(tick, delay);
-    }
-
-    function tick() {
-      if (cancelled) return;
-      if (document.visibilityState !== 'visible') {
-        video.preload = 'metadata';
-        schedule(3000);
-        return;
-      }
-      if (bufferedSeconds() >= PREFETCH_TARGET_SECONDS) {
-        video.preload = 'metadata';
-        return;
-      }
-      const main = videoRef.current;
-      const mainStarved = !main
-        || main.paused
-        || main.currentTime < minStartSeconds
-        || bufferedAhead(main) < headSeconds
-        || main.readyState < 3
-        || main.seeking
-        || bufferingRef.current;
-      if (mainStarved) {
-        // Changing preload is a browser hint, not a guaranteed network pause.
-        // Keep src and buffered ranges: load() here would discard that work.
-        video.preload = 'metadata';
-        schedule(2500);
-        return;
-      }
-      video.preload = 'auto';
-      if (!warming) {
-        warming = true;
-        // Fetch without starting a second decoder. Attach src only after the
-        // visible player has enough buffered media to spare the connection.
-        video.src = prefetchUrl;
-        video.load();
-      }
-      schedule(800);
-    }
-
-    // Let the current item start cleanly before the first prefetch request.
-    const startTimer = window.setTimeout(tick, minStartSeconds * 1000);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(startTimer);
-      window.clearTimeout(pollTimer);
-      try {
-        video.removeAttribute('src');
-        video.load();
-      } catch {
-        // The element may already be detached.
-      }
-    };
-  }, [prefetchUrl, joined, queueCursor, localPlaybackEnabled, isSoloRoom]);
-
+  
   if (!roomKey && roomInfoState === 'loading') {
     return (
       <div className="gate">
