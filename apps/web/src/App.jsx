@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { roomConnection } from './transport.js';
 import {
   BloomFilter,
   MAX_FEED_BATCH,
@@ -14,7 +13,6 @@ import {
   PREFETCH_TARGET_SECONDS,
   mergeQueue,
   extractTweetIds,
-  sanitizeItems,
 } from './room/sanitize.js';
 import { usePrefetch } from './room/usePrefetch.js';
 import { useSeek, createSeekRefs } from './room/useSeek.js';
@@ -22,6 +20,7 @@ import { useQueue } from './room/useQueue.js';
 import { usePlaybackEngine } from './room/usePlaybackEngine.js';
 import { useRecommendation } from './room/useRecommendation.js';
 import { useDiscovery } from './room/useDiscovery.js';
+import { useRoomLifecycle } from './room/useRoomLifecycle.js';
 import { useAdminRoom } from './room/useAdminRoom.js';
 import { ROOM_MODE_LABEL } from './room/constants.js';
 import { createValueStore } from './room/position-store.js';
@@ -39,7 +38,7 @@ import { clearAccount, currentAccount, login, loginAdmin, saveAccount, verifyAcc
 import { Icon } from './icons.jsx';
 import { RoomDialog } from './RoomDialog.jsx';
 import { RecommendationPanel } from './RecommendationPanel.jsx';
-import { sendRoomEvent, queueAdmission, confirmationStillValid } from './interaction.js';
+import { queueAdmission, confirmationStillValid } from './interaction.js';
 import {
   cleanFavorites,
   favoriteIdSet,
@@ -73,7 +72,7 @@ import { autoFeedKey, editQueue, insertNext, moveToFront, selectQueueItem } from
 import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
 import { clockIsFresh, playbackCorrection, NOOP_DRIFT_MS, START_GRACE_MS } from './playback-sync.js';
-import { SYNC_PROTOCOL, RECOVERY_MS, READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, recoveryWins, freshStatus, eligiblePeers, readinessDecision, bufferedAhead, mediaReady, serialIngress } from './room-sync.js';
+import { READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, eligiblePeers } from './room-sync.js';
 import {
   peerPlaybackLabel,
   localPlaybackLabel,
@@ -702,7 +701,6 @@ function Room({ roomId, account, onLogout }) {
 
   const socketRef = useRef(null);
   const joinedRef = useRef(false);
-  const autoJoinKeyRef = useRef('');
   const membersMenuRef = useRef(null);
   const cipherRef = useRef(null);
   const videoRef = useRef(null);
@@ -719,7 +717,6 @@ function Room({ roomId, account, onLogout }) {
   debugVisibleRef.current = debugVisible;
   const moreMenuRef = useRef(null);
   const seenRef = useRef(new Set());
-  const sendChainRef = useRef(Promise.resolve());
   const seekRefs = createSeekRefs();
   const { seekValueRef, seekCommittedRef, pointerActiveRef,
     seekFallbackTimerRef, seekLiveRef, bufferedRangeEndRef, seekKeyDebounceRef } = seekRefs;
@@ -743,22 +740,22 @@ function Room({ roomId, account, onLogout }) {
   const chatListRef = useRef(null);
   const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
   const sessionIdRef = useRef(getOrCreate('wt:sessionId', () => randomId('s-')));
-  const clientSeqRef = useRef(Number(sessionStorage.getItem('wt:clientSeq') || 0));
 
   const roomSyncRef = useRef(createRoomState());
   const intentClockRef = useRef(null);
   if (!intentClockRef.current) intentClockRef.current = createIntentClock(`${clientIdRef.current}/${sessionIdRef.current}`);
-  const signalIngressRef = useRef(serialIngress());
   const peerStatusRef = useRef(new Map());
-  const signalSeenRef = useRef(new Map());
   const participantsRef = useRef(participants);
   participantsRef.current = participants;
   const recoveryRef = useRef(null);
   const waitRef = useRef(null);
   const completedAdvancesRef = useRef(new Set());
-  const signalBusyRef = useRef(false);
-  const statusSentRef = useRef({ at: 0, key: '' });
   const expectedSourceRef = useRef('');
+
+  // useRoomLifecycle is called further down: it needs the playback refs, which
+  // only exist after usePlaybackEngine. Hooks above it reach its send path
+  // through this ref, resolved when they actually send, not at render time.
+  const roomLifecycleRef = useRef(null);
 
   // ── useDiscovery — search requests, seen-set bookkeeping and the auto-feed gate.
   const {
@@ -782,7 +779,8 @@ function Room({ roomId, account, onLogout }) {
     searchTopic,
   } = useDiscovery({
     user, socketRef, cipherRef, roomClosedRef, agentConnectedRef,
-    sendEvent, setStatus, setSeenRevision,
+    sendEvent: (event, validate) => roomLifecycleRef.current.sendEvent(event, validate),
+    setStatus, setSeenRevision,
     queueRef, currentItemRef,
     userSeenRef, peerSeenRef, watchProgressRef,
   });
@@ -807,7 +805,9 @@ function Room({ roomId, account, onLogout }) {
     toggleAutoRefill,
   } = useRecommendation({
     user, roomId, clientIdRef, sideTab, drawerOpen,
-    sendEvent, stampIntent, setStatus, serverNow,
+    sendEvent: (event, validate) => roomLifecycleRef.current.sendEvent(event, validate),
+    stampIntent: event => roomLifecycleRef.current.stampIntent(event),
+    setStatus, serverNow,
     queueRef, queueCursorRef, currentItemRef,
     showItem, commitQueue, isSoloRoom, replayingRef,
     agentConnectedRef, searchPendingRef,
@@ -1302,6 +1302,39 @@ function Room({ roomId, account, onLogout }) {
     setPlayback(initial);
   }
 
+  // ── useRoomLifecycle — socket join/reconnect, intent stamping, the encrypted
+  // send path, signal recovery/status and the playback broadcasts. Declared
+  // after showItem so its deps can include the queue and playback refs.
+  const roomLifecycle = useRoomLifecycle({
+    name, roomId, account, roleRef,
+    keyReady, roomKey, joined, roomClosed,
+    cipherRef, socketRef, joinedRef, roomClosedRef, clientIdRef, sessionIdRef,
+    clockSampleAtRef, clockSamplesRef, clockPingRef, clockRttRef, replayingRef,
+    agentConnectedRef, presenceUsersRef, peerSeenRef, participantsRef,
+    peerStatusRef, completedAdvancesRef,
+    futureStartRef, waitRef, recoveryRef, roomSyncRef, intentClockRef, currentItemRef,
+    videoRef, playbackRef, localAnchorRef, seekBroadcastTimerRef,
+    soloRoomRef, localPlaybackEnabledRef, bufferingRef, autoplayBlockedRef, expectedSourceRef,
+    queueRef, queueCursorRef, setQueueCursor, commitQueue, showItem, setCurrentItem,
+    setPlayback, setPositionMs,
+    pingClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast, serverNow,
+    setStatus, setRoomState, setJoinConnecting, setClockState, setJoined,
+    setParticipants, setAgentConnected, setEnvelopes, setRoomClosed, setTheater,
+    setOwnerToken, setPeerStatusTick,
+  });
+  roomLifecycleRef.current = roomLifecycle;
+  const {
+    joinRoom,
+    retryRoomConnection,
+    stampIntent,
+    sendEvent,
+    broadcastPlayback,
+    sendSeek,
+    publishStatus,
+    tickCoordination,
+    handleRoomClosed,
+  } = roomLifecycle;
+
   useEffect(() => {
     if (!joined || roomClosed || !agentConnected || playback?.paused !== false
       || !autoRefillSupportedRef.current
@@ -1732,7 +1765,7 @@ function Room({ roomId, account, onLogout }) {
     if (eventFields(event, currentItemRef.current?.id || "").some(f => f !== "queue") && envelope.senderId !== clientIdRef.current) waitRef.current = event.advance || null;
 
     dispatchRoomEvent(envelope, event, {
-      MSG,
+      MSG, dedupeKey,
       clientIdRef, seenRef, replayingRef,
       intentClockRef, roomSyncRef, currentItemRef, seekingRef, playbackRef,
       localAnchorRef, videoRef, roomPositionMs, serverNow, applyPlayback,
@@ -1750,218 +1783,6 @@ function Room({ roomId, account, onLogout }) {
       isSoloRoom,
     });
   }
-  function retryRoomConnection() {
-    if (roomClosedRef.current) return;
-    const socket = socketRef.current;
-    if (socket?.active) {
-      setRoomState('reconnecting');
-      setJoinConnecting(true);
-      socket.connect?.();
-      pingClock();
-      return;
-    }
-    socketRef.current?.disconnect();
-    socketRef.current = null;
-    autoJoinKeyRef.current = '';
-    joinRoom();
-  }
-
-  function joinRoom() {
-    if (!cipherRef.current) {
-      setStatus('房间密钥尚未准备好');
-      return;
-    }
-    if (socketRef.current?.active) return;
-
-    socketRef.current?.disconnect();
-    const socket = roomConnection(SERVER_URL, {
-      transports: ['websocket'],
-      reconnection: true,
-    });
-    socketRef.current = socket;
-    clockSampleAtRef.current = 0;
-    clockSamplesRef.current = [];
-    clockPingRef.current += 1;
-    setJoinConnecting(true);
-    setRoomState('connecting');
-    setClockState('stale');
-    setStatus('正在连接服务器');
-
-    socket.on('connect', () => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      setRoomState(joinedRef.current ? 'restoring' : 'joining');
-      setStatus(joinedRef.current ? '正在恢复房间状态' : '正在加入房间');
-      socket.emit(
-        'room:join',
-        {
-          roomId,
-          clientId: clientIdRef.current,
-          sessionId: sessionIdRef.current,
-          name,
-          sessionToken: account.token,
-        },
-        (response) => {
-          if (socketRef.current !== socket || roomClosedRef.current) return;
-          if (!response?.ok) {
-            const messages = {
-              auth_required: '登录已失效，请重新登录',
-              room_private: '这是单人房间，只有创建者可以进入',
-              room_full: '房间已满',
-            };
-            setRoomState('error');
-            setStatus(`加入失败：${messages[response?.error] || response?.error || 'unknown'}`);
-            setJoinConnecting(false);
-            socket.disconnect();
-          }
-        },
-      );
-      pingClock();
-    });
-
-    const ingress = serialIngress();
-    socket.on('room:signal', envelope => {
-      void signalIngressRef.current(() => socketRef.current === socket && !roomClosedRef.current ? handleSignal(envelope) : undefined);
-    });
-    socket.on('room:snapshot', (snapshot) => {
-      void ingress(async () => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      socket.signalSupported = snapshot.signalSupported === true;
-      for (const signal of snapshot.signals || []) void signalIngressRef.current(() => handleSignal(signal));
-      const restoring = joinedRef.current;
-      setRoomState(restoring ? 'restoring' : 'joining');
-      setJoinConnecting(true);
-      setParticipants(snapshot.participants || []);
-      agentConnectedRef.current = Boolean(snapshot.agentConnected);
-      setAgentConnected(Boolean(snapshot.agentConnected));
-      setEnvelopes(snapshot.envelopes || []);
-      replayingRef.current = true;
-      const sorted = [...(snapshot.envelopes || [])].sort((a, b) => a.seq - b.seq);
-      try {
-      for (const envelope of sorted) {
-        if (socketRef.current !== socket || roomClosedRef.current) return;
-        await handleEnvelope(envelope);
-      }
-      } finally { replayingRef.current = false; }
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      await requestRecovery();
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      joinedRef.current = true;
-      setJoined(true);
-      setJoinConnecting(false);
-      setRoomState('connected');
-      clockSampleAtRef.current = 0;
-      setClockState('stale');
-      setStatus(
-        snapshot.agentConnected || roleRef.current === 'host'
-          ? '已加入房间'
-          : '已加入房间，等待电脑端上线',
-      );
-      pingClock();
-      applyPlayback(playbackRef.current);
-      scheduleSeenBroadcast(500);
-      }).catch(() => { replayingRef.current = false; setStatus('房间状态恢复失败，请重试连接'); });
-    });
-
-    socket.on('room:msg', (envelope) => {
-      void ingress(async () => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      setEnvelopes((previous) => [...previous.slice(-499), envelope]);
-      await handleEnvelope(envelope);
-      }).catch(() => setStatus('房间消息恢复失败'));
-    });
-
-    socket.on('presence:update', (nextParticipants) => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      const list = Array.isArray(nextParticipants) ? nextParticipants : [];
-      setParticipants(list);
-      const viewers = new Map();
-      for (const participant of list) {
-        if (participant.isComputer) continue;
-        viewers.set(participant.userId || participant.clientId, participant);
-      }
-      const userIds = new Set(viewers.keys());
-      const known = presenceUsersRef.current;
-      let changed = userIds.size !== known.size;
-      if (!changed) {
-        for (const id of userIds) {
-          if (!known.has(id)) { changed = true; break; }
-        }
-      }
-      presenceUsersRef.current = userIds;
-      const clientIds = new Set(list.map(participant => participant.clientId).filter(Boolean));
-      for (const id of [...peerSeenRef.current.keys()]) {
-        if (!clientIds.has(id)) peerSeenRef.current.delete(id);
-      }
-      if (changed) scheduleSeenBroadcast(700);
-    });
-
-    socket.on('agent:status', (nextStatus) => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      agentConnectedRef.current = Boolean(nextStatus?.connected);
-      setAgentConnected(Boolean(nextStatus?.connected));
-      const label = '电脑端';
-      setStatus(nextStatus?.connected ? `${label}已连接` : `${label}已断开`);
-    });
-
-    socket.on('room:reconnecting', () => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      setRoomState('reconnecting');
-      setClockState('stale');
-      setJoinConnecting(false);
-      setStatus('正在重连房间');
-    });
-
-    socket.on('room:recovered', () => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      setRoomState('connected');
-      setJoinConnecting(false);
-      clockSampleAtRef.current = 0;
-      setClockState('stale');
-      setStatus('房间连接已恢复');
-      void ingress(async () => { await requestRecovery(); pingClock(); applyPlayback(playbackRef.current); });
-    });
-
-    socket.on('room:closed', (payload) => {
-      if (socketRef.current !== socket) return;
-      handleRoomClosed(
-        payload?.reason === 'owner_closed'
-          ? '房间已被房主销毁'
-          : payload?.reason === 'idle_timeout'
-            ? '房间暂停或无人活动超过 30 分钟，已自动销毁'
-            : payload?.reason === 'expired_or_deleted' ? '房间已过期或被销毁' : '房间已结束',
-      );
-    });
-
-    socket.on('disconnect', () => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      setClockState('stale');
-      if (joinedRef.current && socket.active !== false) {
-        setRoomState('reconnecting');
-        setStatus('正在重连房间');
-      } else if (!joinedRef.current) {
-        setRoomState('error');
-        setStatus('与服务器断开');
-      }
-    });
-
-    socket.on('connect_error', (err) => {
-      if (socketRef.current !== socket || roomClosedRef.current) return;
-      setClockState('stale');
-      setRoomState(joinedRef.current ? 'reconnecting' : 'error');
-      setStatus(`连接失败：${err.message}`);
-    });
-  }
-
-  // Re-entering a room URL after reload is enough to reconnect. Private rooms
-  // only do this when the invitation supplied (or the user entered) a key.
-  useEffect(() => {
-    if (!keyReady || !roomKey || joined || roomClosed) return;
-    const marker = `${roomId}:${roomKey}`;
-    if (autoJoinKeyRef.current === marker) return;
-    autoJoinKeyRef.current = marker;
-    joinRoom();
-  }, [keyReady, roomKey, roomId, joined, roomClosed]);
-
   // Socket.IO reconnects transient failures itself. Nudge it on browser wake
   // and network restoration in case a suspended tab missed its reconnect timer.
   useEffect(() => {
@@ -2027,221 +1848,6 @@ function Room({ roomId, account, onLogout }) {
       release();
     };
   }, [joined, playback?.paused]);
-
-  function stampIntent(event) {
-    const fields = eventFields(event, currentItemRef.current?.id || '');
-    if (!fields.length || event.version) return event;
-    if (fields.some(field => field !== 'queue')) {
-      clearTimeout(futureStartRef.current);
-      waitRef.current = null;
-    }
-    const version = intentClockRef.current.next();
-    const generation = fields.includes('selection') ? generationOf(version) : roomSyncRef.current.generation;
-    const next = { ...event, version, generation };
-    acceptIntent(roomSyncRef.current, next, { local: true, currentItemId: currentItemRef.current?.id || '' });
-    return next;
-  }
-
-  async function sendSignal(event, slot) {
-    const socket = socketRef.current;
-    const cipher = cipherRef.current;
-    if (!socket?.connected || !socket.signalSupported || !cipher || roomClosedRef.current) return false;
-    try {
-      const payload = { ...event, protocol: SYNC_PROTOCOL };
-      // Base64 ciphertext + IV/AAD/envelope overhead must fit the 64KiB wire cap.
-      if (new TextEncoder().encode(JSON.stringify(payload)).length > 46000) return false;
-      const seq = ++clientSeqRef.current;
-      sessionStorage.setItem('wt:clientSeq', String(seq));
-      const envelope = await cipher.seal(clientIdRef.current, seq, payload, { channel: 'signal', slot, sessionId: sessionIdRef.current });
-      if (socket !== socketRef.current || roomClosedRef.current) return false;
-      return await new Promise(resolve => {
-        let finished = false;
-        const finish = ok => { if (finished) return; finished = true; clearTimeout(timer); resolve(ok); };
-        const timer = setTimeout(() => { socket.signalSupported = false; finish(false); }, 1800);
-        const result = socket.emit('room:signal', envelope, ack => {
-          if (!ack?.ok) socket.signalSupported = false;
-          finish(Boolean(ack?.ok));
-        });
-        if (result?.then) result.then(ack => { if (ack && !ack.ok) socket.signalSupported = false; finish(ack?.ok !== false); }, () => { socket.signalSupported = false; finish(false); });
-      });
-    } catch { return false; }
-  }
-
-  function recoveryBundle() {
-    return { items: queueRef.current, index: queueCursorRef.current,
-      playback: playbackRef.current && { ...playbackRef.current, generation: roomSyncRef.current.generation },
-      generation: roomSyncRef.current.generation, versions: { ...roomSyncRef.current.versions } };
-  }
-
-  async function requestRecovery() {
-    if (!socketRef.current?.signalSupported) return;
-    const pending = { requestId: randomId('sync-'), revision: roomSyncRef.current.revision, best: null };
-    recoveryRef.current = pending;
-    await sendSignal({ type: 'SYNC_REQUEST', requestId: pending.requestId, targetClient: clientIdRef.current, targetSession: sessionIdRef.current }, 'request');
-    await new Promise(resolve => setTimeout(resolve, RECOVERY_MS));
-    if (recoveryRef.current !== pending || roomClosedRef.current) return;
-    recoveryRef.current = null;
-    const state = pending.best;
-    if (state && recoveryWins(roomSyncRef.current, state, pending.revision, MAX_QUEUE_ITEMS)) {
-      const items = sanitizeItems(state.items, MAX_QUEUE_ITEMS);
-      if (items.length !== state.items.length) return;
-      if (state.playback && (typeof state.playback.paused !== 'boolean' || !Number.isFinite(state.playback.rate) || state.playback.rate < 0.5 || state.playback.rate > 2 || state.playback.positionMs < 0)) return;
-      Object.values(state.versions).forEach(v => intentClockRef.current.observe(v));
-      roomSyncRef.current.versions = state.versions;
-      roomSyncRef.current.generation = state.generation;
-      if (!state.playback) { commitQueue([]); queueCursorRef.current = -1; setQueueCursor(-1); currentItemRef.current = null; setCurrentItem(null); playbackRef.current = null; setPlayback(null); return; }
-      showItem(items, state.index, { paused: true, generation: state.generation });
-      playbackRef.current = state.playback;
-      setPlayback(state.playback);
-    } else if (!currentItemRef.current) setStatus('恢复窗口结束，房间播放状态未知');
-  }
-
-  async function handleSignal(envelope) {
-    if (!envelope || !cipherRef.current || envelope.expiresAt <= serverNow() || envelope.expiresAt > envelope.serverTime + 10000) return;
-    const key = `${envelope.senderId}/${envelope.sessionId}/${envelope.slot}`;
-    if ((signalSeenRef.current.get(key) || 0) >= envelope.clientSeq) return;
-    try {
-      const event = await cipherRef.current.open(envelope, { channel: 'signal' });
-      if (event.protocol !== SYNC_PROTOCOL || envelope.expiresAt <= serverNow()) return;
-      signalSeenRef.current.set(key, envelope.clientSeq);
-      if (signalSeenRef.current.size > 200) signalSeenRef.current.delete(signalSeenRef.current.keys().next().value);
-      if (event.type === 'STATUS' && envelope.slot === 'status') {
-        peerStatusRef.current.set(envelope.senderId, { status: event, serverTime: envelope.serverTime, expiresAt: envelope.expiresAt, sessionId: envelope.sessionId });
-        setPeerStatusTick(n => n + 1);
-      } else if (event.type === 'SYNC_REQUEST' && envelope.slot === 'request' && joinedRef.current && !replayingRef.current
-        && event.targetClient === envelope.senderId && event.targetSession === envelope.sessionId) {
-        const response = { type: 'SYNC_STATE', requestId: event.requestId, targetClient: event.targetClient, targetSession: event.targetSession, state: recoveryBundle() };
-        if (new TextEncoder().encode(JSON.stringify(response)).length > 46000) {
-          void sendSignal({ ...response, state: undefined, unavailable: 'too-large' }, 'response');
-        } else void sendSignal(response, 'response');
-      } else if (event.type === 'SYNC_STATE' && envelope.slot === 'response') {
-        const pending = recoveryRef.current;
-        if (!pending || event.requestId !== pending.requestId || event.targetClient !== clientIdRef.current || event.targetSession !== sessionIdRef.current) return;
-        if (recoveryWins(roomSyncRef.current, event.state, pending.revision, MAX_QUEUE_ITEMS)
-          && (!pending.best || recoveryWins({ ...roomSyncRef.current, versions: pending.best.versions }, event.state, pending.revision, MAX_QUEUE_ITEMS))) pending.best = event.state;
-      }
-    } catch { /* Ephemeral corruption must not poison durable replay. */ }
-  }
-
-  function publishStatus() {
-    if (soloRoomRef.current) return;
-    if (!joinedRef.current || replayingRef.current || signalBusyRef.current || !socketRef.current?.signalSupported || roomClosedRef.current) return;
-    const video = videoRef.current;
-    const state = roomSyncRef.current;
-    const now = serverNow();
-    const event = { type: 'STATUS', enabled: localPlaybackEnabledRef.current, visible: !document.hidden,
-      restored: !recoveryRef.current, generation: state.generation, itemId: currentItemRef.current?.id || '',
-      playbackVersion: state.versions.playback, positionMs: (video?.currentTime || 0) * 1000, sampleAt: now,
-      clockFresh: clockIsFresh(clockSampleAtRef.current, Date.now()), paused: video?.paused ?? true,
-      buffering: bufferingRef.current, gesture: autoplayBlockedRef.current, error: Boolean(video?.error),
-      bufferedAhead: video ? bufferedAhead(video) : 0,
-      ready: localPlaybackEnabledRef.current && !document.hidden && mediaReady(video, expectedSourceRef.current, autoplayBlockedRef.current, roomPositionMs(playbackRef.current, now) / 1000) };
-    const key = JSON.stringify({ ...event, positionMs: 0, sampleAt: 0, bufferedAhead: 0 });
-    const last = statusSentRef.current;
-    if (now - last.at < 500 || (key === last.key && now - last.at < 3000)) return;
-    statusSentRef.current = { at: now, key };
-    signalBusyRef.current = true;
-    void sendSignal(event, 'status').finally(() => { signalBusyRef.current = false; });
-  }
-
-  function tickCoordination() {
-    if (soloRoomRef.current) return;
-    const wait = waitRef.current;
-    if (!wait || roomClosedRef.current || !localPlaybackEnabledRef.current || document.hidden || replayingRef.current) return;
-    if (wait.generation !== roomSyncRef.current.generation) { waitRef.current = null; return; }
-    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
-    const expiredFallback = serverNow() >= wait.deadline + 5000
-      && wait.eligible.filter(key => participantsRef.current.some(p => `${p.clientId}/${p.sessionId}` === key)).sort()[0] === self;
-    if (expiredFallback || readinessDecision(wait, peerStatusRef.current, participantsRef.current, serverNow(), self)) {
-      waitRef.current = null;
-      completedAdvancesRef.current.add(wait.advanceId);
-      if (completedAdvancesRef.current.size > 100) completedAdvancesRef.current.delete(completedAdvancesRef.current.values().next().value);
-      broadcastPlayback({ paused: false, positionMs: 0, advanceId: wait.advanceId,
-        anchorServerMs: serverNow() + Math.min(1000, Math.max(250, clockRttRef.current * 2)) });
-    }
-  }
-
-  function sendEvent(event, validate = () => true) {
-    event = stampIntent(event);
-    const cipher = cipherRef.current;
-    const socket = socketRef.current;
-    const send = () => sendRoomEvent({
-      event, cipher, socket, validate,
-      isCurrent: () => socketRef.current === socket && cipherRef.current === cipher && !roomClosedRef.current,
-      seal: async () => {
-        clientSeqRef.current += 1;
-        sessionStorage.setItem('wt:clientSeq', String(clientSeqRef.current));
-        return cipher.seal(clientIdRef.current, clientSeqRef.current, event);
-      },
-    });
-    const result = sendChainRef.current.then(send, send).then(outcome => {
-      if (!outcome.ok) {
-        setStatus(outcome.message);
-        if (event.advance && waitRef.current?.advanceId === event.advance.advanceId) {
-          waitRef.current = null;
-          void requestRecovery();
-        }
-      }
-      return outcome;
-    });
-    sendChainRef.current = result;
-    return result;
-  }
-
-  function broadcastPlayback(patch = {}) {
-    const video = videoRef.current;
-    const current = playbackRef.current;
-    if (!current || !currentItemRef.current) return;
-    const intent = stampIntent({ type: MSG.PLAYBACK });
-    const next = {
-      ...current,
-      ...intent,
-      positionMs: Math.round(video && localPlaybackEnabledRef.current
-        ? video.currentTime * 1000 : roomPositionMs(current, serverNow())),
-      anchorServerMs: serverNow(),
-      updatedBy: clientIdRef.current,
-      ...patch,
-    };
-    playbackRef.current = next;
-    localAnchorRef.current = { at: Date.now(), anchorServerMs: next.anchorServerMs };
-    setPlayback(next);
-    applyPlayback(next);
-    sendEvent({ type: MSG.PLAYBACK, ...next });
-  }
-
-  function sendSeek(positionSeconds) {
-    const current = playbackRef.current;
-    if (!current) return;
-    const intent = stampIntent({ type: MSG.PLAYBACK });
-    const next = {
-      ...current,
-      ...intent,
-      positionMs: Math.round(Math.max(0, positionSeconds) * 1000),
-      anchorServerMs: serverNow(),
-      updatedBy: clientIdRef.current,
-    };
-    playbackRef.current = next;
-    localAnchorRef.current = { at: Date.now(), anchorServerMs: next.anchorServerMs };
-    setPlayback(next);
-    setPositionMs(next.positionMs);
-    // Reconcile the local video with the merged room state. A remote play/pause
-    // stashed mid-drag lives in `next`; it must drive this device too, not just
-    // survive in the broadcast. With drift ~0 after the explicit seek this is a
-    // no-op save for the pause/play itself.
-    applyPlayback(next);
-    // Coalesce the room broadcast: a fast scrub or key-repeat seeking lands
-    // locally each step, but the room needs one PLAYBACK carrying the last
-    // landed position rather than a flood of intermediate seeks.
-    if (seekBroadcastTimerRef.current) clearTimeout(seekBroadcastTimerRef.current);
-    seekBroadcastTimerRef.current = setTimeout(() => {
-      seekBroadcastTimerRef.current = null;
-      const latest = playbackRef.current;
-      if (!latest) return;
-      // An explicit seek is followed immediately by every viewer instead of
-      // waiting for the loose drift thresholds.
-      sendEvent({ type: MSG.PLAYBACK, ...latest, seek: true });
-    }, 220);
-  }
 
   async function togglePlay() {
     if (Date.now() - suppressClickRef.current < 500) return;
@@ -2440,41 +2046,6 @@ function Room({ roomId, account, onLogout }) {
     suppressClickRef.current = Date.now();
     if (isFullscreen || theater) toggleControls();
     else wakeControls();
-  }
-
-  function handleRoomClosed(message = '房间已结束') {
-    clearTimeout(futureStartRef.current);
-    waitRef.current = null;
-    recoveryRef.current = null;
-    if (roomClosedRef.current) return;
-    roomClosedRef.current = true;
-    joinedRef.current = false;
-    setRoomClosed(true);
-    setJoined(false);
-    setJoinConnecting(false);
-    setRoomState('closed');
-    setClockState('stale');
-    setStatus(message);
-    try {
-      socketRef.current?.disconnect();
-    } catch {
-      // Ignore.
-    }
-    const doc = document;
-    const active = doc.fullscreenElement || doc.webkitFullscreenElement;
-    if (active) {
-      const exit = doc.exitFullscreen || doc.webkitExitFullscreen;
-      try {
-        const result = exit?.call(doc);
-        if (result?.catch) result.catch(() => {});
-      } catch {
-        // Ignore; the fullscreenchange listener settles the state.
-      }
-    }
-    setTheater(false);
-    sessionStorage.removeItem(`wt:key:${roomId}`);
-    localStorage.removeItem(`wt:owner:${roomId}`);
-    setOwnerToken('');
   }
 
   // Keep the buffer overlay in sync with how far ahead media is actually

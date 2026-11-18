@@ -2,14 +2,14 @@
 
 ## 当前状态
 
-`App.jsx` 4063 行，31 个 `useEffect`，68 个顶层函数。已从 6266 行减少 2203 行，低于原定 ~4360 行的目标。
+`App.jsx` 3634 行，30 个 `useEffect`，55 个组件内顶层函数。已从 6266 行减少 2632 行，低于原定 ~4360 行的目标。
 
-已完成 Step 6 / 7 / 8 / 9 / 11：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，发现/搜索进 `room/useDiscovery.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`。
+已完成 Step 6 / 7 / 8 / 9 / 10 / 11：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，发现/搜索进 `room/useDiscovery.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`，房间生命周期进 `room/useRoomLifecycle.js`。
 
 剩余臃肿集中在两个维度：
 
 1. **JSX return**（~1055 行）：一个超长 return，40+ 个条件分支，渲染全部 UI panel（Step 12）
-2. **房间生命周期**（~420 行）：socket 加入与重连、`sendEvent` / `stampIntent` / signal 处理仍散在组件里（Step 10）
+2. **status 提示**（~90 行）：`setStatus` 散落各处，自动消失与去重逻辑还没收口（Step 13）
 
 ---
 
@@ -105,9 +105,9 @@
 
 ---
 
-### Step 10：`useRoomLifecycle.js`
+### Step 10：`useRoomLifecycle.js`（已完成，559 行）
 
-**大小**：~420 行
+**大小**：~420 行（实际 559 行）
 
 **负责**：
 - Room 连接 refs：`roomClosedRef`、`joinConnectingRef`、`initialQueueRoomRef`、`discoveryRequestsRef`、`ignoredDiscoveryRef`
@@ -124,6 +124,8 @@
 **App.jsx 保留**：socket 初始创建（`roomConnection()`）已在组件外部；JSX 状态无关部分；handlers 中的 room sync refs（`roomSyncRef`、`intentClockRef`）
 
 **提取难点**：`sendEvent` 返回 Promise，多处调用方需要 `await` 结果。需要暴露一个 `sendEvent` 函数引用。
+
+**完成情况**：hook 返回 `joinRoom` / `retryRoomConnection` / `stampIntent` / `sendEvent` / `broadcastPlayback` / `sendSeek` / `publishStatus` / `tickCoordination` / `handleRoomClosed`；`sendSignal` / `recoveryBundle` / `requestRecovery` / `handleSignal` 为内部函数。自动加入 effect、`sendChainRef`、`signalIngressRef`、`statusSentRef`、`clientSeqRef` 等连接相关 refs 一并移入。`useDiscovery` / `useRecommendation` 比本 hook 先调用，它们的 `sendEvent` / `stampIntent` 通过 `roomLifecycleRef` 在调用时解析；其余调用方直接使用返回值。
 
 ---
 
@@ -176,8 +178,8 @@ Step 7  useRecommendation     ✔ 已完成
 Step 11 components/Player     ✔ 已完成
 Step 9  useAdminRoom          ✔ 已完成
 Step 8  useDiscovery          ✔ 已完成
-Step 10 useRoomLifecycle      （下一步：需要 sendEvent 暴露，影响面最广）
-Step 12 components/SidePanels （各 panel 独立，依赖上面多个 hook）
+Step 10 useRoomLifecycle      ✔ 已完成
+Step 12 components/SidePanels （下一步：各 panel 独立，依赖上面多个 hook）
 Step 13 useStatus             （扫尾，随时做）
 ```
 
@@ -215,9 +217,9 @@ Step 13 useStatus             （扫尾，随时做）
 
 | 指标 | 现在 | 最终 |
 |---|---|---|
-| App.jsx 行数 | 4063 | ~3000 |
-| 单文件顶层函数数 | 68 | ~35 |
-| `room/` 下 hook 文件数 | 7 | ~10 |
+| App.jsx 行数 | 3634 | ~3000 |
+| 单文件顶层函数数 | 55 | ~35 |
+| `room/` 下 hook 文件数 | 8 | ~10 |
 | JSX return 行数 | ~1055 | ~400 |
 
-App.jsx 已从 6266 行降到 4063 行；剩余三步（10 / 12 / 13）做完后应落在 3000 行上下，本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
+App.jsx 已从 6266 行降到 3634 行；剩余两步（12 / 13）做完后应落在 3000 行上下，本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
