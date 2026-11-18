@@ -2,15 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { roomConnection } from './transport.js';
 import {
   BloomFilter,
-  EXPLORE_TOPICS,
   MAX_FEED_BATCH,
   MAX_QUEUE_ITEMS,
   MSG,
   ROOM_CAPACITY,
-  buildSeenBloom,
   publicRoomKey,
   randomId,
-  seenExclusionIds,
 } from '@wt/shared';
 import {
   MAX_SEARCH_QUERY,
@@ -24,6 +21,7 @@ import { useSeek, createSeekRefs } from './room/useSeek.js';
 import { useQueue } from './room/useQueue.js';
 import { usePlaybackEngine } from './room/usePlaybackEngine.js';
 import { useRecommendation } from './room/useRecommendation.js';
+import { useDiscovery } from './room/useDiscovery.js';
 import { useAdminRoom } from './room/useAdminRoom.js';
 import { ROOM_MODE_LABEL } from './room/constants.js';
 import { createValueStore } from './room/position-store.js';
@@ -72,7 +70,7 @@ import {
   sealLibrary,
 } from './library-sync.js';
 import { autoFeedKey, editQueue, insertNext, moveToFront, selectQueueItem } from './queue.js';
-import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen, rememberItems } from './seen.js';
+import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
 import { clockIsFresh, playbackCorrection, NOOP_DRIFT_MS, START_GRACE_MS } from './playback-sync.js';
 import { SYNC_PROTOCOL, RECOVERY_MS, READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, recoveryWins, freshStatus, eligiblePeers, readinessDecision, bufferedAhead, mediaReady, serialIngress } from './room-sync.js';
@@ -646,8 +644,6 @@ function Room({ roomId, account, onLogout }) {
   const [dialogError, setDialogError] = useState('');
   const [confirmation, setConfirmation] = useState(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
-  const [requestFeedback, setRequestFeedback] = useState(null);
-  const lastDiscoveryRef = useRef(null);
   const actionBusyRef = useRef(false);
   const { queue, queueCursor, queueRef, queueCursorRef,
     autoFeedSuppressedItemRef, commitQueue: hookCommitQueue,
@@ -655,8 +651,6 @@ function Room({ roomId, account, onLogout }) {
   const [queueManaging, setQueueManaging] = useState(false);
   const [sideTab, setSideTab] = useState('discover');
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchBusy, setSearchBusy] = useState(false);
   const [favorites, setFavorites] = useState(() => loadFavorites(user.id));
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [seenRevision, setSeenRevision] = useState(0);
@@ -736,18 +730,12 @@ function Room({ roomId, account, onLogout }) {
   // it (a pre-seek or pre-pause position) must not yank the picture backwards.
   // New items get a few seconds to settle before automatic repositioning.
   const initialQueueRoomRef = useRef('');
-  const discoveryRequestsRef = useRef(new Set());
-  const ignoredDiscoveryRef = useRef(new Set());
   const userSeenRef = useRef(null);
   if (!userSeenRef.current) userSeenRef.current = loadUserSeen(user.id, roomId);
   const peerSeenRef = useRef(new Map());
   // Playback time accumulated on the current item; one full second marks it seen.
   const watchProgressRef = useRef({ itemId: '', ms: 0, lastAt: 0, lastPosition: 0, done: false });
-  const seenBroadcastTimerRef = useRef(null);
   const presenceUsersRef = useRef(new Set());
-  const searchRequestIdRef = useRef('');
-  const searchPendingRef = useRef(false);
-  const searchTimeoutRef = useRef(null);
   const agentConnectedRef = useRef(false);
   const roomClosedRef = useRef(false);
   const suppressClickRef = useRef(0);
@@ -771,6 +759,33 @@ function Room({ roomId, account, onLogout }) {
   const signalBusyRef = useRef(false);
   const statusSentRef = useRef({ at: 0, key: '' });
   const expectedSourceRef = useRef('');
+
+  // ── useDiscovery — search requests, seen-set bookkeeping and the auto-feed gate.
+  const {
+    searchQuery,
+    setSearchQuery,
+    searchBusy,
+    requestFeedback,
+    setRequestFeedback,
+    searchPendingRef,
+    searchRequestIdRef,
+    discoveryRequestsRef,
+    ignoredDiscoveryRef,
+    seenRequestFields,
+    scheduleSeenBroadcast,
+    notePlaybackProgress,
+    canRequestDiscovery,
+    retryDiscovery,
+    clearSearchPending,
+    requestSearch,
+    randomSearch,
+    searchTopic,
+  } = useDiscovery({
+    user, socketRef, cipherRef, roomClosedRef, agentConnectedRef,
+    sendEvent, setStatus, setSeenRevision,
+    queueRef, currentItemRef,
+    userSeenRef, peerSeenRef, watchProgressRef,
+  });
 
   // ── useRecommendation — candidate batches, requests and cooldown memory.
   // Room keeps the socket, queue and status line; the hook is handed them.
@@ -1090,7 +1105,6 @@ function Room({ roomId, account, onLogout }) {
     clearTimeout(futureStartRef.current);
     waitRef.current = null;
     recoveryRef.current = null;
-    if (seenBroadcastTimerRef.current) clearTimeout(seenBroadcastTimerRef.current);
     socketRef.current?.disconnect();
   }, []);
 
@@ -1188,7 +1202,6 @@ function Room({ roomId, account, onLogout }) {
   // of seconds of inactivity and any tap on the picture brings it back.
   // Fullscreen is different: the transport stays on screen until the picture
 
-
   useEffect(() => {
     if (!moreOpen) return undefined;
     function closeOnOutside(event) {
@@ -1214,7 +1227,6 @@ function Room({ roomId, account, onLogout }) {
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
   }, [bulkOpen, drawerOpen]);
-
 
   function commitQueue(items) {
     // Commits queue to state. queueRef is updated by useLayoutEffect in useQueue.
@@ -1290,112 +1302,6 @@ function Room({ roomId, account, onLogout }) {
     setPlayback(initial);
   }
 
-  function seenRequestFields() {
-    const excludeIds = seenExclusionIds(userSeenRef.current, queueRef.current.map(item => item.id));
-    const ownBloom = buildSeenBloom(userSeenRef.current).toBase64();
-    const excludeFilters = [ownBloom];
-    for (const filter of peerSeenRef.current.values()) {
-      const encoded = filter.toBase64();
-      if (!excludeFilters.includes(encoded)) excludeFilters.push(encoded);
-    }
-    return {
-      excludeIds,
-      excludeFilters,
-      userId: user.id,
-      shuffleSeed: Math.floor(Math.random() * 0x7fffffff),
-    };
-  }
-
-
-  function broadcastSeenState() {
-    if (!socketRef.current?.connected || !cipherRef.current || roomClosedRef.current) return;
-    const bloom = buildSeenBloom(userSeenRef.current);
-    sendEvent({
-      type: MSG.SEEN_STATE,
-      userId: user.id,
-      bloom: bloom.toBase64(),
-      count: userSeenRef.current.size,
-    });
-  }
-
-  function scheduleSeenBroadcast(delay = 1200) {
-    if (seenBroadcastTimerRef.current) clearTimeout(seenBroadcastTimerRef.current);
-    seenBroadcastTimerRef.current = setTimeout(() => {
-      seenBroadcastTimerRef.current = null;
-      broadcastSeenState();
-    }, delay);
-  }
-
-  function saveSeenHistory() {
-    persistUserSeen(user.id, userSeenRef.current);
-    setSeenRevision((revision) => revision + 1);
-    scheduleSeenBroadcast(1200);
-  }
-
-  // A video is "seen" only after one second of real playback. timeupdate fires
-  // while the element is playing, so a paused room, a seek or a stall does not
-  // count; an item that was queued but never watched stays eligible to be
-  // recommended again once it leaves the queue.
-  function notePlaybackProgress(video) {
-    const item = currentItemRef.current;
-    if (!item) return;
-    let state = watchProgressRef.current;
-    if (state.itemId !== item.id) {
-      state = { itemId: item.id, ms: 0, lastAt: 0, lastPosition: 0, done: false };
-      watchProgressRef.current = state;
-    }
-    if (state.done) return;
-    if (video.paused || video.seeking || video.readyState < 2) {
-      state.lastAt = 0;
-      return;
-    }
-    const now = performance.now();
-    const position = video.currentTime;
-    // Count only time represented by actual media progress. This avoids
-    // counting a long stall, background-tab delay, or seek as watched time.
-    if (state.lastAt && position >= state.lastPosition) {
-      const elapsed = Math.min(now - state.lastAt, 1000);
-      const advanced = (position - state.lastPosition) * 1000;
-      state.ms += Math.min(elapsed, advanced);
-    }
-    state.lastAt = now;
-    state.lastPosition = position;
-    if (state.ms < 1000) return;
-    state.done = true;
-    if (rememberItems(userSeenRef.current, [item])) {
-      saveSeenHistory();
-    }
-  }
-
-  function canRequestDiscovery() {
-    if (cipherRef.current && socketRef.current?.connected && !roomClosedRef.current) return true;
-    const message = '尚未连接房间，请恢复连接后重试';
-    setStatus(message);
-    setRequestFeedback({ message, retry: Boolean(lastDiscoveryRef.current) });
-    return false;
-  }
-
-  function retryDiscovery() {
-    const last = lastDiscoveryRef.current;
-    if (!last || last.kind !== 'search' || searchPendingRef.current) return;
-    requestSearch(last.options);
-  }
-
-  useEffect(() => () => {
-    clearTimeout(searchTimeoutRef.current);
-    searchRequestIdRef.current = '';
-  }, []);
-
-  function clearSearchPending() {
-    if (searchTimeoutRef.current) {
-      clearTimeout(searchTimeoutRef.current);
-      searchTimeoutRef.current = null;
-    }
-    searchPendingRef.current = false;
-    searchRequestIdRef.current = '';
-    setSearchBusy(false);
-  }
-
   useEffect(() => {
     if (!joined || roomClosed || !agentConnected || playback?.paused !== false
       || !autoRefillSupportedRef.current
@@ -1413,68 +1319,6 @@ function Room({ roomId, account, onLogout }) {
     participants, searchBusy, recommendation.autoRefill,
   ]);
 
-  async function requestSearch({
-    query,
-    autoPlay = false,
-    insertAfterId = '',
-  } = {}) {
-    if (!canRequestDiscovery()) return;
-    const text = String(query || '')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .trim()
-      .slice(0, MAX_SEARCH_QUERY);
-    if (!text) {
-      setStatus('先输入一个关键词，或点“随便看看”');
-      return;
-    }
-    if (!agentConnectedRef.current) {
-      setStatus('电脑端扩展未连接，无法搜索视频');
-      return;
-    }
-    if (searchPendingRef.current) {
-      setStatus('正在搜索，请稍候');
-      return;
-    }
-    searchPendingRef.current = true;
-    setSearchBusy(true);
-    const current = currentItemRef.current;
-    const anchorId = /^\d{5,25}$/.test(String(insertAfterId || ''))
-      ? String(insertAfterId)
-      : current?.id || '';
-    const requestId = randomId('q-');
-    searchRequestIdRef.current = requestId;
-    lastDiscoveryRef.current = { kind: 'search', options: { query: text, autoPlay: false, insertAfterId: anchorId } };
-    setRequestFeedback({ message: `等待电脑端搜索“${text}”…`, retry: false });
-    const outcome = await sendEvent({
-      type: MSG.SEARCH_REQUEST,
-      requestId,
-      query: text,
-      ...seenRequestFields(),
-      insertAfterId: anchorId,
-      autoPlay: Boolean(autoPlay),
-    });
-    if (searchRequestIdRef.current !== requestId) return;
-    if (!outcome.ok) {
-      clearSearchPending();
-      setRequestFeedback({ message: outcome.message, retry: true });
-      return;
-    }
-    setStatus(`正在通过电脑端在 x.com 搜索“${text}”`);
-    clearTimeout(searchTimeoutRef.current);
-    searchTimeoutRef.current = setTimeout(() => {
-      if (searchRequestIdRef.current !== requestId) return;
-      searchTimeoutRef.current = null;
-      searchPendingRef.current = false;
-      searchRequestIdRef.current = '';
-      setSearchBusy(false);
-      setRequestFeedback({ message: '搜索请求超时，可检查电脑端后重试', retry: true });
-      setStatus(
-        '电脑端 45 秒内没有返回搜索结果。请确认 Chrome 里已登录 x.com，'
-        + '刷新该标签页后再试；扩展弹窗里有最近搜索错误。',
-      );
-    }, 45_000);
-  }
-
   useEffect(() => {
     if (!joined || !agentConnected || libraryState !== 'ready'
       || roomInfo?.ownerUserId !== user.id || !topics.length
@@ -1483,24 +1327,6 @@ function Room({ roomId, account, onLogout }) {
     initialQueueRoomRef.current = roomId;
     void requestInitialQueue();
   }, [joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics]);
-
-  function randomSearch() {
-    const topic = EXPLORE_TOPICS[Math.floor(Math.random() * EXPLORE_TOPICS.length)];
-    setSearchQuery(topic);
-    requestSearch({ query: topic, autoPlay: !currentItemRef.current });
-  }
-
-  function searchTopic(topic) {
-    const text = normalizeTopic(topic);
-    if (!text) return;
-    setSearchQuery(text);
-    const current = currentItemRef.current;
-    requestSearch({
-      query: text,
-      autoPlay: !current,
-      insertAfterId: current?.id || '',
-    });
-  }
 
   function addTopicPreset() {
     const result = appendTopic(topics, topicDraft);
