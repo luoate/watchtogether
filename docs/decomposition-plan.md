@@ -2,13 +2,14 @@
 
 ## 当前状态
 
-`App.jsx` 5761 行，106 个顶层函数/块。已从 6266 行减少 505 行。
+`App.jsx` 4238 行，88 个函数定义（含 32 个 `useEffect`）。已从 6266 行减少 2028 行，低于原定 ~4360 行的目标。
+
+已完成 Step 6 / 7 / 9 / 11：播放引擎进 `room/usePlaybackEngine.js`，推荐系统进 `room/useRecommendation.js`，管理台进 `room/useAdminRoom.js` + `room/components/AdminConsole.jsx`，播放器 JSX 进 `room/components/Player.jsx`。
 
 剩余臃肿集中在两个维度：
 
-1. **单个巨大 `useEffect`**（视频播放器，~650 行）：timeupdate/play/pause/seeking/ended/loadedmetadata/waiting/canplay/error 全部堆在一起
-2. **推荐系统**（~600 行）：recommendClock + state reducer + request/accept/UI 逻辑混在一起
-3. **JSX return**（~2010 行）：一个超长 return，40+ 个条件分支，渲染全部 UI panel
+1. **JSX return**（~1055 行）：一个超长 return，40+ 个条件分支，渲染全部 UI panel（Step 12）
+2. **Discovery 与房间生命周期**（~800 行）：搜索/自动补仓、socket 加入与重连、`sendEvent` / `stampIntent` 仍散在组件里（Step 8 / 10）
 
 ---
 
@@ -16,7 +17,7 @@
 
 ---
 
-### Step 6：`usePlaybackEngine.js`
+### Step 6：`usePlaybackEngine.js`（已完成，309 行）
 
 **大小**：~650 行（含一个巨大的 useEffect）
 
@@ -37,9 +38,9 @@
 
 ---
 
-### Step 7：`useRecommendation.js`
+### Step 7：`useRecommendation.js`（已完成，799 行）
 
-**大小**：~600 行
+**大小**：~600 行（实际 799 行）
 
 **负责**：
 - `recommendClock()`（intent clock 实例）
@@ -56,9 +57,9 @@
 - `toggleAutoRefill()`
 - `recommendCandidateAction()` / `acceptAllCandidates()`
 
-**App.jsx 保留**：recommendation state（已有）、JSX 推荐 panel 渲染
+**App.jsx 保留**：`useRecommendation` 调用与 deps bag、JSX 推荐 panel 渲染（`RecommendationPanel.jsx`）
 
-**提取难点**：recommendation state 仍在 App.jsx，需要改成由 hook 返回 `recommendation`、`updateRecommendation`、`candidates` 等，JSX 只消费不变的部分（`recommendation` 对象由 hook 内部管理 via `updateRecommendation`）。已有 handlers 移入 `room/handlers.js`（step 5），需要从 handlers 移回 hook 或保持现状让 handler 调 hook。
+**完成情况**：hook 返回 `recommendation` 等状态，App 通过 `depsRef` 传参；`room/handlers.js` 的 RECOMMEND_* 分支继续调用 hook 暴露的 `handleRecommend*`，无需改动 handlers 协议。
 
 ---
 
@@ -84,7 +85,7 @@
 
 ---
 
-### Step 9：`useAdminRoom.js`
+### Step 9：`useAdminRoom.js`（已完成：hook 320 行 + `AdminConsole.jsx`）
 
 **大小**：~380 行
 
@@ -124,7 +125,7 @@
 
 ---
 
-### Step 11：`components/Player/`（UI 拆分）
+### Step 11：`components/Player/`（已完成：`room/components/Player.jsx`，memo 化）
 
 **大小**：~400 行 JSX
 
@@ -168,11 +169,11 @@
 ## 执行顺序建议
 
 ```
-Step 6  usePlaybackEngine     （最大最复杂，先拆打样）
-Step 7  useRecommendation     （state + handlers 交叉多，排第二）
-Step 11 components/Player     （与 usePlaybackEngine 强耦合，同步做）
-Step 8  useDiscovery          （discovery 是独立功能域）
-Step 9  useAdminRoom          （admin UI 独立，最干净）
+Step 6  usePlaybackEngine     ✔ 已完成
+Step 7  useRecommendation     ✔ 已完成
+Step 11 components/Player     ✔ 已完成
+Step 9  useAdminRoom          ✔ 已完成
+Step 8  useDiscovery          （下一步：discovery 是独立功能域）
 Step 10 useRoomLifecycle      （需要 sendEvent 暴露，影响面广）
 Step 12 components/SidePanels （各 panel 独立，依赖上面多个 hook）
 Step 13 useStatus             （扫尾，随时做）
@@ -212,9 +213,9 @@ Step 13 useStatus             （扫尾，随时做）
 
 | 指标 | 现在 | 最终 |
 |---|---|---|
-| App.jsx 行数 | 5761 | ~4360 |
-| 单文件函数数 | 106 | ~40 |
-| modules/hooks | 6 | ~15 |
-| JSX return 行数 | ~2010 | ~400 |
+| App.jsx 行数 | 4238 | ~3000 |
+| 单文件函数数 | 88 | ~40 |
+| `room/` 下 hook 文件数 | 6 | ~10 |
+| JSX return 行数 | ~1055 | ~400 |
 
-单文件行数降到 4360（约 70% 原始大小）后，App.jsx 本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
+App.jsx 已从 6266 行降到 4238 行；剩余四步（8 / 10 / 12 / 13）做完后应落在 3000 行上下，本质上变成一个**组合层**：持有根状态、组合所有 hook、渲染 panel 组件。
