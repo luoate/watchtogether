@@ -44,27 +44,32 @@ export function usePlaybackEngine({ videoRef }) {
   // Reflect state into refs so any call site can always read the latest value.
   autoplayBlockedRef.current = autoplayBlocked;
 
-  // ── Core playback helpers (close over hook-owned refs) ─────────────────────
-
-  function sampleMedia({ serverNow = null, roomPositionMs = null } = {}) {
-    const video = videoRef.current;
-    if (!video) return;
-    const now = Date.now();
-    const previous = mediaProgressRef.current;
-    const advancing = !video.paused && !video.seeking && video.currentTime > previous.position + 0.01;
-    mediaProgressRef.current = {
-      position: video.currentTime,
-      at: advancing && Math.abs(video.currentTime - previous.position) < 2 ? now : previous.at,
-    };
-    setMediaSample({
-      paused: video.paused,
-      seeking: video.seeking,
-      advancing: !video.paused && now - mediaProgressRef.current.at < 2500 && document.visibilityState === 'visible',
-      drift: playbackRef.current && serverNow && roomPositionMs
-        ? roomPositionMs(playbackRef.current, serverNow) / 1000 - video.currentTime
-        : Infinity,
-    });
-  }
+  // ── sampleMedia ────────────────────────────────────────────────────────────
+// Updates mediaProgressRef (always) and mediaSample state (only when
+// debugVisibleRef && value actually changed) so it can be called on every
+// timeupdate without causing unnecessary renders.
+function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef = null } = {}) {
+  const video = videoRef.current;
+  if (!video) return;
+  const now = Date.now();
+  const previous = mediaProgressRef.current;
+  const advancing = !video.paused && !video.seeking && video.currentTime > previous.position + 0.01;
+  mediaProgressRef.current = {
+    position: video.currentTime,
+    at: advancing && Math.abs(video.currentTime - previous.position) < 2 ? now : previous.at,
+  };
+  // Only update React state when a debugger is watching, and only if the
+  // rendered dimensions actually changed so React skips the re-render.
+  if (debugVisibleRef && !debugVisibleRef.current) return;
+  const paused = video.paused;
+  const seeking = video.seeking;
+  const advancing_ = !paused && now - mediaProgressRef.current.at < 2500 && document.visibilityState === 'visible';
+  const drift = playbackRef.current && serverNow && roomPositionMs
+    ? roomPositionMs(playbackRef.current, serverNow) / 1000 - video.currentTime
+    : Infinity;
+  const next = { paused, seeking, advancing: advancing_, drift };
+  setMediaSample(prev => (prev.paused !== paused || prev.seeking !== seeking || prev.advancing !== advancing_) ? next : prev);
+}
 
   async function playVideo({ userGesture = false, localPlaybackEnabledRef, setStatusRef }) {
     if (!localPlaybackEnabledRef.current) return false;

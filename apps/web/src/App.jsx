@@ -1191,6 +1191,9 @@ function Room({ roomId, account, onLogout }) {
   const agentConnectedRef = useRef(false);
   const roomClosedRef = useRef(false);
   const suppressClickRef = useRef(0);
+  // Tracks last whole-second position so onTimeUpdate skips setState when the
+  // React-rendered position is still correct, avoiding a full 2000-line re-render.
+  const lastWholeSecondRef = useRef(0);
   const roleRef = useRef(role);
   const chatListRef = useRef(null);
   const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
@@ -3940,10 +3943,10 @@ function Room({ roomId, account, onLogout }) {
   useEffect(() => {
     const timer = setInterval(() => {
       if (!clockIsFresh(clockSampleAtRef.current, Date.now())) setClockState('stale');
-      sampleMedia();
+      // sampleMedia called without debugVisibleRef → only updates mediaProgressRef, no state.
+      sampleMedia({ serverNow, roomPositionMs, debugVisibleRef });
       publishStatus();
       tickCoordination();
-      setPeerStatusTick(n => n + 1);
       if (seekingRef.current) return;
       const video = videoRef.current;
       const current = playbackRef.current;
@@ -4342,7 +4345,6 @@ function Room({ roomId, account, onLogout }) {
                       setLoading(false);
                       bufferingRef.current = false;
                       setBuffering(false);
-                      sampleMedia();
                       applyPlayback(playbackRef.current);
                     }}
                     onPlaying={(event) => {
@@ -4353,7 +4355,6 @@ function Room({ roomId, account, onLogout }) {
                       setLoading(false);
                       bufferingRef.current = false;
                       setBuffering(false);
-                      sampleMedia();
                       applyPlayback(playbackRef.current);
                     }}
                     onWaiting={() => {
@@ -4368,12 +4369,9 @@ function Room({ roomId, account, onLogout }) {
                     onSeeked={() => {
                       bufferingRef.current = false;
                       setBuffering(false);
-                      sampleMedia();
                       applyPlayback(playbackRef.current);
                     }}
-                    onPause={sampleMedia}
                     onPlay={() => {
-                      sampleMedia();
                       const video = videoRef.current;
                       if (!video) return;
                       setIsMuted(video.muted);
@@ -4425,9 +4423,26 @@ function Room({ roomId, account, onLogout }) {
                     onTimeUpdate={(event) => {
                       if (seekingRef.current) return;
                       const video = event.currentTarget;
-                      sampleMedia();
+                      sampleMedia({ serverNow, roomPositionMs, debugVisibleRef });
                       notePlaybackProgress(video);
-                      setPositionMs(video.currentTime * 1000);
+
+                      const ms = video.currentTime * 1000;
+                      const whole = Math.floor(ms / 1000);
+                      // Only update React state on whole-second boundary so the
+                      // 2000-line JSX tree only re-renders once per second instead
+                      // of 4 times per second. Write the --progress CSS custom prop
+                      // directly so the slider head still tracks position in real-time.
+                      if (whole !== lastWholeSecondRef.current) {
+                        lastWholeSecondRef.current = whole;
+                        setPositionMs(ms);
+                      }
+                      try {
+                        const positionSeconds = video.currentTime;
+                        const dur = duration || 0;
+                        const pct = dur > 0 ? Math.min(100, Math.max(0, (positionSeconds / dur) * 100)) : 0;
+                        seekInputRef.current?.style.setProperty('--progress', `${pct}%`);
+                      } catch { /* Ref may have been cleared. */ }
+
                       // A timeupdate proves that playback is progressing. A
                       // prior waiting event can outlive its matching playing
                       // event on some streamed sources, so clear stale UI then.
