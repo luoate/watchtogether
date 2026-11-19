@@ -25,13 +25,7 @@ const LEGACY_SEQ_KEY = 'wtAgentSeq';
 const LEGACY_SENDER_KEY = 'wtAgentSenderId';
 
 export function deriveAgentUrl(serverUrl) {
-  const url = new URL(serverUrl);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.port = '8081';
-  url.pathname = '/agent';
-  url.search = '';
-  url.hash = '';
-  return url.toString();
+  return new URL('/api', serverUrl).toString();
 }
 
 export function validateConfig(input) {
@@ -45,7 +39,7 @@ export function validateConfig(input) {
   } catch {
     throw new Error('bad agentUrl');
   }
-  if (!['ws:', 'wss:', 'https:', 'http:'].includes(agentUrl.protocol)) {
+  if (!['http:', 'https:'].includes(agentUrl.protocol)) {
     throw new Error('bad agentUrl protocol');
   }
 
@@ -229,9 +223,7 @@ export class RoomAgent {
       await chrome.storage.session.set({ [senderKey]: this.senderId });
     }
 
-    const socket = /^https?:/.test(this.cfg.agentUrl)
-      ? new PollingAgent(this.cfg.serverUrl, this.senderId)
-      : new WebSocket(this.cfg.agentUrl);
+    const socket = new PollingAgent(this.cfg.serverUrl, this.senderId);
     this.ws = socket;
 
     socket.onopen = () => {

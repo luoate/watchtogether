@@ -1,11 +1,7 @@
-import { io } from 'socket.io-client';
-import { pollingRoom } from '../packages/shared/src/polling.js';
-import { WebSocket as NodeWebSocket } from 'ws';
-import { createCipher, generateComputerKeyPair, generateRoomKey, publicRoomKey, randomId, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
+import { pollingRoom, createCipher, generateComputerKeyPair, generateRoomKey, publicRoomKey, randomId, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
 
-const BASE = process.env.BASE_URL || 'http://localhost:8080';
-const AGENT_URL = process.env.AGENT_URL
-  || BASE.replace(/^http/, 'ws').replace(/\/$/, '').replace(/:8080$/, ':8081') + '/agent';
+const BASE = process.env.BASE_URL || 'http://127.0.0.1:8787';
+const AGENT_URL = process.env.AGENT_URL || `${BASE}/api`;
 
 const FEED_CURSOR = 'CURSOR-2';
 const SEED_ID = '2120867174654918703';
@@ -137,8 +133,6 @@ globalThis.chrome = {
     },
   },
 };
-globalThis.WebSocket = NodeWebSocket;
-
 const { startAgent } = await import('../apps/extension/src/agent.js');
 
 function assert(condition, message) {
@@ -320,9 +314,7 @@ async function main() {
   const clientId = randomId('c-');
   const cipher = await createCipher(roomKey, created.roomId);
 
-  const socket = process.env.SITES_MODE === '1'
-    ? pollingRoom(BASE)
-    : io(BASE, { transports: ['websocket'], reconnection: false });
+  const socket = pollingRoom(BASE);
   await once(socket, 'connect');
   const snapshot = once(socket, 'room:snapshot');
   const joined = await emitAck(socket, 'room:join', {
@@ -392,7 +384,10 @@ async function main() {
   console.log('[ok] feed items sanitized, seed/invalid items skipped, cursor preserved');
 
   // Keyword search goes through the same encrypted relay and carries the
-  // insert-after anchor so every client can place results identically.
+  // insert-after anchor so every client can place results identically. Like
+  // the web client's seenRequestFields(), the request also lists what the
+  // room has already seen: the extension keeps no returned-id history, so
+  // without this the mock's seed/alice/bob would be offered again.
   const searchRequestId = randomId('q-');
   const searchPromise = waitForDecrypted(
     socket,
@@ -404,6 +399,7 @@ async function main() {
     type: 'search:request',
     requestId: searchRequestId,
     query: '  cats  ',
+    excludeIds: [SEED_ID, alice.id, bob.id],
     insertAfterId: alice.id,
     autoPlay: true,
   }));
@@ -518,9 +514,7 @@ async function main() {
   const soloInfo = await (await fetch(`${BASE}/api/rooms/${soloCreated.roomId}`)).json();
   assert(soloInfo.mode === 'solo', 'solo room info lost mode');
 
-  const openClient = () => (process.env.SITES_MODE === '1'
-    ? pollingRoom(BASE)
-    : io(BASE, { transports: ['websocket'], reconnection: false }));
+  const openClient = () => pollingRoom(BASE);
   const soloSockets = [];
   const joinSolo = async (user) => {
     const soloSocket = openClient();
@@ -589,6 +583,9 @@ async function main() {
   console.log('[ok] solo room is wrapped and served automatically');
 
   // Destroying a live room must notify its clients and remove the room record.
+  // Polling clients learn about it from the next 404, which the transport
+  // reports as expired_or_deleted: the relay keeps no tombstone, so an owner
+  // delete and a lapsed room look the same from outside.
   const closedNotice = once(
     socket,
     'room:closed',
@@ -600,7 +597,7 @@ async function main() {
   });
   assert(liveDelete.ok, `live room delete returned ${liveDelete.status}`);
   const closedPayload = (await closedNotice)[0];
-  assert(closedPayload?.reason === 'owner_closed', 'room:closed reason mismatch');
+  assert(closedPayload?.reason === 'expired_or_deleted', 'room:closed reason mismatch');
   const closedInfo = await fetch(`${BASE}/api/rooms/${created.roomId}`);
   assert(closedInfo.status === 404, 'destroyed room is still readable');
   console.log('[ok] live clients receive room:closed and the room record is removed');

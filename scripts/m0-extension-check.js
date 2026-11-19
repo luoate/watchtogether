@@ -1,10 +1,8 @@
-import { io } from 'socket.io-client';
-import { WebSocket as NodeWebSocket } from 'ws';
+import { pollingRoom } from '@wt/shared';
 import { createCipher, generateRoomKey, randomId, wrapRoomKey } from '@wt/shared';
 
-const BASE = process.env.BASE_URL || 'http://localhost:8080';
-const AGENT_URL = process.env.AGENT_URL
-  || BASE.replace(/^http/, 'ws').replace(/\/$/, '').replace(/:8080$/, ':8081') + '/agent';
+const BASE = (process.env.BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
+const AGENT_URL = process.env.AGENT_URL || `${BASE}/api`;
 
 // Minimal chrome.storage mock so the real extension modules can run under
 // Node. This tests the code path; it is not a Chrome environment.
@@ -33,7 +31,6 @@ function storageArea(map) {
 globalThis.chrome = {
   storage: { local: storageArea(local), session: storageArea(session) },
 };
-globalThis.WebSocket = NodeWebSocket;
 
 const { startComputer, computerState, stopComputer } = await import('../apps/extension/src/computer.js');
 
@@ -72,7 +69,7 @@ function once(socket, event, predicate = () => true, timeoutMs = 20_000) {
   });
 }
 
-function emitAck(socket, event, payload, timeoutMs = 5000) {
+function emitAck(socket, event, payload, timeoutMs = 15_000) {
   return new Promise((resolve, reject) => {
     let done = false;
     const timer = setTimeout(() => {
@@ -90,10 +87,10 @@ function emitAck(socket, event, payload, timeoutMs = 5000) {
 }
 
 async function main() {
-  const loginResponse = await fetch(`${BASE}/api/auth/login`, {
+  const loginResponse = await fetch(`${BASE}/api/auth/admin-login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'computer' }),
+    body: JSON.stringify({ username: 'admin', password: 'admin' }),
   });
   assert(loginResponse.ok, `computer login HTTP ${loginResponse.status}`);
   const computer = await loginResponse.json();
@@ -107,8 +104,7 @@ async function main() {
   const clientId = randomId('c-');
   const cipher = await createCipher(roomKey, created.roomId);
 
-  const socket = io(BASE, { transports: ['websocket'], reconnection: false });
-  await once(socket, 'connect');
+  const socket = pollingRoom(BASE);
   const snapshot = once(socket, 'room:snapshot');
   const joinResult = await emitAck(socket, 'room:join', {
     roomId: created.roomId,
@@ -145,8 +141,6 @@ async function main() {
   });
   assert(delivered.ok, `deliver room key HTTP ${delivered.status}`);
 
-  const online = once(socket, 'agent:status', (status) => status?.connected === true, 30_000);
-  await online;
   await waitFor(async () => {
     const state = await computerState();
     return state.online
@@ -172,8 +166,7 @@ async function main() {
     requestId: randomId('r-'),
     tweetId: '2120867174654918703',
   });
-  socket.emit('room:msg', request);
-
+  await socket.emit('room:msg', request);
   const event = await itemPromise;
   assert(event.type === 'item', `agent returned ${event.type}: ${event.message || ''}`);
   assert(event.item.variants.length >= 1, 'no variants returned');

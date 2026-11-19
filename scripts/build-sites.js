@@ -8,7 +8,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 process.chdir(root);
 await import('./sync-shared.js');
 const result = spawnSync(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), 'build'], {
-  cwd: path.join(root, 'apps/web'), stdio: 'inherit', env: { ...process.env, VITE_TRANSPORT: 'polling' },
+  cwd: path.join(root, 'apps/web'), stdio: 'inherit',
 });
 if (result.status !== 0) process.exit(result.status || 1);
 const types = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };

@@ -14,8 +14,7 @@
     "@noble/hashes": "^2.4.0",
     "@wt/shared": "*",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "socket.io-client": "^4.8.1"
+    "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.4",

@@ -8,18 +8,18 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "concurrently -n server,web -c blue,green \"npm run dev:server\" \"npm run dev:web\"",
-    "dev:server": "npm --workspace @wt/server run dev",
+    "dev": "concurrently -n api,web -c blue,green \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:api": "node --experimental-sqlite scripts/dev-api.js",
     "dev:web": "npm --workspace @wt/web run dev",
     "build": "node scripts/build-sites.js",
     "build:web": "npm --workspace @wt/web run build",
     "sites:check": "node --experimental-sqlite scripts/sites-check.js",
+    "signals:check": "node --experimental-sqlite scripts/signals-check.js",
     "polling:check": "node scripts/polling-lifecycle-check.js",
     "sync-state:check": "node scripts/sync-state-check.js",
     "room-sync:check": "node scripts/room-sync-check.js",
     "playback-sync:check": "node scripts/playback-sync-check.js",
     "dev:sites": "node --experimental-sqlite scripts/dev-sites.js",
-    "start": "npm --workspace @wt/server run start",
     "m0:check": "node scripts/m0-check.js",
     "m0:extension": "node scripts/m0-extension-check.js",
     "m0:syndication": "node scripts/check-syndication.js",
@@ -36,8 +36,6 @@
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
-    "esbuild": "0.25.12",
-    "socket.io-client": "^4.8.1",
-    "ws": "^8.18.0"
+    "esbuild": "0.25.12"
   }
 }

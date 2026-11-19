@@ -14,10 +14,8 @@
 ![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-blue?logo=googlechrome&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61dafb?logo=react&logoColor=white)
 ![Vite 6](https://img.shields.io/badge/Vite-6-646cff?logo=vite&logoColor=white)
-![Express 5](https://img.shields.io/badge/Express-5-black)
-![Socket.IO 4](https://img.shields.io/badge/Socket.IO-4-fff?logo=socket.io)
 ![Cloudflare Worker](https://img.shields.io/badge/Cloudflare-Worker%20%2B%20D1-f38020?logo=cloudflare&logoColor=white)
-![Node 22+](https://img.shields.io/badge/Node-22%2B-339933?logo=node.js&logoColor=white)
+![Node 22.13+](https://img.shields.io/badge/Node-22.13%2B-339933?logo=node.js&logoColor=white)
 ![端到端加密](https://img.shields.io/badge/端到端加密-AES--256--GCM-25c2a0)
 ![路线图](https://img.shields.io/badge/路线图-M2--%3E--M3-orange)
 
@@ -41,8 +39,7 @@
 
 ### 环境要求
 
-- **Node.js 22+**（需要全局 `fetch`、Web Crypto、`node --watch`）
-  - 只想跑托管版本地预览（`npm run dev:sites`）时需要 **22.13+**（`node:sqlite`）
+- **Node.js 22.13+**（需要全局 `fetch`、Web Crypto、`node --watch`、以及本地 D1 用的 `node:sqlite`）
 - **Chrome / Edge 116+**（MV3 module service worker）— 装扩展用
 - 网络可达 `cdn.syndication.twimg.com` 和 `video.twimg.com`
 
@@ -60,29 +57,30 @@ npm install
 npm run dev
 ```
 
-`npm run dev` 会同时起 **两个进程、三个端口**：
+`npm run dev` 会同时起 **两个进程、两个端口**：
 
 | 服务 | 地址 | 说明 |
 | --- | --- | --- |
 | 🌐 Web / Vite | `http://localhost:5173` | 绑定 `0.0.0.0`，同一局域网的手机可直接访问 |
-| 📡 API / Socket.IO | `http://localhost:8080` | 房间与消息中继；同时托管 `apps/web/dist` |
-| 🖥️ Agent 代理 | `ws://localhost:8081/agent` | 电脑端扩展的代理通道 |
+| 📡 API | `http://127.0.0.1:8787` | 直跑 `worker/index.js` + 本地 D1（`node:sqlite`） |
+
+Vite 把 `/api` 代理到 8787，所以浏览器里前后端同源；扩展直连 `http://127.0.0.1:8787/api`。
 
 只想起其中一个：
 
 ```bash
-npm run dev:server   # 只启动 API / Socket.IO / Agent 通道
+npm run dev:api      # 只启动 API（worker 源码 + 本地 D1，端口 8787）
 npm run dev:web      # 只启动前端（Vite）
 ```
 
-> ⚠️ **5173 和 8080 是两份不同的东西。** 5173 是 Vite 实时编译的源码；8080 托管的是 `apps/web/dist` 构建产物。改完前端如果要在 8080 上验证，必须先 `npm run build:web`。日常开发请看 5173。
+> 本地开发的 API 就是这个仓库唯一部署的服务端：`worker/index.js`。没有另一套 Node 服务端，也不需要先 build。本地数据存在 `.sites-local/watchtogether.sqlite`，删掉即可重置。
 
 ### 3. 第一次跑通（两台浏览器起步）
 
-1. 打开 `http://localhost:5173`，输入用户名登录（**没有密码**），选一种房间模式。
-2. 电脑上点登录页的 **管理员入口**（`admin` / `admin`），这会以预设的 **电脑端** 账号登录；在主页"电脑端"卡片里填入扩展 ID 完成配对——一次性配对，之后常驻在线、自动接管所有房间。
+1. 打开 `http://localhost:5173`，点登录页的 **管理员入口**（`admin` / `admin`）以预设的 **电脑端** 账号登录；在管理台先给每位观众建一个普通账号（登录不会自动建号）。
+2. 在主页"电脑端"卡片里填入扩展 ID 完成配对——一次性配对，之后常驻在线、自动接管所有房间。
 3. 在电脑的 Chrome 里登录一次 <https://x.com/home>（之后不用一直开着，扩展会自动静默打开并按需复用）。
-4. 用任一普通账号创建房间，粘贴一条推文链接，点 **解析并载入**。
+4. 退出管理员，换成刚建好的普通账号登录，创建房间，粘贴一条推文链接，点 **解析并载入**。
 5. 用另一台浏览器（或手机）打开带密钥的邀请链接，加入一起看。
 
 > 💡 完整的步骤走查（含扩展加载、搜索、队列、批量加入）见下文 [▶️ 从零跑通](#-从零跑通)。
@@ -167,10 +165,6 @@ flowchart LR
 ```
 watchtogether/
 ├── apps/
-│   ├── server/          Node 本地服务端（内存状态）
-│   │                    index.js   HTTP + Socket.IO + Agent WS
-│   │                    accounts.js 用户名账号
-│   │                    library.js  账号资料库
 │   ├── web/             React 18 + Vite
 │   │   └── src/
 │   │       ├── App.jsx            登录 / 首页 / 房间外壳
@@ -182,11 +176,11 @@ watchtogether/
 │   └── extension/       Chrome MV3（computer 账号的解析端）
 │       ├── content/     x.com 内容脚本（ImmersiveMedia / SearchTimeline / xapi.js）
 │       └── src/         agent、computer 控制器、feed/discovery、syndication、polling
-├── worker/              Cloudflare Worker + D1 盲中继（托管部署）
+├── worker/              Cloudflare Worker + D1 盲中继（唯一服务端，本地直接跑）
 ├── drizzle/             D1 迁移 0000–0007
 ├── packages/
 │   └── shared/          信封协议、Web Crypto、computer 密钥、推荐、seen、轮询传输
-├── scripts/             构建 / 本地托管模拟 / 验证脚本
+├── scripts/             构建 / 本地 API 与托管模拟 / 验证脚本
 ├── ARCHITECTURE.md      架构说明（改代码前先读）
 └── package.json         npm workspaces
 ```
@@ -216,7 +210,7 @@ watchtogether/
 在输入框粘贴推文 ID 或完整链接，例如：
 
 ```
-https://x.com/Tessatosx/status/2121133119130751111/video/1
+https://x.com/xxx/status/1111111111111111111/video/1
 ```
 
 带 `/video/1` 后缀、分享出来的 `?s=20` 参数都能识别。扩展先走公开 syndication 接口；遇到游客不可见的推文（年龄限制、敏感内容等）会自动切到已登录的 x.com 标签页，走 `TweetResultByRestId` GraphQL 解析。
@@ -231,13 +225,16 @@ https://x.com/Tessatosx/status/2121133119130751111/video/1
 
 项目内置了覆盖端到端、单元和托管版本的测试套件。
 
-### 需要先跑起本地服务（`npm run dev:server`）
+### 需要先跑起本地 API（`npm run dev:api`，默认 8787）
 
 ```bash
 npm run m0:check         # 加密中继 + 代理通道 + 电脑端配对
 npm run m2:check         # 相关视频桥 + 队列控制 + 三种房间模式
-npm run m0:extension     # 真实 computer.js 控制器（mock chrome + Node ws）
+npm run m0:extension     # 真实 computer.js 控制器（mock chrome + 轮询 agent）
+npm run signals:check    # 信令身份/限速/TTL（自带进程内 Worker，不需要先起 API）
 ```
+
+以上脚本都接受 `BASE_URL`（默认 `http://127.0.0.1:8787`）。
 
 ### 纯单元测试（不需要服务器）
 
@@ -257,18 +254,18 @@ npm run xapi:check             # queryId 查找耐改版
 npm run m0:syndication         # syndication 解析（直接访问 X，不需要本地服务）
 ```
 
-### 托管版本（自包含，起本地 D1）
+### Worker（自包含，进程内起本地 D1）
 
 ```bash
 npm run sites:check      # Worker 路由 + SQL + 轮询
 npm run build
-npm run dev:sites        # 预览 http://127.0.0.1:8787
+npm run dev:sites        # 预览生产 bundle：http://127.0.0.1:8787
 ```
 
-对着预览跑完整 M2 套件：
+对着预览跑完整 M2 套件（和对着 `dev:api` 跑法一样，只是地址相同）：
 
 ```bash
-SITES_MODE=1 BASE_URL=http://127.0.0.1:8787 AGENT_URL=http://127.0.0.1:8787/api npm run m2:check
+BASE_URL=http://127.0.0.1:8787 npm run m2:check
 ```
 
 还有几个脚本没接进 npm，直接跑：
@@ -277,7 +274,6 @@ SITES_MODE=1 BASE_URL=http://127.0.0.1:8787 AGENT_URL=http://127.0.0.1:8787/api 
 node scripts/discovery-check.js       # 扩展发现流去重 / 洗牌
 node scripts/playback-clock-check.js  # roomPositionMs
 node scripts/interaction-check.js     # 队列准入 / 确认有效性
-node scripts/node-signals-check.js    # 临时起服务验证信令限速
 node scripts/seed-queue.js            # 建临时房间并写入 3 条密文条目，用于无扩展时检查队列 UI
 ```
 
@@ -285,12 +281,11 @@ node scripts/seed-queue.js            # 建临时房间并写入 3 条密文条�
 
 ## ☁️ 托管部署
 
-托管版本（Cloudflare Sites + D1）是同一套前端的另一个运行时，不需要那三个端口：
+服务端只有这一套：Cloudflare Worker + D1。本地开发跑的是同一份 `worker/index.js`，托管部署只是把它换成真实的 D1 和域名：
 
 ```bash
 npm run build         # 打包 Worker → dist/server/index.js（前端资源已内嵌）
-npm run dev:sites     # 本地预览 http://127.0.0.1:8787
-npm run start         # 或者：只跑 Node 服务端（需先 npm run build:web）
+npm run dev:sites     # 本地预览生产 bundle：http://127.0.0.1:8787
 ```
 
 - 托管版的账号、房间、资料库、HTTPS 轮询传输、管理员接口等细节见 **[SITES-DEPLOYMENT.md](SITES-DEPLOYMENT.md)**。
@@ -302,7 +297,7 @@ npm run start         # 或者：只跑 Node 服务端（需先 npm run build:we
 
   它会同步更新扩展的 `host_permissions`、`externally_connectable` 和 `src/sites-origins.js`。
 
-- 托管版没有 WebSocket：前端构建时设 `VITE_TRANSPORT=polling`，扩展在 `agentUrl` 是 `http(s)` 时自动切到 `PollingAgent`。
+- 传输层只有 HTTPS 轮询：网页同源请求 `/api/*`，扩展在 `agentUrl` 是 `http(s)` 时自动用 `PollingAgent`。没有 WebSocket。
 
 ---
 
@@ -311,17 +306,16 @@ npm run start         # 或者：只跑 Node 服务端（需先 npm run build:we
 ### 前端（写到 `apps/web/.env.local`）
 
 ```bash
-VITE_SERVER_URL=http://192.168.1.20:8080
-VITE_AGENT_URL=ws://192.168.1.20:8081/agent
-VITE_TRANSPORT=polling   # 可选：改用 HTTPS 轮询而非 Socket.IO
+# 可选。默认用 location.origin：开发时 Vite 会把 /api 代理到 127.0.0.1:8787
+VITE_SERVER_URL=http://192.168.1.20:8787
 ```
 
-> `VITE_TRANSPORT=polling` 只对 **Worker 托管版**有效；Node 本地服务端没有实现 `/poll`、`/join`、`/messages` 等轮询端点（它只提供 Socket.IO）。
+`AGENT_URL` 由 `SERVER_URL` 推导为 `<origin>/api`，不再单独配置。
 
-### 服务器
+### 本地 API
 
 ```bash
-PORT=8080 AGENT_PORT=8081 npm run start
+API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 ```
 
 ### 扩展
@@ -332,7 +326,7 @@ PORT=8080 AGENT_PORT=8081 npm run start
 
 ## 📜 协议要点
 
-- **账号**：`POST /api/auth/login { username }` → `{ user, token }`；`GET /api/auth/me`。无密码，同名即同账号。预设电脑账号 `computer`（显示名"电脑"）在 Node 启动时预置，在托管版首次管理员登录时创建；它是唯一能配对扩展的账号，且不占观众座位。
+- **账号**：`POST /api/auth/login { username }` → `{ user, token }`；`GET /api/auth/me`。无密码，同名即同账号，但账号必须先由管理员通过 `POST /api/admin/users` 创建。预设电脑账号 `computer`（显示名"电脑"）在管理员首次登录时创建；它是唯一能配对扩展的账号，且不占观众座位。
 - **房间**：`POST /api/rooms { mode: 'solo'|'shared'|'public', name? }`；`solo` 只允许房主与电脑账号进入。
 - **加密**：32 字节随机房间密钥放 `#k=`，不发给服务器；`HKDF-SHA256(roomKey, salt=roomId, info="wt-room-v1")` 派生 → AES-256-GCM。
 - **信封**（服务器可见的只有这个）：
@@ -354,11 +348,12 @@ PORT=8080 AGENT_PORT=8081 npm run start
 
 ## 🛠️ 开发注意事项
 
-1. **前端两种构建**：`npm run dev:web`（5173，实时）与 `npm run build:web`（→ `apps/web/dist`，8080 托管）。改完要在 8080 看到效果必须重新构建。
+1. **只有一份前端构建**：`npm run dev:web`（5173，Vite 热更新，`/api` 代理到 8787）；需要单端口产物时 `npm run build` 生成 `dist/`，用 `npm run dev:sites` 预览。
 2. **shared 会被复制**：改 `packages/shared/src` 后跑 `npm run sync:shared`，否则扩展跑的仍是旧副本；`scripts/build-sites.js` 会自动同步。
-3. **两套服务端实现**：`apps/server/src/index.js`（内存）与 `worker/index.js`（D1）是平行实现，互不 import。改协议常量/加密只改 shared；改路由、认证、房间规则要**两边都改**。差异清单见 ARCHITECTURE.md 第 9.5 节。
+3. **只有一套服务端**：`worker/index.js`。改协议常量/加密在 `packages/shared`；改路由、认证、房间规则只改 Worker 和 D1 迁移，本地与托管同时生效。
 4. **扩展有两份 `BRIDGE_VERSION`**：`src/feed.js` 与 `content/feed.js` 必须同时改。
 5. **不要给播放位置建 React state**：它每秒变化多次，走外部 store；进度条拖动只改 DOM。
+6. **本地房间是轮询的**：消息最多 1 秒延迟，和生产一致，不要按"瞬时"去设计交互。
 
 ---
 
@@ -368,7 +363,7 @@ PORT=8080 AGENT_PORT=8081 npm run start
 - 必须有**一台**电脑在运行扩展、且浏览器里有已登录的 x.com 会话（扩展会自动静默补）。
 - 公开房间**没有保密性**：知道房间号就能解密，仅供明确想要公开分享的场景使用。
 - 账号**没有密码**：任何人输入同一个用户名都进入同一账号。用户名只用于标记，不是身份凭证。
-- 账号与房间默认只存内存（Node），重启即清空；托管版本存 D1。
+- 账号与房间存在 D1；本地开发用的是 `.sites-local/watchtogether.sqlite`，删掉即可重置。
 - 默认管理员口令 `admin` / `admin` 是占位符，公开部署前必须替换。
 - 没有密钥轮换、成员移除、转发前向保密；局域网默认无 TLS，公网必须上 HTTPS/WSS。
 - 应用层加密不改变这一点：ISP/网络审查者仍能看到 `video.twimg.com` 的域名、SNI 与视频流量。

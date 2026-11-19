@@ -48,7 +48,7 @@ function validateComputerConfig(input) {
   } catch {
     throw new Error('bad agentUrl');
   }
-  if (!['ws:', 'wss:', 'https:', 'http:'].includes(agentUrl.protocol)) {
+  if (!['http:', 'https:'].includes(agentUrl.protocol)) {
     throw new Error('bad agentUrl protocol');
   }
   const computerToken = String(input.computerToken || '');

@@ -1,8 +1,9 @@
 # WatchTogether on Sites
 
-The original Node/Socket.IO service remains under `apps/server`. `npm run dev`
-still runs that local development mode. The Sites build uses a Worker and D1
-instead, with the same React UI, room encryption, queue and resolver messages.
+The Worker under `worker/index.js` is now the only service. `npm run dev` runs
+that same Worker source locally against a SQLite shim, so development and
+deployment share one implementation. The Sites build wraps it with D1 and the
+embedded React UI; room encryption, queue and resolver messages are unchanged.
 
 ## Backup before migration
 
@@ -31,12 +32,11 @@ D1 runtime. The Worker build embeds frontend assets so it needs no undeclared
 asset binding. D1 is declared as `DB` in `.openai/hosting.json`; Sites applies
 the schema-only SQL migrations under `drizzle/` during publication.
 
-For the existing M2 suite against a running Sites preview, set `SITES_MODE=1`,
-`BASE_URL=http://127.0.0.1:8787`, and `AGENT_URL=http://127.0.0.1:8787/api`, then
+For the existing M2 suite against a running Sites preview or a local
+`npm run dev:api`, leave `BASE_URL` at its default (`http://127.0.0.1:8787`) and
 run `npm run m2:check`. This tests the actual extension resolver with mocked X
 responses, encrypted messages, shared queue controls and room closure.
 
-`npm run build:web` produces the original frontend for the Node service.
 `npm run library:check`, `npm run bridge:check` and `npm run xapi:check` cover
 the account library envelope, the x.com tab bridge and X queryId lookup without
 a server.
@@ -73,9 +73,8 @@ marked `is_admin` in `account_tokens`. Ordinary login refuses the username
 accounts, `DELETE /api/admin/users/:id` deletes a viewer and its rooms,
 sessions and tokens, `GET /api/admin/rooms` lists every active room, and
 `DELETE /api/admin/rooms/:id` destroys one. The computer account itself cannot
-be deleted. There are no admin routes on the Node development server, so the
-entry only works on the hosted Site. The default credentials are a placeholder:
-change them before any public deployment.
+be deleted. The default credentials are a placeholder: change them before any
+public deployment.
 
 ## Personal library (favorites, keywords and seen history)
 
@@ -99,8 +98,8 @@ with no recovery code to copy. Existing per-browser caches
 (`wt:favorites:v1:*`, `wt:topics:v1:*`, `wt:seen:v1:*`) stay as offline copies;
 the UI merges them on pull and uploads local-only entries. Records written by
 the earlier random-key build cannot be opened and are replaced by the local
-copy. The Node development server implements the same routes with an in-memory
-map, so the UI behaves identically before deployment.
+copy. The local development API (`npm run dev:api`) implements the same routes
+against the same D1 schema, so the UI behaves identically before deployment.
 
 The `seen` list keeps the latest 1,000 tweet/media IDs per account. Viewers also
 broadcast `seen:state` in the room — `{ userId, bloom, count }`, where `bloom`
@@ -209,7 +208,7 @@ with cascading deletion and a takeover cleanup trigger. This is separate from
 `envelopes`; it never allocates history sequence numbers or updates room activity
 or session heartbeats.
 
-Both backends accept the existing opaque envelope fields
+The Worker accepts the existing opaque envelope fields
 `{ v: 1, roomId, senderId, clientSeq, nonce, ciphertext }` extended with
 `{ channel: 'signal', slot: 'status' | 'request' | 'response', sessionId }`.
 `senderId` and the nonempty `sessionId` must exactly match the authenticated,
@@ -217,16 +216,13 @@ currently joined web session (the page's joined session ID, not its bearer token
 or token hash). Agents cannot publish signals. Status/request ciphertext is
 limited to 16,384 base64url characters; response uses the existing envelope cap.
 Unknown fields are never relayed. No plaintext playback state is accepted or
-interpreted by either server.
+interpreted by the server.
 
-- Node accepts `room:signal(payload, ack)` and acknowledges `{ ok: true }` or
-  `{ ok: false, error }`; accepted updates fan out only to web sockets as
-  `room:signal`. Its `room:snapshot` adds `signalSupported: true` and `signals`.
-- Worker accepts `POST /api/rooms/:id/signals` with the room web-session Bearer
-  credential and returns `{ ok: true }`; errors use the normal HTTP `{ error }`
-  response (`429 signal_rate_limited` for a newer update within 250 ms).
-  Join/poll snapshots add `signalSupported: true` and `signals` independently
-  of the history cursor.
+- The Worker accepts `POST /api/rooms/:id/signals` with the room web-session
+  Bearer credential and returns `{ ok: true }`; errors use the normal HTTP
+  `{ error }` response (`429 signal_rate_limited` for a newer update within
+  250 ms). Join/poll snapshots add `signalSupported: true` and `signals`
+  independently of the history cursor.
 
 Each accepted signal is server-stamped with `serverTime` and
 `expiresAt = serverTime + 10000`. Only the latest update per authenticated
@@ -240,9 +236,9 @@ rows. History endpoints reject `channel: 'signal'` instead of silently inserting
 it into durable room history. Signals do not keep an otherwise idle room alive.
 
 Run `npm run sites:check` for actual Worker HTTP/SQL authorization, spoofing,
-slot limits, rate/sequence/TTL and lifecycle tests. Run
-`node scripts/node-signals-check.js` for a short-lived Node Socket.IO integration
-check; it starts an isolated child service and shuts it down in `finally`.
+slot limits, rate/sequence/TTL and lifecycle tests. Run `npm run signals:check`
+for the signal-specific integration check; it starts the Worker in-process
+against an in-memory D1 shim and shuts everything down in `finally`.
 
 ## Extension
 
@@ -250,8 +246,8 @@ Reload `apps/extension` from Chrome's extension manager after updating. Sign in
 with the `电脑` account on the hosted home page and pair the extension once; it
 stays online and serves every room the account can see. Re-pairing is only needed
 after moving to a different Site origin or clearing extension storage. The
-extension supports the old local WebSocket transport and the new HTTPS polling
-transport. Hosted origins must be explicitly listed in both `manifest.json`
+extension uses the HTTPS polling transport for both local and hosted origins.
+Hosted origins must be explicitly listed in both `manifest.json`
 (`host_permissions` and `externally_connectable`) and `src/sites-origins.js`,
 which `background.js` imports; run
 `node scripts/configure-extension-origin.js https://your-origin` instead of

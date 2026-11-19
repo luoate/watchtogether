@@ -4,7 +4,7 @@
 // line; the hook is handed them and reads live values through depsRef.
 import { useEffect, useRef } from 'react';
 import { MAX_QUEUE_ITEMS, MSG, randomId } from '@wt/shared';
-import { roomConnection } from '../transport.js';
+import { pollingRoom } from '@wt/shared';
 import { sendRoomEvent } from '../interaction.js';
 import { SERVER_URL } from '../config.js';
 import { roomPositionMs } from '../playback-clock.js';
@@ -69,10 +69,7 @@ export function useRoomLifecycle(deps) {
     if (socketRef.current?.active) return;
 
     socketRef.current?.disconnect();
-    const socket = roomConnection(SERVER_URL, {
-      transports: ['websocket'],
-      reconnection: true,
-    });
+    const socket = pollingRoom(SERVER_URL);
     socketRef.current = socket;
     clockSampleAtRef.current = 0;
     clockSamplesRef.current = [];

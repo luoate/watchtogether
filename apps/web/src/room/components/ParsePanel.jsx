@@ -67,7 +67,7 @@ export default function ParsePanel({
             className="input"
             value={tweetId}
             onChange={(event) => onTweetId(event.target.value)}
-            placeholder="https://x.com/Tessatosx/status/2121133119130751111/video/1"
+            placeholder="https://x.com/xxx/status/1111111111111111111/video/1"
             autoComplete="off"
             spellCheck={false}
           />
