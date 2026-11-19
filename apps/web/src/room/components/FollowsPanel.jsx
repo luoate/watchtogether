@@ -7,7 +7,7 @@ import { memo, useState } from 'react';
 import { Icon } from '../../icons.jsx';
 import { formatRelativeTime } from '../../utils/time.js';
 
-const PREVIEW_COUNT = 3;
+const PREVIEW_COUNT = 1;
 
 // X videos have no title field, so the first line of the post is the card title
 // and the remaining lines are its description.

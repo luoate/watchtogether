@@ -14,6 +14,7 @@ import {
   cleanFollowFeed,
   cleanFollowRequest,
   cleanFollows,
+  followPageRequest,
   followPagingFromReply,
   compareIds,
   feedStateFromCache,
@@ -438,6 +439,35 @@ const now = 1_735_689_600_000;
     wrongKey = true;
   }
   assert(wrongKey, 'another reply key cannot open the reply');
+}
+
+// 17. The next refresh continues the page it was on. An empty cursor does not
+// mean "start over": only an exhausted pager returns to the newest page.
+{
+  const fresh = followPageRequest(undefined);
+  assert(fresh.restart && fresh.cursor === '' && fresh.exclude.length === 0,
+    'a session starts at the newest page');
+
+  const shown = ['100003', '100002', '100001'];
+  const samePage = followPageRequest({ cursor: '', exhausted: false, shown });
+  assert(!samePage.restart, 'a pager with videos left on its page does not restart');
+  assert(samePage.cursor === '', 'the empty cursor is sent back so the page is refetched');
+  assert(samePage.exclude.join(',') === '100003,100002,100001',
+    'the ids already shown are excluded on the refetch');
+
+  const older = followPageRequest({ cursor: 'DAAJ', exhausted: false, shown });
+  assert(!older.restart && older.cursor === 'DAAJ', 'a cursor continues to the next page');
+  assert(older.exclude.length === shown.length, 'a paging request still excludes shown ids');
+
+  const done = followPageRequest({ cursor: 'DAAJ', exhausted: true, shown });
+  assert(done.restart && done.cursor === '' && done.exclude.length === 0,
+    'an exhausted author goes back to the newest page');
+
+  const capped = followPageRequest({
+    cursor: 'DAAJ',
+    shown: Array.from({ length: FOLLOW_EXCLUDE_MAX + 5 }, (_, index) => `1000${String(index).padStart(2, '0')}`),
+  });
+  assert(capped.exclude.length === FOLLOW_EXCLUDE_MAX, 'the exclusion list is capped');
 }
 
 console.log(`follows-check: ${passed} assertions passed`);

@@ -19,6 +19,7 @@ import {
   MSG,
   b64urlEncode,
   feedStateFromCache,
+  followPageRequest,
   followPagingFromReply,
   handleKey,
   normalizeHandle,
@@ -160,7 +161,7 @@ export function useFollows({
       ...(Array.isArray(pager.shown) ? pager.shown : []),
       ...items.map((item) => item.id),
     ])].slice(-FOLLOW_EXCLUDE_MAX);
-    const batch = request.cursor ? (pager.batch || 1) + 1 : 1;
+    const batch = request.restart ? 1 : (pager.batch || 1) + 1;
     pagerRef.current[key] = {
       cursor: group?.cursor || '',
       exhausted: group?.exhausted === true || items.length === 0,
@@ -173,7 +174,7 @@ export function useFollows({
         ...current,
         [key]: { handle, items, checkedAt: fetchedAt, batch },
       }));
-    } else if (!previous || request.cursor) {
+    } else if (!previous || !request.restart) {
       // An older page with nothing left: keep the cards on screen.
       setNotice(`${handle} 没有更早的视频了；再点一次刷新会回到最新一批`);
     } else {
@@ -195,7 +196,7 @@ export function useFollows({
       };
     }));
 
-    if (!request.cursor && items.length) {
+    if (request.restart && items.length) {
       depsRef.current.onCacheChange?.({
         v: 1,
         updatedAt: fetchedAt,
@@ -261,13 +262,13 @@ export function useFollows({
     const key = handle.toLowerCase();
     if (busyRef.current) return;
 
-    const pager = pagerRef.current[key];
-    const restart = !pager || pager.exhausted || !pager.cursor;
+    const next = followPageRequest(pagerRef.current[key]);
     const request = {
       handles: [handle],
-      cursor: restart ? '' : pager.cursor,
-      exclude: restart ? [] : pager.shown,
+      cursor: next.cursor,
+      exclude: next.exclude,
       limit: FOLLOW_PAGE_SIZE,
+      restart: next.restart,
     };
 
     beginBusy(key);

@@ -274,6 +274,26 @@ export function pageFollowItems(items, exclude, limit = FOLLOW_PAGE_SIZE) {
   return out.slice(0, limit);
 }
 
+// Where one author's next refresh starts. Only a finished pager (or none) goes
+// back to the newest page; a pager that still has videos on its current page
+// refetches that page and excludes the ids already shown. The cursor is empty
+// exactly when the extension used up the current page's unseen videos, so it
+// must not by itself mean "start over".
+export function followPageRequest(pager) {
+  if (!pager || pager.exhausted === true) return { restart: true, cursor: '', exclude: [] };
+  const cursor = typeof pager.cursor === 'string' ? pager.cursor.slice(0, FOLLOW_CURSOR_MAX) : '';
+  const exclude = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(pager.shown) ? pager.shown : []) {
+    const id = itemId(raw);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    exclude.push(id);
+    if (exclude.length >= FOLLOW_EXCLUDE_MAX) break;
+  }
+  return { restart: false, cursor, exclude };
+}
+
 function isHttpsHost(url, hostname) {
   try {
     const parsed = new URL(url);
