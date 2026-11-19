@@ -31,6 +31,7 @@
     "settings:check": "node scripts/settings-check.js",
     "computer-settings:check": "node scripts/computer-settings-check.js",
     "library:check": "node scripts/library-check.js",
+    "follows:check": "node scripts/follows-check.js",
     "crypto:check": "node scripts/crypto-check.js",
     "sync:shared": "node scripts/sync-shared.js"
   },

@@ -1,0 +1,486 @@
+// Followed X authors. Pure functions shared by the page (storage, panel) and
+// the extension (feed fetch). A follow is only ever a handle plus the bookkeeping
+// needed to tell "new since last check" apart from "seen before"; nothing here
+// touches the room.
+
+export const FOLLOWS_LIMIT = 50;
+// X's search parser accepts a handful of from: clauses per query. Four keeps
+// the query short enough for the page's 500-character limit with long handles.
+export const FOLLOW_QUERY_BATCH = 4;
+export const FOLLOW_QUERY_MAX = 480;
+// One refresh asks for this many authors; the rest wait for the next round.
+export const FOLLOW_FETCH_MAX = 8;
+// One author's refresh page: the newest ten, then ten older on the next click.
+export const FOLLOW_PAGE_SIZE = 10;
+// The extension walks at most this many SearchTimeline pages to fill a page.
+export const FOLLOW_PAGE_MAX_PAGES = 4;
+// Ids a paging request may exclude (several pages of previously shown videos).
+export const FOLLOW_EXCLUDE_MAX = 40;
+export const FOLLOW_CURSOR_MAX = 4000;
+export const FOLLOW_ITEMS_PER_HANDLE = FOLLOW_PAGE_SIZE;
+
+const HANDLE_RE = /^[A-Za-z0-9_]{1,30}$/;
+// First path segments that are site features, not accounts.
+const RESERVED = new Set([
+  'i', 'home', 'explore', 'search', 'settings', 'notifications', 'messages',
+  'compose', 'login', 'logout', 'signup', 'tos', 'privacy', 'hashtag', 'intent',
+  'share', 'about', 'jobs', 'download',
+]);
+
+// Accepts `@alice`, `alice`, `https://x.com/alice`, `x.com/alice/video/1`.
+// Returns the handle with its original casing, or '' when it is not one.
+export function normalizeHandle(value) {
+  let text = String(value || '').trim().replace(/^@+/, '');
+  if (!text) return '';
+  if (/^(?:https?:\/\/)?(?:www\.)?(?:x|twitter)\.com\//i.test(text)) {
+    let url;
+    try {
+      url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    } catch {
+      return '';
+    }
+    if (!/(^|\.)(x|twitter)\.com$/i.test(url.hostname)) return '';
+    const first = url.pathname.split('/').filter(Boolean)[0] || '';
+    text = first;
+  }
+  if (!HANDLE_RE.test(text)) return '';
+  if (RESERVED.has(text.toLowerCase())) return '';
+  return text;
+}
+
+// Handles are case-insensitive on X; this is the dedupe key.
+export function handleKey(value) {
+  return normalizeHandle(value).toLowerCase();
+}
+
+function cleanText(value, max) {
+  return String(value || '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+// Post text keeps its line breaks: the first line is the card's title and the
+// rest is its description.
+function cleanMultiline(value, max) {
+  return String(value || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+function timestamp(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+// X gives post times as strings ("Wed Oct 10 20:19:24 +0000 2018"). Numbers are
+// accepted as milliseconds, or seconds when they are clearly too small.
+function createdAtMs(value) {
+  const n = Number(value);
+  if (Number.isFinite(n) && n > 0) return Math.floor(n > 1e11 ? n : n * 1000);
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function itemId(value) {
+  const id = String(value || '');
+  return /^\d{5,25}$/.test(id) ? id : '';
+}
+
+export function cleanFollow(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const handle = normalizeHandle(raw.handle);
+  if (!handle) return null;
+  const avatar = String(raw.avatar || '');
+  return {
+    handle,
+    name: cleanText(raw.name, 60),
+    avatar: /^https:\/\/pbs\.twimg\.com\//.test(avatar) ? avatar : '',
+    addedAt: timestamp(raw.addedAt),
+    lastCheckedAt: timestamp(raw.lastCheckedAt),
+    lastItemId: itemId(raw.lastItemId),
+    muted: raw.muted === true,
+  };
+}
+
+export function cleanFollows(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    const entry = cleanFollow(raw);
+    if (!entry) continue;
+    const key = entry.handle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+    if (out.length >= FOLLOWS_LIMIT) break;
+  }
+  return out;
+}
+
+function earlier(a, b) {
+  const values = [a, b].filter((v) => v > 0);
+  return values.length ? Math.min(...values) : 0;
+}
+
+// Merge used when the account library arrives from another device. The local
+// order wins; per-handle progress takes the newer value from either device so a
+// refresh on one device is not undone by another.
+export function mergeFollows(primary, secondary) {
+  const out = [];
+  const index = new Map();
+  for (const raw of [
+    ...(Array.isArray(primary) ? primary : []),
+    ...(Array.isArray(secondary) ? secondary : []),
+  ]) {
+    const entry = cleanFollow(raw);
+    if (!entry) continue;
+    const key = entry.handle.toLowerCase();
+    const current = index.get(key);
+    if (!current) {
+      index.set(key, entry);
+      out.push(entry);
+      continue;
+    }
+    current.addedAt = earlier(current.addedAt, entry.addedAt);
+    current.name = current.name || entry.name;
+    current.avatar = current.avatar || entry.avatar;
+    current.muted = current.muted && entry.muted;
+    if (entry.lastCheckedAt > current.lastCheckedAt) {
+      current.lastCheckedAt = entry.lastCheckedAt;
+      current.lastItemId = entry.lastItemId || current.lastItemId;
+    } else if (entry.lastCheckedAt === current.lastCheckedAt
+      && compareIds(entry.lastItemId, current.lastItemId) > 0) {
+      current.lastItemId = entry.lastItemId;
+    }
+  }
+  return out;
+}
+
+export function toggleFollow(follows, raw) {
+  const list = Array.isArray(follows) ? follows : [];
+  const entry = cleanFollow({ ...raw, addedAt: raw?.addedAt || Date.now() });
+  if (!entry) return { follows: list, added: false, changed: false, reason: 'invalid' };
+  const key = entry.handle.toLowerCase();
+  if (list.some((f) => f.handle.toLowerCase() === key)) {
+    return {
+      follows: list.filter((f) => f.handle.toLowerCase() !== key),
+      added: false,
+      changed: true,
+    };
+  }
+  if (list.length >= FOLLOWS_LIMIT) {
+    return { follows: list, added: false, changed: false, reason: 'full' };
+  }
+  return { follows: [entry, ...list], added: true, changed: true };
+}
+
+export function removeFollow(follows, handle) {
+  const key = handleKey(handle);
+  if (!key) return Array.isArray(follows) ? follows : [];
+  return (Array.isArray(follows) ? follows : [])
+    .filter((entry) => entry.handle.toLowerCase() !== key);
+}
+
+// Order-authoritative comparison for tweet ids (Twitter ids are snowflakes:
+// more digits first, then lexicographic within the same length).
+export function compareIds(a, b) {
+  const x = itemId(a);
+  const y = itemId(b);
+  if (!x || !y) return x ? 1 : y ? -1 : 0;
+  if (x.length !== y.length) return x.length - y.length;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+export function followQuery(handles) {
+  const list = (Array.isArray(handles) ? handles : [])
+    .map(normalizeHandle)
+    .filter(Boolean);
+  if (!list.length) return '';
+  if (list.length === 1) return `from:${list[0]} filter:videos`;
+  return `(${list.map((h) => `from:${h}`).join(' OR ')}) filter:videos`;
+}
+
+// Splits the refresh batch into queries X will parse. Length is checked against
+// the real query string so a few 30-character handles cannot silently truncate.
+export function followQueryBatches(handles) {
+  const batches = [];
+  let current = [];
+  for (const handle of (Array.isArray(handles) ? handles : []).map(normalizeHandle).filter(Boolean)) {
+    const next = [...current, handle];
+    const tooLong = current.length > 0
+      && (next.length > FOLLOW_QUERY_BATCH || followQuery(next).length > FOLLOW_QUERY_MAX);
+    if (tooLong) {
+      batches.push(current);
+      current = [handle];
+    } else {
+      current = next;
+    }
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
+
+// Groups raw search items by requested author, newest first, up to `perHandle`.
+// Authors with no result keep an empty list so the panel can say so.
+export function groupFollowItems(items, handles, perHandle = FOLLOW_ITEMS_PER_HANDLE) {
+  const wanted = new Map();
+  for (const raw of Array.isArray(handles) ? handles : []) {
+    const handle = normalizeHandle(raw);
+    if (handle) wanted.set(handle.toLowerCase(), handle);
+  }
+  const groups = new Map([...wanted.keys()].map((key) => [key, []]));
+  for (const item of Array.isArray(items) ? items : []) {
+    const key = handleKey(item?.screenName || item?.handle);
+    if (!key || !groups.has(key)) continue;
+    if (!itemId(item?.id)) continue;
+    groups.get(key).push(item);
+  }
+  const out = [];
+  for (const [key, list] of groups) {
+    const seen = new Set();
+    const picked = [];
+    for (const item of list.sort((a, b) => compareIds(b.id, a.id))) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      picked.push(item);
+      if (picked.length >= perHandle) break;
+    }
+    out.push({ handle: wanted.get(key), items: picked });
+  }
+  return out;
+}
+
+// One page for one author: the items the panel has not shown yet, newest first.
+// `exclude` holds ids from earlier batches of the same session, so a paging
+// request that has to refetch a page never repeats a card.
+export function pageFollowItems(items, exclude, limit = FOLLOW_PAGE_SIZE) {
+  const blocked = new Set();
+  for (const raw of Array.isArray(exclude) ? exclude : []) {
+    const id = itemId(raw);
+    if (id) blocked.add(id);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(items) ? [...items] : []) {
+    const id = itemId(item?.id);
+    if (!id || blocked.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(item);
+  }
+  out.sort((a, b) => compareIds(b.id, a.id));
+  return out.slice(0, limit);
+}
+
+function isHttpsHost(url, hostname) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && parsed.hostname === hostname;
+  } catch {
+    return false;
+  }
+}
+
+function aspectRatio(raw) {
+  if (!Array.isArray(raw) || raw.length !== 2) return 0;
+  const width = Number(raw[0]);
+  const height = Number(raw[1]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0;
+  return Math.min(3, Math.max(0.33, width / height));
+}
+
+// A video item reduced to the fields the queue protocol uses. Only direct X CDN
+// URLs are accepted, so a hostile search result cannot point the player
+// elsewhere. Shared so the page, the extension and the cached feed agree.
+export function cleanFeedItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = itemId(raw.id);
+  if (!id) return null;
+  const seen = new Set();
+  const variants = (Array.isArray(raw.variants) ? raw.variants : [])
+    .filter((variant) => typeof variant?.url === 'string' && isHttpsHost(variant.url, 'video.twimg.com'))
+    .filter((variant) => {
+      if (seen.has(variant.url)) return false;
+      seen.add(variant.url);
+      return true;
+    })
+    .slice(0, 8)
+    .map((variant) => ({
+      url: variant.url,
+      bitrate: Number(variant.bitrate) || 0,
+      contentType: 'video/mp4',
+    }))
+    .sort((a, b) => b.bitrate - a.bitrate);
+  if (!variants.length) return null;
+  const poster = String(raw.poster || '');
+  return {
+    id,
+    handle: String(raw.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30),
+    text: cleanMultiline(raw.text, 300),
+    poster: isHttpsHost(poster, 'pbs.twimg.com') ? poster : '',
+    aspect: aspectRatio(raw.aspect),
+    createdAt: createdAtMs(raw.createdAt),
+    variants,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Refresh cache. Only a device that runs the extension can ask X, so it writes
+// the result here and every other device reads it from the encrypted account
+// library. The cache is derived data: "new" is still measured per device
+// against that device's own lastItemId.
+// ---------------------------------------------------------------------------
+
+export const FOLLOW_FEED_CACHE_VERSION = 1;
+
+export function cleanFollowFeed(raw) {
+  const groups = [];
+  const seen = new Set();
+  for (const group of Array.isArray(raw?.groups) ? raw.groups : []) {
+    const handle = normalizeHandle(group?.handle);
+    if (!handle) continue;
+    const key = handle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const items = [];
+    const ids = new Set();
+    for (const candidate of Array.isArray(group.items) ? group.items : []) {
+      const item = cleanFeedItem(candidate);
+      if (!item || ids.has(item.id)) continue;
+      ids.add(item.id);
+      items.push(item);
+      if (items.length >= FOLLOW_ITEMS_PER_HANDLE) break;
+    }
+    groups.push({ handle, checkedAt: timestamp(group.checkedAt), items });
+    if (groups.length >= FOLLOWS_LIMIT) break;
+  }
+  return {
+    v: FOLLOW_FEED_CACHE_VERSION,
+    updatedAt: timestamp(raw?.updatedAt),
+    groups,
+  };
+}
+
+// A new batch replaces the entries it covered and leaves the rest alone.
+export function mergeFollowFeed(base, update) {
+  const out = cleanFollowFeed(base);
+  const incoming = cleanFollowFeed(update);
+  const index = new Map(out.groups.map((group, at) => [group.handle.toLowerCase(), at]));
+  for (const group of incoming.groups) {
+    const key = group.handle.toLowerCase();
+    if (index.has(key)) {
+      const at = index.get(key);
+      if (group.checkedAt > out.groups[at].checkedAt) out.groups[at] = group;
+    } else {
+      index.set(key, out.groups.length);
+      out.groups.push(group);
+    }
+  }
+  out.updatedAt = Math.max(out.updatedAt, incoming.updatedAt);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Phone → computer refresh request. The request and its reply travel as room
+// events, but only the sender's sealed payload carries handles; the room sees
+// an opaque blob. These helpers validate the plaintext after decryption, so a
+// malformed or replayed request cannot make the computer fetch anything else.
+// ---------------------------------------------------------------------------
+
+export const FOLLOW_REQUEST_VERSION = 1;
+const REQUEST_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+// b64url of a 32-byte key: 43 characters, no padding.
+const REPLY_KEY_RE = /^[A-Za-z0-9_-]{43}$/;
+
+export function cleanFollowRequest(raw) {
+  if (!raw || raw.v !== FOLLOW_REQUEST_VERSION) return null;
+  const requestId = String(raw.requestId || '');
+  if (!REQUEST_ID_RE.test(requestId)) return null;
+  const replyKey = String(raw.replyKey || '');
+  if (!REPLY_KEY_RE.test(replyKey)) return null;
+  const handles = [];
+  const seen = new Set();
+  for (const candidate of Array.isArray(raw.handles) ? raw.handles : []) {
+    const handle = normalizeHandle(candidate);
+    if (!handle) continue;
+    const key = handle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    handles.push(handle);
+    if (handles.length >= FOLLOW_FETCH_MAX) break;
+  }
+  if (!handles.length) return null;
+
+  // Paging fields. A request without them is the older "one batch" refresh.
+  const cursor = typeof raw.cursor === 'string' ? raw.cursor.slice(0, FOLLOW_CURSOR_MAX) : '';
+  const exclude = [];
+  const excluded = new Set();
+  for (const candidate of Array.isArray(raw.exclude) ? raw.exclude : []) {
+    const id = itemId(candidate);
+    if (!id || excluded.has(id)) continue;
+    excluded.add(id);
+    exclude.push(id);
+    if (exclude.length >= FOLLOW_EXCLUDE_MAX) break;
+  }
+  const wanted = Math.floor(Number(raw.limit));
+  const limit = Number.isFinite(wanted)
+    ? Math.min(FOLLOW_PAGE_SIZE * 2, Math.max(1, wanted))
+    : FOLLOW_PAGE_SIZE;
+  return { v: FOLLOW_REQUEST_VERSION, requestId, handles, replyKey, cursor, exclude, limit };
+}
+
+// The decrypted reply as one page per author, including the cursor the next
+// refresh continues from. A reply answering another request is discarded.
+export function followPagingFromReply(raw, requestId) {
+  if (!raw || raw.v !== FOLLOW_REQUEST_VERSION) return null;
+  if (requestId && String(raw.requestId || '') !== requestId) return null;
+  const fetchedAt = timestamp(raw.fetchedAt);
+  if (!fetchedAt) return null;
+  const groups = [];
+  const seen = new Set();
+  for (const group of Array.isArray(raw.groups) ? raw.groups : []) {
+    const handle = normalizeHandle(group?.handle);
+    if (!handle) continue;
+    const key = handle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const items = [];
+    const ids = new Set();
+    for (const candidate of Array.isArray(group.items) ? group.items : []) {
+      const item = cleanFeedItem(candidate);
+      if (!item || ids.has(item.id)) continue;
+      ids.add(item.id);
+      items.push(item);
+      if (items.length >= FOLLOW_PAGE_SIZE) break;
+    }
+    groups.push({
+      handle,
+      items,
+      cursor: typeof group.cursor === 'string' ? group.cursor.slice(0, FOLLOW_CURSOR_MAX) : '',
+      exhausted: group.exhausted === true,
+    });
+    if (groups.length >= FOLLOWS_LIMIT) break;
+  }
+  return { fetchedAt, groups };
+}
+
+// The feed a device without the extension shows: the newest page stored in the
+// account library by whichever device last fetched it.
+export function feedStateFromCache(cache, follows) {
+  const byKey = new Map(
+    cleanFollowFeed(cache).groups.map((group) => [group.handle.toLowerCase(), group]),
+  );
+  const out = {};
+  for (const entry of cleanFollows(follows)) {
+    const group = byKey.get(entry.handle.toLowerCase());
+    if (!group) continue;
+    out[entry.handle.toLowerCase()] = {
+      handle: entry.handle,
+      items: group.items,
+      checkedAt: group.checkedAt,
+    };
+  }
+  return out;
+}

@@ -4,18 +4,20 @@ import {
   saveComputerSettings,
   startComputer,
 } from './src/computer.js';
+import { fetchFollowFeed } from './src/follow-feed.js';
 import { loadAgentSettings } from './src/settings.js';
 import { SITE_ORIGINS } from './src/sites-origins.js';
 
 const ALLOWED_ORIGINS = new Set([
   'http://localhost:5173',
   'http://127.0.0.1:5173',
+  'http://10.122.226.75:5173',
   'http://127.0.0.1:8787',
   ...SITE_ORIGINS,
 ]);
 
 chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
-  if (!message || message.type !== 'wt-pair') return false;
+  if (!message || (message.type !== 'wt-pair' && message.type !== 'wt-follow-feed')) return false;
 
   let origin = sender.origin || '';
   if (!origin && sender.url) {
@@ -28,6 +30,23 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
   if (!ALLOWED_ORIGINS.has(origin)) {
     sendResponse({ ok: false, error: `origin_not_allowed:${origin || 'unknown'}` });
     return false;
+  }
+
+  // The follow list stays on this machine: the page asks the extension directly
+  // instead of sending a room message, so no other participant learns it.
+  if (message.type === 'wt-follow-feed') {
+    fetchFollowFeed({
+      handles: message.handles,
+      cursor: message.cursor,
+      exclude: message.exclude,
+      limit: message.limit,
+    })
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({
+        ok: false,
+        error: String(error?.message || error).slice(0, 400),
+      }));
+    return true;
   }
 
   try {

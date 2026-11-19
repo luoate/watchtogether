@@ -26,7 +26,7 @@ function Player({
   roomState, duration,
   // Player UI
   isFullscreen, theater, moreOpen, debugVisible, debugStore, qualityPref,
-  favoriteActive, exploreNextBusy, agentConnected,
+  favoriteActive, followAuthorActive, exploreNextBusy, agentConnected,
   queueLength, queueCursor, syncLabel, syncTone, syncTitle,
 }) {
   const positionMs = useSyncExternalStore(positionStore.subscribe, positionStore.get);
@@ -363,6 +363,17 @@ function Player({
               <span className={`sync-dot ${syncTone}`} />
               {syncLabel}
             </span>
+            <button
+              type="button"
+              className={`icon-button follow-author-icon${followAuthorActive ? ' active' : ''}`}
+              onClick={() => api.current.toggleFollowAuthor(currentItem)}
+              disabled={!currentItem?.handle}
+              title={followAuthorActive ? `取消关注 @${currentItem?.handle || ''}` : `关注 @${currentItem?.handle || ''}，在“关注”里看新视频`}
+              aria-label={followAuthorActive ? '取消关注这个作者' : '关注这个作者'}
+              aria-pressed={followAuthorActive}
+            >
+              <Icon name={followAuthorActive ? 'user-check' : 'user-plus'} size={17} />
+            </button>
             <button
               type="button"
               className={`icon-button favorite-icon${favoriteActive ? ' active' : ''}`}

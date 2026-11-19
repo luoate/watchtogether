@@ -42,6 +42,7 @@
     "matches": [
       "http://localhost/*",
       "http://127.0.0.1/*",
+      "http://10.122.226.75/*",
       "https://watchtogether.flaredpond2.chatgpt.site/*"
     ]
   },

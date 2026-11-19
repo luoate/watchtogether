@@ -18,6 +18,8 @@ export const MSG = Object.freeze({
   SEARCH_ITEMS: 'search:items',
   RECOMMEND_REQUEST: 'recommend:request',
   RECOMMEND_ITEMS: 'recommend:items',
+  FOLLOW_REQUEST: 'follow:request',
+  FOLLOW_ITEMS: 'follow:items',
   RECOMMEND_ACTION: 'recommend:action',
   RECOMMEND_SETTINGS: 'recommend:settings',
   SYNC_REQUEST: 'sync:request',

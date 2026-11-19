@@ -220,6 +220,8 @@ async function ensureRoomAgent(room) {
         if (!renewed?.token) throw new Error(renewed?.error || 'room_token_refresh_failed');
         return renewed.token;
       },
+      // Phones seal follow refreshes to this key; the agent opens them here.
+      computerPrivateKey: keyPair?.privateKey || null,
     });
     entry.agent = agent;
     agents.set(roomId, entry);

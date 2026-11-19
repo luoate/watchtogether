@@ -13,7 +13,7 @@
     // The old context may be gone; there is nothing to remove then.
   }
   globalThis.__wtFeedBridgeInstalled = true;
-  globalThis.__wtFeedBridgeVersion = 2;
+  globalThis.__wtFeedBridgeVersion = 3;
 
   function sendResponseSafe(sendResponse, payload) {
     try {
@@ -92,14 +92,14 @@
       const query = String(message.query || '')
         .replace(/[\u0000-\u001f\u007f]/g, ' ')
         .trim()
-        .slice(0, 120);
+        .slice(0, 500);
       if (!query) {
         sendResponseSafe(sendResponse, { ok: false, error: 'empty search query' });
         return false;
       }
       const cursor = typeof message.cursor === 'string' ? message.cursor.slice(0, 4000) : '';
 
-      api.searchVideos(query, cursor)
+      api.searchVideos(query, cursor, { product: message.product })
         .then((result) => {
           sendResponseSafe(sendResponse, {
             ok: true,

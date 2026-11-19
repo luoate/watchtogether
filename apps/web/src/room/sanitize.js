@@ -1,7 +1,7 @@
 // Input sanitization helpers extracted from App.jsx.
 // All functions are pure and fully testable without a browser or React.
 
-import { MAX_FEED_BATCH, MAX_QUEUE_ITEMS } from '@wt/shared';
+import { MAX_FEED_BATCH, MAX_QUEUE_ITEMS, cleanFeedItem } from '@wt/shared';
 
 import {
   MAX_SEARCH_QUERY,
@@ -11,79 +11,18 @@ import {
 
 export { MAX_SEARCH_QUERY, PREFETCH_TARGET_SECONDS, PREFETCH_MIN_START_SECONDS };
 
-// ---------------------------------------------------------------------------
-// URL / host validation
-// ---------------------------------------------------------------------------
-
-/** True when url uses https:// and exactly matches the expected hostname.
- *  Used to allowlist X CDN video URLs and poster images from untrusted sources. */
-export function isHttpsHost(url, hostname) {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.hostname === hostname;
-  } catch {
-    return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Sanitization
-// ---------------------------------------------------------------------------
-
-/** Validate and clamp an aspect ratio pair [width, height].
- *  Returns 0 when invalid, otherwise a value clamped to [0.33, 3]. */
-export function sanitizeAspect(raw) {
-  if (!Array.isArray(raw) || raw.length !== 2) return 0;
-  const width = Number(raw[0]);
-  const height = Number(raw[1]);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0;
-  return Math.min(3, Math.max(0.33, width / height));
-}
-
 /** Feed items arrive inside encrypted room messages, but the sender is still an
  *  untrusted room member. This sanitizer validates a raw video item and strips
  *  it down to the fields the room protocol uses.
  *
  *  Returns null when the item has no playable video variants or an invalid ID.
- *  Only direct X CDN video URLs and pbs.twimg.com posters are accepted.
+ *  Only direct X CDN video URLs and pbs.twimg.com posters are accepted —
+ *  cleanFeedItem is the shared implementation of that allowlist.
  *
  *  @param {*} raw  Any value from a decrypted envelope
  *  @returns {object|null} */
 export function sanitizeItem(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const id = String(raw.id || '');
-  if (!/^\d{5,25}$/.test(id)) return null;
-
-  // De-duplicate by URL, keep highest bitrate, cap at 8 variants.
-  const seen = new Set();
-  const variants = (Array.isArray(raw.variants) ? raw.variants : [])
-    .filter((variant) => typeof variant?.url === 'string' && isHttpsHost(variant.url, 'video.twimg.com'))
-    .filter((variant) => {
-      if (seen.has(variant.url)) return false;
-      seen.add(variant.url);
-      return true;
-    })
-    .slice(0, 8)
-    .map((variant) => ({
-      url: variant.url,
-      bitrate: Number(variant.bitrate) || 0,
-      contentType: 'video/mp4',
-    }))
-    .sort((a, b) => b.bitrate - a.bitrate);
-  if (!variants.length) return null;
-
-  const poster = String(raw.poster || '');
-  return {
-    id,
-    handle: String(raw.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30),
-    text: String(raw.text || '')
-      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-      .trim()
-      .slice(0, 1000),
-    poster: isHttpsHost(poster, 'pbs.twimg.com') ? poster : '',
-    aspect: sanitizeAspect(raw.aspect),
-    variants,
-  };
+  return cleanFeedItem(raw);
 }
 
 /** Apply sanitizeItem to each element of an array.

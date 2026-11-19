@@ -7,6 +7,9 @@ import {
   createCipher as createWebCryptoCipher,
   generateComputerKeyPair,
   generateRoomKey,
+  openFollowRequest,
+  randomBytes,
+  sealFollowReply,
   unwrapRoomKey,
   validateWrappedRoomKey,
   wrapRoomKey,
@@ -14,6 +17,8 @@ import {
 import { createNobleCipher } from '../apps/web/src/crypto.js';
 import {
   computerKeyIdNoble,
+  openFollowReplyNoble,
+  sealFollowRequestNoble,
   unwrapRoomKeyNoble,
   wrapRoomKeyNoble,
 } from '../apps/web/src/computer-key.js';
@@ -180,3 +185,36 @@ assert(shortWrapperRejected, 'wrapper accepted a short ciphertext');
 
 console.log('[ok] computer key ids match and wrappers round-trip across Web Crypto and noble');
 console.log('[ok] stale, cross-room, and tampered wrappers are rejected');
+
+// A phone on plain HTTP (noble) seals its follow request and opens the
+// extension's Web Crypto reply. The extension opens the noble request.
+const followPair = await generateComputerKeyPair();
+const followRequestId = 'f-cryptocheck';
+const followReplyKey = randomBytes(32);
+const followRequest = {
+  v: 1,
+  requestId: followRequestId,
+  handles: ['alice', 'bob'],
+  replyKey: b64urlEncode(followReplyKey),
+};
+const followSealedByNoble = sealFollowRequestNoble(followPair.publicKey, followRequest, followRequestId);
+const followOpenedByWeb = await openFollowRequest(followPair.privateKey, followRequestId, followSealedByNoble);
+assert(followOpenedByWeb.handles.join(',') === 'alice,bob', 'Web Crypto could not open a noble follow request');
+
+const followReply = await sealFollowReply(followReplyKey, followRequestId, {
+  v: 1,
+  requestId: followRequestId,
+  fetchedAt: 1,
+  groups: [],
+});
+const followReplyOpenedByNoble = openFollowReplyNoble(followReplyKey, followRequestId, followReply);
+assert(followReplyOpenedByNoble.fetchedAt === 1, 'noble could not open a Web Crypto follow reply');
+
+let followReplyMismatchRejected = false;
+try {
+  openFollowReplyNoble(followReplyKey, 'f-other1234', followReply);
+} catch {
+  followReplyMismatchRejected = true;
+}
+assert(followReplyMismatchRejected, 'a follow reply opened under another request id');
+console.log('[ok] follow request/reply round-trip across Web Crypto and noble');

@@ -21,7 +21,7 @@ const PING_TIMEOUT_MS = 2_000;
 const MAX_TABS = 8;
 // Keep in sync with content/feed.js. Bumping this makes the worker re-inject
 // tabs that still run an older content script.
-const BRIDGE_VERSION = 2;
+export const BRIDGE_VERSION = 3;
 const CONTENT_FILES = ['content/xapi.js', 'content/feed.js'];
 const X_HOME_URL = 'https://x.com/home';
 // Loading x.com cold (HTML, JS chunks, session restore) is slower than a
@@ -341,9 +341,9 @@ export async function fetchRelatedFromTab({ seedId, seedHandle, cursor }) {
   };
 }
 
-export async function searchVideosFromTab({ query, cursor }) {
+export async function searchVideosFromTab({ query, cursor, product }) {
   const reply = await askXTabs(
-    { type: 'wt-search', query, cursor },
+    { type: 'wt-search', query, cursor, product },
     '在 x.com 搜索视频',
     'search',
   );

@@ -15,6 +15,9 @@ import {
 } from './recommendation.js';
 import { resolveTweet } from './syndication.js';
 import { fetchRelatedFromTab, fetchTweetFromTab, searchVideosFromTab } from './feed.js';
+import { fetchFollowFeed } from './follow-feed.js';
+import { cleanFollowRequest } from './follows.js';
+import { openFollowRequest, sealFollowReply } from './computer-key.js';
 import { applyRecommendationSettings, loadAgentSettings } from './settings.js';
 
 const CONFIG_KEY = 'wtAgent';
@@ -108,10 +111,14 @@ function toFeedItem(raw) {
 // One RoomAgent serves one room. The computer controller starts several of
 // them at once; the legacy single-room pairing starts exactly one.
 export class RoomAgent {
-  constructor(config, { onStatus = null, onAuthError = null, configKey = '', legacyStorage = false } = {}) {
+  constructor(config, {
+    onStatus = null, onAuthError = null, configKey = '', legacyStorage = false,
+    computerPrivateKey = null,
+  } = {}) {
     this.cfg = validateConfig(config);
     this.onStatus = onStatus;
     this.onAuthError = onAuthError;
+    this.computerPrivateKey = computerPrivateKey;
     this.configKey = configKey;
     this.legacyStorage = legacyStorage;
     this.ws = null;
@@ -124,6 +131,7 @@ export class RoomAgent {
     this.pingTimer = null;
     this.discoveryChain = Promise.resolve();
     this.searchChain = Promise.resolve();
+    this.followChain = Promise.resolve();
     this.recommendRequests = new Set();
     this.stopped = false;
     this.status = { connected: false, roomId: this.cfg.roomId };
@@ -555,6 +563,81 @@ export class RoomAgent {
     }
   }
 
+  // A phone (or any browser without the extension) asks this always-online
+  // computer to fetch its followed authors. The handles arrive sealed to the
+  // computer's P-256 key, and the answer leaves sealed with a key only the
+  // requester holds, so room members never learn who is followed.
+  async handleFollowRequest(event) {
+    const requestId = String(event.requestId || '');
+    if (!this.computerPrivateKey) {
+      await this.replyError(requestId, '这台电脑没有登记关注解析密钥');
+      return;
+    }
+    let request = null;
+    try {
+      request = cleanFollowRequest(
+        await openFollowRequest(this.computerPrivateKey, requestId, event.sealed),
+      );
+    } catch {
+      request = null;
+    }
+    if (!request || request.requestId !== requestId) {
+      await this.replyError(requestId, '关注请求无效');
+      return;
+    }
+
+    try {
+      const result = await fetchFollowFeed({
+        handles: request.handles,
+        cursor: request.cursor,
+        exclude: request.exclude,
+        limit: request.limit,
+      });
+      const payload = {
+        v: 1,
+        requestId,
+        fetchedAt: result.fetchedAt,
+        // Keep the reply well under the envelope limit: only the fields the
+        // page's sanitizer keeps, four variants, short text.
+        groups: result.groups.map(group => ({
+          handle: group.handle,
+          cursor: group.cursor || '',
+          exhausted: group.exhausted === true,
+          items: (Array.isArray(group.items) ? group.items : [])
+            .map(item => ({
+              id: item.id,
+              handle: item.handle,
+              text: String(item.text || '').slice(0, 300),
+              poster: item.poster,
+              aspect: item.aspect,
+              createdAt: item.createdAt || '',
+              variants: (Array.isArray(item.variants) ? item.variants : []).slice(0, 4),
+            }))
+            .filter(item => item.variants.length),
+        })),
+      };
+      const sealed = await sealFollowReply(request.replyKey, requestId, payload);
+      await this.reply({ type: 'follow:items', requestId, sealed });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastFollowAt: Date.now(),
+        lastFollowCount: request.handles.length,
+        lastFollowError: '',
+      });
+    } catch (error) {
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: Date.now(),
+        lastFollowAt: Date.now(),
+        lastFollowError: String(error?.message || error).slice(0, 300),
+      });
+      await this.replyError(requestId, error?.message || error);
+    }
+  }
+
   async recommendSource(source, context) {
     const kind = source.kind;
     const queries = kind === 'related'
@@ -756,6 +839,11 @@ export class RoomAgent {
     if (event?.type === 'search:request') {
       this.searchChain = this.searchChain.then(() => this.handleSearch(event)).catch(() => {});
       await this.searchChain;
+      return;
+    }
+    if (event?.type === 'follow:request') {
+      this.followChain = this.followChain.then(() => this.handleFollowRequest(event)).catch(() => {});
+      await this.followChain;
       return;
     }
     if (event?.type === 'recommend:request') {

@@ -8,7 +8,9 @@
 import {
   b64urlDecode,
   b64urlEncode,
+  openFollowReply as openFollowReplyWithWebCrypto,
   randomBytes,
+  sealFollowRequest as sealFollowRequestWithWebCrypto,
   wrapRoomKey as wrapWithWebCrypto,
 } from '@wt/shared';
 import { p256 } from '@noble/curves/nist.js';
@@ -18,6 +20,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hasWebCrypto } from './crypto.js';
 
 const te = new TextEncoder();
+const td = new TextDecoder();
 export const COMPUTER_KEY_INFO = 'wt-computer-key-v1';
 const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{16,44}$/;
 
@@ -115,6 +118,73 @@ export function unwrapRoomKeyNoble(privateKey, roomId, wrapped) {
 export async function wrapRoomKeyForComputer(publicKey, roomKeyB64, roomId) {
   if (hasWebCrypto()) return wrapWithWebCrypto(publicKey, roomKeyB64, roomId);
   return wrapRoomKeyNoble(publicKey, roomKeyB64, roomId);
+}
+
+// ---------------------------------------------------------------------------
+// Follow refresh over the room. The phone seals its handles to the computer's
+// P-256 key; the computer answers with a symmetric reply sealed by a key the
+// phone generated for this one request.
+// ---------------------------------------------------------------------------
+
+export const FOLLOW_SEAL_INFO = 'wt-follow-request-v1';
+export const FOLLOW_REPLY_INFO = 'wt-follow-reply-v1';
+
+function followSealAad(keyId) {
+  return te.encode(`${FOLLOW_SEAL_INFO}|${keyId}`);
+}
+
+function followReplyAad(requestId) {
+  return te.encode(`${FOLLOW_REPLY_INFO}|${requestId}`);
+}
+
+export function sealFollowRequestNoble(publicKey, request, requestId) {
+  assertPublicKey(publicKey);
+  const keyId = computerKeyIdNoble(publicKey);
+  const ephemeral = p256.utils.randomSecretKey();
+  const ephemeralPoint = p256.getPublicKey(ephemeral, false);
+  const shared = p256.getSharedSecret(ephemeral, peerPoint(publicKey), false);
+  const aesKey = hkdf(
+    sha256,
+    shared.slice(1, 33),
+    te.encode(requestId),
+    te.encode(FOLLOW_SEAL_INFO),
+    32,
+  );
+  const nonce = randomBytes(12);
+  const ciphertext = gcm(aesKey, nonce, followSealAad(keyId))
+    .encrypt(te.encode(JSON.stringify(request)));
+  return {
+    v: 1,
+    keyId,
+    epk: {
+      kty: 'EC', crv: 'P-256',
+      x: b64urlEncode(ephemeralPoint.slice(1, 33)),
+      y: b64urlEncode(ephemeralPoint.slice(33, 65)),
+    },
+    nonce: b64urlEncode(nonce),
+    ciphertext: b64urlEncode(ciphertext),
+  };
+}
+
+export function openFollowReplyNoble(replyKey, requestId, sealed) {
+  if (!sealed || sealed.v !== 1) throw new Error('回包格式无效');
+  const key = replyKey instanceof Uint8Array ? replyKey : b64urlDecode(String(replyKey || ''));
+  if (key.length !== 32) throw new Error('回包格式无效');
+  const nonce = b64urlDecode(String(sealed.nonce || ''));
+  if (nonce.length !== 12) throw new Error('回包格式无效');
+  const plaintext = gcm(key, nonce, followReplyAad(requestId))
+    .decrypt(b64urlDecode(String(sealed.ciphertext || '')));
+  return JSON.parse(td.decode(plaintext));
+}
+
+export async function sealFollowRequestForComputer(publicKey, request, requestId) {
+  if (hasWebCrypto()) return sealFollowRequestWithWebCrypto(publicKey, request, requestId);
+  return sealFollowRequestNoble(publicKey, request, requestId);
+}
+
+export async function openFollowReply(replyKey, requestId, sealed) {
+  if (hasWebCrypto()) return openFollowReplyWithWebCrypto(replyKey, requestId, sealed);
+  return openFollowReplyNoble(replyKey, requestId, sealed);
 }
 
 async function readJson(response) {

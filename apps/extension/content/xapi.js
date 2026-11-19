@@ -646,6 +646,7 @@
         bookmarked: !!t.legacy.bookmarked,
         likes: t.legacy.favorite_count || 0,
         views: t.views?.count ? Number(t.views.count) : null,
+        createdAt: t.legacy.created_at || '',
       };
     }
     return null;
@@ -724,15 +725,17 @@
 
   // Keyword search runs in the logged-in x.com tab. `filter:videos` is X's own
   // search operator, so the timeline only contains posts with media.
-  async function searchVideos(query, cursor) {
-    const text = String(query || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120);
+  // A follow refresh builds an OR of several `from:` clauses, so the query may
+  // be much longer than a typed search; X rejects runaway queries on its own.
+  async function searchVideos(query, cursor, options = {}) {
+    const text = String(query || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 500);
     if (!text) throw new XApiError('empty search query');
     const rawQuery = /(^|\s)filter:videos(\s|$)/i.test(text) ? text : `${text} filter:videos`;
     const variables = {
       rawQuery,
       count: 20,
       querySource: 'typed_query',
-      product: 'Top',
+      product: options.product === 'Latest' ? 'Latest' : 'Top',
     };
     if (cursor) variables.cursor = cursor;
     const json = await gql('SearchTimeline', variables);

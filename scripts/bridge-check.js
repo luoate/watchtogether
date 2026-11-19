@@ -106,7 +106,7 @@ globalThis.chrome = {
   },
 };
 
-const { searchVideosFromTab, fetchRelatedFromTab, fetchTweetFromTab } =
+const { BRIDGE_VERSION, searchVideosFromTab, fetchRelatedFromTab, fetchTweetFromTab } =
   await import('../apps/extension/src/feed.js');
 
 let passed = 0;
@@ -132,7 +132,7 @@ function reset() {
 
 function healthy(tabId, extra = {}) {
   state.bridges.set(tabId, {
-    version: 2, search: true, feed: true, tweet: true, ...extra,
+    version: BRIDGE_VERSION, search: true, feed: true, tweet: true, ...extra,
   });
 }
 
@@ -312,7 +312,7 @@ state.onReload = (tabId) => {
     addListener: listener => listeners.add(listener),
     removeListener: listener => listeners.delete(listener),
   } } }, XRF_API: {
-    async searchVideos(query, cursor) { apiCalls.push([query, cursor]); return { items: [{ id: 'video' }], cursor: 'next' }; },
+    async searchVideos(query, cursor, options) { apiCalls.push([query, cursor, options]); return { items: [{ id: 'video' }], cursor: 'next' }; },
     async relatedVideos() { return { items: [], cursor: '' }; },
     async tweet() { return {}; },
   } });
@@ -322,10 +322,11 @@ state.onReload = (tabId) => {
   assert(listeners.size === 1, 'real re-injection removes the previous listener');
   const send = message => new Promise(resolve => [...listeners][0](message, {}, resolve));
   const pong = await send({ type: 'wt-ping' });
-  assert(pong.bridgeVersion === 2 && pong.hasSearch, 'real content script advertises search');
-  const result = await send({ type: 'wt-search', query: '  cats\n videos  ', cursor: 'page2' });
+  assert(pong.bridgeVersion === BRIDGE_VERSION && pong.hasSearch, 'real content script advertises search');
+  const result = await send({ type: 'wt-search', query: '  cats\n videos  ', cursor: 'page2', product: 'Latest' });
   assert(result.ok && result.items[0].id === 'video', 'real search handler returns results');
   assert(apiCalls[0][0] === 'cats  videos' && apiCalls[0][1] === 'page2', 'real bridge sanitizes and forwards query/cursor');
+  assert(apiCalls[0][2]?.product === 'Latest', 'real bridge forwards the search product');
   delete context.XRF_API.searchVideos;
   const missing = await send({ type: 'wt-search', query: 'cats' });
   assert(!missing.ok && /所需能力/.test(missing.error), 'missing capability returns an actionable response');

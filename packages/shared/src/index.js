@@ -1,6 +1,7 @@
 export * from './agent-settings.js';
 export * from './crypto.js';
 export * from './computer.js';
+export * from './follows.js';
 export * from './library.js';
 export * from './polling.js';
 export * from './protocol.js';

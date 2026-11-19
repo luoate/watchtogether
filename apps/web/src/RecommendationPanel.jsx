@@ -14,6 +14,8 @@ function RecommendationPanelView({
   onAcceptAll,
   onReject,
   onToggleAuto,
+  followHandles,
+  onToggleFollow,
 }) {
   const busy = state.status === 'loading';
   const items = Array.isArray(state.items) ? state.items : [];
@@ -83,6 +85,8 @@ function RecommendationPanelView({
         <ol className="recommend-list">
           {items.map((item) => {
             const inQueue = queueIds.has(item.id);
+            const followed = Boolean(item.handle)
+              && Boolean(followHandles?.has(String(item.handle).toLowerCase()));
             return (
               <li className="recommend-card" key={item.id}>
                 <button
@@ -121,6 +125,18 @@ function RecommendationPanelView({
                     >
                       排到下一条
                     </button>
+                    {item.handle ? (
+                      <button
+                        type="button"
+                        className={`text-button follow-author-toggle${followed ? ' active' : ''}`}
+                        onClick={() => onToggleFollow(item)}
+                        aria-pressed={followed}
+                        title={followed ? `取消关注 @${item.handle}` : `关注 @${item.handle}，之后在“关注”里看新视频`}
+                      >
+                        <Icon name={followed ? 'user-check' : 'user-plus'} size={13} />
+                        {followed ? '已关注' : '关注'}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="text-button queue-remove"

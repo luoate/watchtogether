@@ -2,7 +2,7 @@
 // and the browser. Favorites and keyword shortcuts are encrypted on the client,
 // so every layer only agrees on what a valid opaque record looks like: the
 // server never receives the key or the plaintext.
-export const LIBRARY_KINDS = Object.freeze(['favorites', 'topics', 'seen']);
+export const LIBRARY_KINDS = Object.freeze(['favorites', 'topics', 'seen', 'follows', 'followfeed']);
 const KIND_SET = new Set(LIBRARY_KINDS);
 
 // A full shelf of 300 favorites compresses far below this. The cap keeps one

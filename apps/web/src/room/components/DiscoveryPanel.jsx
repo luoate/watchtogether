@@ -28,6 +28,8 @@ function DiscoveryPanel({
   onRecommendCandidate,
   onAcceptAll,
   onToggleAutoRefill,
+  followHandles,
+  onToggleFollow,
 }) {
   const {
     searchQuery,
@@ -173,6 +175,8 @@ function DiscoveryPanel({
         onAcceptAll={onAcceptAll}
         onReject={rejectCandidate}
         onToggleAuto={onToggleAutoRefill}
+        followHandles={followHandles}
+        onToggleFollow={onToggleFollow}
       />
       <p className="panel-note">
         搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。

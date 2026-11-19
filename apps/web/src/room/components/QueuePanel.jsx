@@ -10,11 +10,13 @@ function QueuePanel({
   isSoloRoom,
   managing,
   favoriteIds,
+  followHandles,
   onToggleManaging,
   onBulkOpen,
   onJump,
   onManage,
   onToggleFavorite,
+  onToggleFollowAuthor,
 }) {
   return (
     <div className="queue-block">
@@ -53,6 +55,21 @@ function QueuePanel({
                   <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : item.text || item.id}</small></span>
                 </button>
                 <div className="queue-manager-buttons">
+                  {item.handle ? (() => {
+                    const followed = followHandles?.has(String(item.handle).toLowerCase());
+                    return (
+                      <button
+                        type="button"
+                        className={`text-button follow-author-toggle${followed ? ' active' : ''}`}
+                        onClick={() => onToggleFollowAuthor(item)}
+                        aria-pressed={followed}
+                        title={followed ? `取消关注 @${item.handle}` : `关注 @${item.handle}`}
+                      >
+                        <Icon name={followed ? 'user-check' : 'user-plus'} size={13} />
+                        {followed ? '已关注' : '关注'}
+                      </button>
+                    );
+                  })() : null}
                   <button
                     type="button"
                     className={`text-button favorite-toggle${favoriteIds.has(item.id) ? ' active' : ''}`}

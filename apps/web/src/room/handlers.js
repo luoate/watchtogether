@@ -268,6 +268,8 @@ function handlePlayback(event, envelope, ctx) {
 function handleAgentError(event, ctx) {
   const { searchRequestIdRef, setRequestFeedback, setStatus, clearSearchPending } = ctx;
   const requestId = String(event.requestId || '');
+  // A failed follow refresh belongs to the follows panel, not the search box.
+  if (ctx.handleFollowErrorEvent?.(event)) return null;
   const isSearch = requestId && requestId === searchRequestIdRef.current;
   const message = String(event.message || 'unknown').slice(0, 300);
   return () => {
@@ -355,6 +357,12 @@ export function dispatchRoomEvent(envelope, event, ctx) {
 
     case ctx.MSG.RECOMMEND_SETTINGS:
       ctx.handleRecommendSettingsEvent(event);
+      break;
+
+    // The always-online computer answers a follow refresh. The follows hook
+    // matches it to its pending request and opens the sealed payload.
+    case ctx.MSG.FOLLOW_ITEMS:
+      ctx.handleFollowItemsEvent?.(event);
       break;
 
     default:

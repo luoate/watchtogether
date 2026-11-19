@@ -1,0 +1,184 @@
+// Follow refresh, run in the extension service worker on a private channel from
+// the page. It reads the followed authors' latest videos through the same
+// logged-in x.com tab the room agent already uses; nothing here touches a room.
+//
+// A refresh covers one author and one page: ten videos, newest first. The next
+// refresh of the same author passes the cursor from the previous reply plus the
+// ids already shown, so it moves to ten older videos instead of repeating them.
+
+import {
+  FOLLOW_EXCLUDE_MAX,
+  FOLLOW_FETCH_MAX,
+  FOLLOW_ITEMS_PER_HANDLE,
+  FOLLOW_PAGE_MAX_PAGES,
+  FOLLOW_PAGE_SIZE,
+  compareIds,
+  followQuery,
+  followQueryBatches,
+  groupFollowItems,
+  normalizeHandle,
+  pageFollowItems,
+} from './follows.js';
+import { searchVideosFromTab } from './feed.js';
+
+// Same flat item shape the agent sends into a room, so the page can run its
+// existing sanitizer and queue it without a second conversion.
+function toFollowItem(raw) {
+  const id = String(raw?.id || '');
+  if (!/^\d{5,25}$/.test(id)) return null;
+
+  const seen = new Set();
+  const variants = (Array.isArray(raw?.video?.variants) ? raw.video.variants : [])
+    .filter((variant) => typeof variant?.url === 'string'
+      && variant.url.startsWith('https://video.twimg.com/'))
+    .filter((variant) => {
+      if (seen.has(variant.url)) return false;
+      seen.add(variant.url);
+      return true;
+    })
+    .slice(0, 8)
+    .map((variant) => ({
+      url: variant.url,
+      bitrate: Number(variant.bitrate) || 0,
+      contentType: 'video/mp4',
+    }))
+    .sort((a, b) => b.bitrate - a.bitrate);
+  if (!variants.length) return null;
+
+  const poster = String(raw?.video?.poster || '');
+  const aspect = Array.isArray(raw?.video?.aspect) ? raw.video.aspect : null;
+  const avatar = String(raw?.avatar || '');
+  return {
+    id,
+    handle: String(raw?.screenName || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30),
+    name: String(raw?.name || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 60),
+    avatar: avatar.startsWith('https://pbs.twimg.com/') ? avatar : '',
+    // Line breaks are kept: the page shows the first line as the card title.
+    text: String(raw?.text || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ')
+      .trim()
+      .slice(0, 500),
+    poster: poster.startsWith('https://pbs.twimg.com/') ? poster : '',
+    aspect: aspect && Number.isFinite(Number(aspect[0])) && Number.isFinite(Number(aspect[1]))
+      ? Number(aspect[0]) / Number(aspect[1])
+      : 0,
+    variants,
+    createdAt: String(raw?.createdAt || '').slice(0, 40),
+  };
+}
+
+function cleanHandles(raw) {
+  const wanted = [];
+  const seen = new Set();
+  for (const candidate of Array.isArray(raw) ? raw : []) {
+    const handle = normalizeHandle(candidate);
+    if (!handle) continue;
+    const key = handle.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    wanted.push(handle);
+    if (wanted.length >= FOLLOW_FETCH_MAX) break;
+  }
+  return wanted;
+}
+
+// Walks SearchTimeline pages until the page holds `limit` unseen videos, the
+// cursor runs out, or the page budget is spent. `cursor` in the result is where
+// the next refresh continues; when it is empty the author has no older videos.
+async function fetchAuthorPage(handle, { cursor, exclude, limit } = {}) {
+  const pageSize = Math.min(FOLLOW_PAGE_SIZE * 2, Math.max(1, Number(limit) || FOLLOW_PAGE_SIZE));
+  const blocked = new Set();
+  for (const raw of Array.isArray(exclude) ? exclude.slice(-FOLLOW_EXCLUDE_MAX) : []) {
+    const id = String(raw || '');
+    if (/^\d{5,25}$/.test(id)) blocked.add(id);
+  }
+
+  const collected = [];
+  let cursorIn = typeof cursor === 'string' ? cursor.slice(0, 4000) : '';
+  let resumeCursor = cursorIn;
+  let exhausted = false;
+
+  for (let page = 0; page < FOLLOW_PAGE_MAX_PAGES; page += 1) {
+    const result = await searchVideosFromTab({
+      query: followQuery([handle]),
+      cursor: cursorIn,
+      product: 'Latest',
+    });
+    const items = [];
+    for (const raw of result.items) {
+      const item = toFollowItem(raw);
+      if (item) items.push(item);
+    }
+    const fresh = pageFollowItems(items, [...blocked], pageSize - collected.length);
+    for (const item of fresh) {
+      blocked.add(item.id);
+      collected.push(item);
+    }
+
+    if (collected.length >= pageSize) {
+      // The page is full. If the whole page was consumed, X's next cursor is
+      // the right place to continue; otherwise this page still has unseen
+      // videos and the next refresh must re-read it (excluded ids keep it from
+      // repeating these cards).
+      const available = pageFollowItems(items, [...blocked], Number.MAX_SAFE_INTEGER).length;
+      const next = String(result.cursor || '');
+      if (available === 0 && next) {
+        resumeCursor = next;
+      } else if (available === 0) {
+        exhausted = true;
+        resumeCursor = '';
+      } else {
+        resumeCursor = cursorIn;
+      }
+      break;
+    }
+    const next = String(result.cursor || '');
+    if (!next || next === cursorIn) {
+      exhausted = true;
+      resumeCursor = '';
+      break;
+    }
+    cursorIn = next;
+    resumeCursor = next;
+  }
+
+  collected.sort((a, b) => compareIds(b.id, a.id));
+  return {
+    groups: [{ handle, items: collected, cursor: resumeCursor, exhausted }],
+    fetchedAt: Date.now(),
+  };
+}
+
+// Older callers may still ask for several authors at once; each then gets one
+// page from a single query. The panel only ever asks for one.
+async function fetchAuthorBatch(handles) {
+  const collected = [];
+  for (const batch of followQueryBatches(handles)) {
+    const result = await searchVideosFromTab({
+      query: followQuery(batch),
+      product: 'Latest',
+    });
+    for (const raw of result.items) {
+      const item = toFollowItem(raw);
+      if (item) collected.push(item);
+    }
+  }
+  const groups = groupFollowItems(collected, handles, FOLLOW_ITEMS_PER_HANDLE)
+    .map((group) => ({
+      handle: group.handle,
+      items: group.items,
+      cursor: '',
+      exhausted: true,
+    }));
+  return { groups, fetchedAt: Date.now() };
+}
+
+export async function fetchFollowFeed({ handles, cursor, exclude, limit } = {}) {
+  const wanted = cleanHandles(handles);
+  if (!wanted.length) return { groups: [], fetchedAt: Date.now() };
+  if (wanted.length === 1) {
+    return fetchAuthorPage(wanted[0], { cursor, exclude, limit });
+  }
+  return fetchAuthorBatch(wanted);
+}

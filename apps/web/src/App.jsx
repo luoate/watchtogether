@@ -1,10 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BloomFilter,
+  FOLLOWS_LIMIT,
   MAX_FEED_BATCH,
   MAX_QUEUE_ITEMS,
   MSG,
   ROOM_CAPACITY,
+  cleanFollow,
+  cleanFollowFeed,
+  mergeFollowFeed,
+  normalizeHandle,
   publicRoomKey,
   randomId,
 } from '@wt/shared';
@@ -19,6 +24,7 @@ import { useQueue } from './room/useQueue.js';
 import { usePlaybackEngine } from './room/usePlaybackEngine.js';
 import { useRecommendation } from './room/useRecommendation.js';
 import { useDiscovery } from './room/useDiscovery.js';
+import { useFollows } from './room/useFollows.js';
 import { useRoomLifecycle } from './room/useRoomLifecycle.js';
 import { useAdminRoom } from './room/useAdminRoom.js';
 import { ROOM_MODE_LABEL } from './room/constants.js';
@@ -34,6 +40,7 @@ import MembersMenu from './room/components/MembersMenu.jsx';
 import QueuePanel, { TopicStrip } from './room/components/QueuePanel.jsx';
 import DiscoveryPanel from './room/components/DiscoveryPanel.jsx';
 import FavoritesPanel from './room/components/FavoritesPanel.jsx';
+import FollowsPanel from './room/components/FollowsPanel.jsx';
 import ParsePanel from './room/components/ParsePanel.jsx';
 import SettingsPanel from './room/components/SettingsPanel.jsx';
 import ManagePanel from './room/components/ManagePanel.jsx';
@@ -71,6 +78,15 @@ import {
   persistTopics,
   removeTopic as dropTopic,
 } from './topics.js';
+import {
+  cleanFollows,
+  loadFollowFeedCache,
+  loadFollows,
+  mergeFollows,
+  persistFollowFeedCache,
+  persistFollows,
+  removeFollow as withoutFollow,
+} from './follows.js';
 import {
   fetchLibrary,
   loadLibraryMeta,
@@ -646,11 +662,22 @@ function Room({ roomId, account, onLogout }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [favorites, setFavorites] = useState(() => loadFavorites(user.id));
   const [topics, setTopics] = useState(() => loadTopics(user.id));
+  const [follows, setFollows] = useState(() => loadFollows(user.id));
+  // Last follow refresh fetched by any device that runs the extension. Phones
+  // read it instead of asking X directly, which they cannot do.
+  const [followFeedCache, setFollowFeedCache] = useState(() => loadFollowFeedCache(user.id));
   const [seenRevision, setSeenRevision] = useState(0);
   const favoritesRef = useRef(favorites);
   favoritesRef.current = favorites;
   const topicsRef = useRef(topics);
   topicsRef.current = topics;
+  const followsRef = useRef(follows);
+  followsRef.current = follows;
+  // Where the next follow video is inserted: after the last one inserted, so
+  // several clicks in a row keep their order.
+  const followAnchorRef = useRef('');
+  const followFeedCacheRef = useRef(followFeedCache);
+  followFeedCacheRef.current = followFeedCache;
   const [topicsEditing, setTopicsEditing] = useState(false);
   const [topicDraft, setTopicDraft] = useState('');
   // Account library: favorites and keyword shortcuts sealed with the built-in
@@ -660,7 +687,7 @@ function Room({ roomId, account, onLogout }) {
   const [libraryState, setLibraryState] = useState('idle');
   const [libraryError, setLibraryError] = useState('');
   const [libraryBusy, setLibraryBusy] = useState(false);
-  const librarySyncedRef = useRef({ favorites: '', topics: '', seen: '' });
+  const librarySyncedRef = useRef({ favorites: '', topics: '', seen: '', follows: '', followfeed: '' });
   const libraryRunRef = useRef(0);
   const libraryBootRef = useRef('');
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -680,6 +707,11 @@ function Room({ roomId, account, onLogout }) {
     return [...viewers.values()];
   }, [participants]);
   const favoriteIds = useMemo(() => favoriteIdSet(favorites), [favorites]);
+  const followHandles = useMemo(
+    () => new Set(follows.map((entry) => entry.handle.toLowerCase())),
+    [follows],
+  );
+  const queuedIds = useMemo(() => new Set(queue.map((item) => item.id)), [queue]);
   const capacity = isSoloRoom ? 1 : ROOM_CAPACITY;
 
   const [ownerToken, setOwnerToken] = useState(
@@ -1236,6 +1268,10 @@ function Room({ roomId, account, onLogout }) {
 
   const [currentItem, setCurrentItem] = useState(null);
 
+  // Moving to another video ends the follow insertion chain: the next enqueued
+  // follow video goes right after whatever is playing then.
+  useEffect(() => { followAnchorRef.current = ''; }, [currentItem?.id]);
+
   function showItem(items, index, options = {}) {
     clearTimeout(futureStartRef.current);
     expectedSourceRef.current = "";
@@ -1320,6 +1356,25 @@ function Room({ roomId, account, onLogout }) {
     tickCoordination,
     handleRoomClosed,
   } = roomLifecycle;
+
+  // ── useFollows — refresh of followed authors through the local extension.
+  // The list itself lives above so the encrypted library can sync it.
+  const followsFeed = useFollows({
+    user,
+    follows,
+    followsRef,
+    active: sideTab === 'follows',
+    joined,
+    cache: followFeedCache,
+    agentConnected,
+    serverUrl: SERVER_URL,
+    sendEvent,
+    commitFollows: (next) => commitFollows(next),
+    onCacheChange: (update) => commitFollowFeedCache(update),
+    enqueueItems: (items) => enqueueFollowItems(items),
+    setStatus,
+    pullLibrary: () => pullLibrary(),
+  });
 
   useEffect(() => {
     if (!joined || roomClosed || !agentConnected || playback?.paused !== false
@@ -1408,6 +1463,118 @@ function Room({ roomId, account, onLogout }) {
     setStatus(saved
       ? '已从收藏移除'
       : '已从收藏移除，但浏览器本地存储不可写，刷新后可能恢复');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Followed X authors. The list is private to the account: it mirrors to this
+  // browser and rides the encrypted library, never a room event. Only queueing
+  // a video is broadcast.
+  // ---------------------------------------------------------------------------
+
+  function commitFollows(next) {
+    const clean = cleanFollows(next);
+    followsRef.current = clean;
+    setFollows(clean);
+    return persistFollows(user.id, clean);
+  }
+
+  // The refresh result is derived data. A refresh covers only one batch of
+  // authors, so the update is merged per handle (newer check wins) instead of
+  // replacing the cache; groups for authors no longer followed are dropped to
+  // keep the encrypted record small.
+  function commitFollowFeedCache(update) {
+    const allowed = new Set(followsRef.current.map((entry) => entry.handle.toLowerCase()));
+    const merged = mergeFollowFeed(followFeedCacheRef.current, update);
+    const cache = {
+      ...merged,
+      groups: merged.groups.filter((group) => allowed.has(group.handle.toLowerCase())),
+    };
+    followFeedCacheRef.current = cache;
+    setFollowFeedCache(cache);
+    persistFollowFeedCache(user.id, cache);
+  }
+
+  function followAuthor(raw) {
+    const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
+    if (!handle) {
+      setStatus('无法识别这个账号，请填 @handle 或主页链接');
+      return false;
+    }
+    const key = handle.toLowerCase();
+    if (followsRef.current.some(entry => entry.handle.toLowerCase() === key)) {
+      setStatus(`已经关注 @${handle}`);
+      return false;
+    }
+    if (followsRef.current.length >= FOLLOWS_LIMIT) {
+      setStatus(`最多关注 ${FOLLOWS_LIMIT} 位作者，先取消一些`);
+      return false;
+    }
+    const seed = typeof raw === 'object' && raw ? raw : {};
+    commitFollows([
+      cleanFollow({ handle, name: seed.name, avatar: seed.avatar, addedAt: Date.now() }),
+      ...followsRef.current,
+    ]);
+    setStatus(`已关注 @${handle}，在右侧“关注”里可以查看更新`);
+    return true;
+  }
+
+  function unfollowAuthor(raw) {
+    const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
+    if (!handle) return;
+    const next = withoutFollow(followsRef.current, handle);
+    if (next.length === followsRef.current.length) return;
+    commitFollows(next);
+    setStatus(`已取消关注 @${handle}`);
+  }
+
+  function toggleFollowAuthor(raw) {
+    const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
+    if (!handle) {
+      setStatus('这条视频没有可关注的作者');
+      return;
+    }
+    const key = handle.toLowerCase();
+    if (followsRef.current.some(entry => entry.handle.toLowerCase() === key)) {
+      unfollowAuthor(handle);
+      return;
+    }
+    followAuthor(raw);
+  }
+
+  // QUEUE_ADD validates at most MAX_FEED_BATCH items per encrypted message, so a
+  // whole author page goes out in several additions rather than being cut. Each
+  // addition lands after the current video, or after the previous addition.
+  async function enqueueFollowItems(items) {
+    const known = new Set(queueRef.current.map(item => item.id));
+    const accepted = [];
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item?.id || known.has(item.id)) continue;
+      if (queueRef.current.length + accepted.length >= MAX_QUEUE_ITEMS) break;
+      known.add(item.id);
+      accepted.push(item);
+    }
+    if (!accepted.length) {
+      setStatus('这些视频已经在队列里了');
+      return false;
+    }
+    const inQueue = (id) => Boolean(id) && queueRef.current.some(item => item.id === id);
+    const currentId = currentItemRef.current?.id || '';
+    let afterItemId = inQueue(followAnchorRef.current) ? followAnchorRef.current
+      : inQueue(currentId) ? currentId : '';
+    let sent = 0;
+    for (let index = 0; index < accepted.length; index += MAX_FEED_BATCH) {
+      const chunk = accepted.slice(index, index + MAX_FEED_BATCH);
+      const result = await sendEvent({ type: MSG.QUEUE_ADD, items: chunk, afterItemId });
+      if (!result?.ok) {
+        setStatus('加入队列失败，请稍后重试');
+        return false;
+      }
+      sent += chunk.length;
+      afterItemId = chunk[chunk.length - 1].id;
+    }
+    followAnchorRef.current = afterItemId;
+    setStatus(`已把 ${sent} 条视频排到当前视频之后`);
+    return true;
   }
 
   async function playFavorite(item) {
@@ -1528,14 +1695,17 @@ function Room({ roomId, account, onLogout }) {
       const remote = await fetchLibrary(SERVER_URL, account.token);
       if (run !== libraryRunRef.current) return;
       const remoteValues = {};
-      for (const kind of ['favorites', 'topics', 'seen']) {
+      for (const kind of ['favorites', 'topics', 'seen', 'follows', 'followfeed']) {
         const record = remote?.[kind];
         if (!record?.payload) continue;
         try {
           const opened = await openLibrary(user.id, kind, record.payload);
           remoteValues[kind] = kind === 'favorites'
             ? cleanFavorites(opened)
-            : kind === 'topics' ? cleanTopics(opened) : [...cleanSeenKeys(opened)];
+            : kind === 'topics'
+              ? cleanTopics(opened)
+              : kind === 'follows' ? cleanFollows(opened)
+                : kind === 'followfeed' ? cleanFollowFeed(opened) : [...cleanSeenKeys(opened)];
           if (Number(record.updatedAt)) rememberLibrarySync(kind, Number(record.updatedAt));
         } catch {
           // A record from an older, differently-keyed build cannot be read.
@@ -1548,6 +1718,7 @@ function Room({ roomId, account, onLogout }) {
       // local additions in front and append the remote ones.
       const localFavorites = favoritesRef.current;
       const localTopics = topicsRef.current;
+      const localFollows = followsRef.current;
       const mergedFavorites = remoteValues.favorites
         && JSON.stringify(cleanFavorites(localFavorites)) === librarySyncedRef.current.favorites
         ? remoteValues.favorites
@@ -1556,6 +1727,16 @@ function Room({ roomId, account, onLogout }) {
         && JSON.stringify(cleanTopics(localTopics)) === librarySyncedRef.current.topics
         ? remoteValues.topics
         : mergeTopics(localTopics, remoteValues.topics || []);
+      const mergedFollows = remoteValues.follows
+        && JSON.stringify(cleanFollows(localFollows)) === librarySyncedRef.current.follows
+        ? remoteValues.follows
+        : mergeFollows(localFollows, remoteValues.follows || []);
+      // The feed cache is derived: per handle, the newer check wins, so a
+      // phone and a desktop that refreshed different authors both keep theirs.
+      const mergedFeed = mergeFollowFeed(
+        followFeedCacheRef.current,
+        remoteValues.followfeed || {},
+      );
       const localSeen = [...userSeenRef.current];
       const mergedSeen = remoteValues.seen
         && JSON.stringify(cleanSeenKeys(localSeen)) === librarySyncedRef.current.seen
@@ -1565,14 +1746,22 @@ function Room({ roomId, account, onLogout }) {
       persistUserSeen(user.id, mergedSeen);
       favoritesRef.current = mergedFavorites;
       topicsRef.current = mergedTopics;
+      followsRef.current = mergedFollows;
       persistFavorites(user.id, mergedFavorites);
       persistTopics(user.id, mergedTopics);
+      persistFollows(user.id, mergedFollows);
       setFavorites(mergedFavorites);
       setTopics(mergedTopics);
+      setFollows(mergedFollows);
+      followFeedCacheRef.current = mergedFeed;
+      persistFollowFeedCache(user.id, mergedFeed);
+      setFollowFeedCache(mergedFeed);
       librarySyncedRef.current = {
         favorites: remoteValues.favorites ? JSON.stringify(remoteValues.favorites) : '',
         topics: remoteValues.topics ? JSON.stringify(remoteValues.topics) : '',
         seen: remoteValues.seen ? JSON.stringify(remoteValues.seen) : '',
+        follows: remoteValues.follows ? JSON.stringify(remoteValues.follows) : '',
+        followfeed: remoteValues.followfeed ? JSON.stringify(remoteValues.followfeed) : '',
       };
       setSeenRevision((revision) => revision + 1);
       setLibraryState('ready');
@@ -1584,6 +1773,8 @@ function Room({ roomId, account, onLogout }) {
         pushLibraryKind('favorites', mergedFavorites),
         pushLibraryKind('topics', mergedTopics),
         pushLibraryKind('seen', [...mergedSeen]),
+        pushLibraryKind('follows', mergedFollows),
+        pushLibraryKind('followfeed', mergedFeed),
       ]).then((results) => {
         if (results.every(Boolean)) setLibraryError('');
       });
@@ -1637,13 +1828,15 @@ function Room({ roomId, account, onLogout }) {
         pushLibraryKind('favorites', favoritesRef.current),
         pushLibraryKind('topics', topicsRef.current),
         pushLibraryKind('seen', [...userSeenRef.current]),
+        pushLibraryKind('follows', followsRef.current),
+        pushLibraryKind('followfeed', followFeedCacheRef.current),
       ]).then((results) => {
         if (results.every(Boolean)) setLibraryError('');
       });
     }, 900);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [favorites, topics, libraryState, seenRevision]);
+  }, [favorites, topics, follows, followFeedCache, libraryState, seenRevision]);
 
   function manageQueue(action, itemId = '') {
     if (action === 'clear-pending' || (action === 'remove' && itemId === currentItemRef.current?.id)) {
@@ -1765,6 +1958,8 @@ function Room({ roomId, account, onLogout }) {
       searchRequestIdRef,
       handleRecommendRequestEvent, handleRecommendItemsEvent,
       handleRecommendActionEvent, handleRecommendSettingsEvent,
+      handleFollowItemsEvent: (followEvent) => followsFeed.handleRoomEvent(followEvent),
+      handleFollowErrorEvent: (errorEvent) => followsFeed.handleRoomError(errorEvent),
       eventFields, acceptIntent,
       isSoloRoom,
     });
@@ -2298,6 +2493,7 @@ function Room({ roomId, account, onLogout }) {
   const onJumpToItem = useEvent((index) => queueJump(index));
   const onManageQueue = useEvent((action, itemId) => manageQueue(action, itemId));
   const onToggleFavoriteItem = useEvent((item) => toggleFavoriteItem(item));
+  const onToggleFollowAuthor = useEvent((item) => toggleFollowAuthor(item));
   const onToggleTopicsEditing = useEvent(() => setTopicsEditing(value => !value));
   const onAddTopic = useEvent(() => addTopicPreset());
   const onRemoveTopic = useEvent((topic) => removeTopicPreset(topic));
@@ -2311,6 +2507,11 @@ function Room({ roomId, account, onLogout }) {
   const onQueueFavorite = useEvent((item) => queueFavorite(item));
   const onRemoveFavorite = useEvent((id) => dropFavorite(id));
   const onOpenDiscover = useEvent(() => openSideTab('discover'));
+  const onAddFollow = useEvent((raw) => followAuthor(raw));
+  const onRemoveFollow = useEvent((raw) => unfollowAuthor(raw));
+  const onRefreshFollowAuthor = useEvent((handle) => followsFeed.refreshAuthor(handle));
+  const onQueueFollowItems = useEvent((items) => followsFeed.queueItems(items));
+  const onConnectFollowExtension = useEvent((raw) => followsFeed.connectExtension(raw));
   const onSendChat = useEvent((event) => sendChat(event));
   const senderName = useEvent((senderId) => {
     if (senderId === 'agent') return '电脑端';
@@ -2554,6 +2755,7 @@ function Room({ roomId, account, onLogout }) {
     toggleFullscreen,
     followRoom,
     favoriteCurrentItem,
+    toggleFollowAuthor,
     requestExploreNext,
     seekBy,
     chooseQuality,
@@ -2685,6 +2887,8 @@ function Room({ roomId, account, onLogout }) {
                 debugStore={debugStatsRef.current}
                 qualityPref={qualityPref}
                 favoriteActive={favoriteActive}
+                followAuthorActive={Boolean(currentItem?.handle)
+                  && followHandles.has(String(currentItem.handle).toLowerCase())}
                 exploreNextBusy={exploreNextBusy}
                 agentConnected={agentConnected}
                 queueLength={queue.length}
@@ -2700,6 +2904,8 @@ function Room({ roomId, account, onLogout }) {
                 isSoloRoom={isSoloRoom}
                 managing={queueManaging}
                 favoriteIds={favoriteIds}
+                followHandles={followHandles}
+                onToggleFollowAuthor={onToggleFollowAuthor}
                 onToggleManaging={onToggleManaging}
                 onBulkOpen={onOpenBulk}
                 onJump={onJumpToItem}
@@ -2784,6 +2990,7 @@ function Room({ roomId, account, onLogout }) {
             onClose={onCloseDrawer}
             role={role}
             favoriteCount={favorites.length}
+            followCount={follows.length}
             chatCount={chat.length}
           />
 
@@ -2812,6 +3019,8 @@ function Room({ roomId, account, onLogout }) {
             onRecommendCandidate={onRecommendCandidate}
             onAcceptAll={onAcceptAllCandidates}
             onToggleAutoRefill={onToggleAutoRefill}
+            followHandles={followHandles}
+            onToggleFollow={onToggleFollowAuthor}
           />
 
           <FavoritesPanel
@@ -2823,6 +3032,26 @@ function Room({ roomId, account, onLogout }) {
             onPlay={onPlayFavorite}
             onQueue={onQueueFavorite}
             onRemove={onRemoveFavorite}
+            onOpenDiscover={onOpenDiscover}
+          />
+
+          <FollowsPanel
+            active={sideTab === 'follows'}
+            follows={follows}
+            feed={followsFeed.feed}
+            busy={followsFeed.busy}
+            busyKey={followsFeed.busyKey}
+            error={followsFeed.error}
+            notice={followsFeed.notice}
+            extensionId={followsFeed.extensionId}
+            bridgeAvailable={followsFeed.bridgeAvailable}
+            agentOnline={followsFeed.agentOnline}
+            queuedIds={queuedIds}
+            onConnectExtension={onConnectFollowExtension}
+            onAdd={onAddFollow}
+            onRemove={onRemoveFollow}
+            onRefreshAuthor={onRefreshFollowAuthor}
+            onQueueItems={onQueueFollowItems}
             onOpenDiscover={onOpenDiscover}
           />
 
@@ -2907,6 +3136,7 @@ function Room({ roomId, account, onLogout }) {
           onSelect={onSelectTab}
           role={role}
           favoriteCount={favorites.length}
+          followCount={follows.length}
           chatCount={chat.length}
         />
       ) : null}
