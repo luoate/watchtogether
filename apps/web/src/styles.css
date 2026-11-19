@@ -1354,6 +1354,12 @@ textarea.input {
   pointer-events: none;
 }
 
+/* In the inline layout the transport is part of the card, so hiding it should
+   give the space back instead of leaving an empty band under the video. */
+.player.controls-idle:not(.is-fullscreen):not(.theater) .transport {
+  display: none;
+}
+
 .player.controls-idle .video-frame video {
   cursor: none;
 }
@@ -1533,6 +1539,7 @@ textarea.input {
 
 .seek {
   --progress: 0%;
+  --seek-rest: color-mix(in srgb, var(--text) 16%, transparent);
   -webkit-appearance: none;
   appearance: none;
   display: block;
@@ -1553,15 +1560,16 @@ textarea.input {
   border-radius: 999px;
 }
 
+/* One track, one gradient: the played portion is accent, everything ahead of
+   the thumb is the neutral rest color. Keeping the whole bar in the input's
+   own track avoids a second overlay element that can drift by a pixel. */
 .seek::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 999px;
   background: linear-gradient(
     to right,
-    var(--accent) 0%,
-    var(--accent) var(--progress),
-    transparent var(--progress),
-    transparent 100%
+    var(--accent) 0 var(--progress),
+    var(--seek-rest) var(--progress) 100%
   );
 }
 
@@ -1579,14 +1587,18 @@ textarea.input {
 .seek::-moz-range-track {
   height: 4px;
   border-radius: 999px;
-  background: transparent;
+  background: linear-gradient(
+    to right,
+    var(--accent) 0 var(--progress),
+    var(--seek-rest) var(--progress) 100%
+  );
   border: 0;
 }
 
 .seek::-moz-range-progress {
   height: 4px;
   border-radius: 999px;
-  background: var(--accent);
+  background: transparent;
 }
 
 .seek::-moz-range-thumb {
@@ -1596,37 +1608,6 @@ textarea.input {
   border-radius: 50%;
   background: var(--accent);
   box-shadow: none;
-}
-
-/* The buffered-ahead indicator under the seek track. It is a separate thin
-   track (not the played portion) so a viewer can see where a drag will land
-   instantly. It never captures pointer events, so the range input above stays
-   fully interactive. */
-.seek-wrap {
-  position: relative;
-}
-
-.seek-buffer {
-  --buffered: 0%;
-  --progress: 0%;
-  position: absolute;
-  top: 50%;
-  left: 7px;
-  right: 7px;
-  height: 4px;
-  transform: translateY(-50%);
-  border-radius: 999px;
-  pointer-events: none;
-  background: linear-gradient(
-    to right,
-    var(--surface-2),
-    var(--surface-2) var(--progress),
-    var(--surface-3) var(--progress),
-    var(--surface-3) var(--buffered),
-    var(--surface-2) var(--buffered),
-    var(--surface-2)
-  );
-  transition: width 180ms ease;
 }
 
 .transport-row {

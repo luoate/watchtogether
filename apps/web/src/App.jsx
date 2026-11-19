@@ -615,13 +615,11 @@ function Room({ roomId, account, onLogout }) {
   // We fall back to muted playback (picture immediately) and show a button
   // that turns sound on with the first real tap.
   const [mediaRetry, setMediaRetry] = useState(0);
-  // Position and buffer depth live outside React state: the video's own events
-  // write to these stores and only the player subtree subscribes, so the room's
-  // JSX tree is not rebuilt on every tick.
+  // Position lives outside React state: the video's own events write to this
+  // store and only the player subtree subscribes, so the room's JSX tree is
+  // not rebuilt on every tick.
   const positionStoreRef = useRef(null);
   if (!positionStoreRef.current) positionStoreRef.current = createValueStore(0);
-  const bufferStoreRef = useRef(null);
-  if (!bufferStoreRef.current) bufferStoreRef.current = createValueStore(0);
   const setPositionMs = useCallback((ms) => positionStoreRef.current.set(ms), []);
   const [duration, setDuration] = useState(0);
   // Loading covers the gap before the browser has buffered enough to start a
@@ -734,7 +732,6 @@ function Room({ roomId, account, onLogout }) {
   const presenceUsersRef = useRef(new Set());
   const agentConnectedRef = useRef(false);
   const roomClosedRef = useRef(false);
-  const suppressClickRef = useRef(0);
   const roleRef = useRef(role);
   const chatListRef = useRef(null);
   const clientIdRef = useRef(getOrCreate('wt:clientId', () => randomId('c-')));
@@ -827,7 +824,6 @@ function Room({ roomId, account, onLogout }) {
     bufferingRef: hookBufferingRef,
     debugStatsRef,
     autoplayBlockedRef: hookAutoplayBlockedRef,
-    controlsTimerRef: hookControlsTimerRef,
     soundEnabledRef: hookSoundEnabledRef,
     userMutedRef: hookUserMutedRef,
     futureStartRef: hookFutureStartRef,
@@ -857,7 +853,6 @@ function Room({ roomId, account, onLogout }) {
     toggleControls,
     prepareShowItem,
     setupRetry,
-    isTouchUi,
   } = playbackEngine;
 
   // applyPlayback — delegates to the hook's applyPlayback with the App-level deps
@@ -879,7 +874,6 @@ function Room({ roomId, account, onLogout }) {
   // resumeFromGesture — wrapper that the JSX onClick handlers use directly.
   // Closes over App.jsx refs and calls playVideo with the local deps.
   async function resumeFromGesture() {
-    if (Date.now() - suppressClickRef.current < 500) return;
     const video = videoRef.current;
     if (!video) return;
     const wasMuted = video.muted;
@@ -910,7 +904,6 @@ function Room({ roomId, account, onLogout }) {
   const followPendingRef = hookFollowPendingRef;
   const mediaProgressRef = hookMediaProgressRef;
   const bufferingRef = hookBufferingRef;
-  const controlsTimerRef = hookControlsTimerRef;
   const seekingRef = hookSeekingRef;
   const localAnchorRef = hookLocalAnchorRef;
   const startGraceUntilRef = hookStartGraceUntilRef;
@@ -1843,7 +1836,9 @@ function Room({ roomId, account, onLogout }) {
   }, [joined, playback?.paused]);
 
   async function togglePlay() {
-    if (Date.now() - suppressClickRef.current < 500) return;
+    // Keyboard transport shortcuts fire when the bar is hidden; an action with
+    // no visible effect reads as broken, so bring the bar back with it.
+    wakeControls();
     if (!localPlaybackEnabledRef.current) {
       if (playbackRef.current) broadcastPlayback({ paused: !playbackRef.current.paused });
       return;
@@ -2011,43 +2006,14 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function onVideoClick(event) {
-    if (Date.now() - suppressClickRef.current < 500) return;
-    // In fullscreen a click controls the overlay itself: hide it while the
-    // picture is visible, bring it back on the next click. Playback keeps
-    // running, so the video is never interrupted by looking for a button.
-    if (isFullscreen || theater) {
-      toggleControls();
-      return;
-    }
-    // A tap on a phone is usually just a tap, not a request to pause. Only a
-    // fine pointer (mouse/trackpad) toggles playback; touch users use the
-    // transport buttons, which stay reachable in fullscreen.
-    const coarse = event?.pointerType
-      ? event.pointerType === 'touch'
-      : window.matchMedia('(pointer: coarse)').matches;
-    if (coarse) return;
-    void togglePlay();
-  }
-
-  function onTouchStart(event) {
-    // A touch on the picture is an accidental tap far more often than a
-    // play/pause request. Suppress the synthetic click that follows; playback
-    // is controlled by the transport buttons. Vertical swipes are deliberately
-    // not a channel-change gesture: tapping or resting a thumb on the video
-    // must never skip to another video.
     if (event?.target?.closest?.('button, a, input, label, [role="button"]')) return;
-    suppressClickRef.current = Date.now();
-    if (isFullscreen || theater) toggleControls();
-    else wakeControls();
-  }
-
-  // Keep the buffer overlay in sync with how far ahead media is actually
-  // loaded. Reads `video.buffered` cheaply and stores the playhead-carried end.
-  function sampleBuffer() {
-    const video = videoRef.current;
-    if (!video) return;
-    const end = bufferedEndAt(video.currentTime);
-    bufferStoreRef.current.set(end > 0 ? end : 0);
+    // Clicking the picture is the show/hide gesture for the transport bar.
+    // The bar is otherwise always up, so a viewer who wants an unobstructed
+    // frame can get one and bring the controls back with the same click.
+    // Click alone (no touchstart handler) so a scroll gesture that starts on
+    // the picture — which browsers do not turn into a click — leaves the bar
+    // alone.
+    toggleControls();
   }
 
   // These are thin wrappers around the useSeek hook. The hook owns all mutable
@@ -2076,7 +2042,7 @@ function Room({ roomId, account, onLogout }) {
 
   // Hook instance — owns all seek refs, timers, and global pointer listeners.
   const { beginSeek: hookBeginSeek, onSeek: hookOnSeek, endSeek: hookEndSeek,
-    commitSeekDebounced, clearSeekTimers, bufferedEndAt, seekInputRef } =
+    commitSeekDebounced, clearSeekTimers, seekInputRef } =
     useSeek({ videoRef, seekRef: seekRefs });
 
   function onLoadedMetadata(event) {
@@ -2571,12 +2537,10 @@ function Room({ roomId, account, onLogout }) {
     applyPlayback,
     serverNow,
     sampleMedia: () => sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef }),
-    sampleBuffer,
     notePlaybackProgress,
     onLoadedMetadata,
     onVideoError,
     onVideoClick,
-    onTouchStart,
     queueNext,
     queuePrev,
     broadcastPlayback,
@@ -2714,7 +2678,6 @@ function Room({ roomId, account, onLogout }) {
                 following={following}
                 roomState={roomState}
                 duration={duration}
-                bufferStore={bufferStoreRef.current}
                 isFullscreen={isFullscreen}
                 theater={theater}
                 moreOpen={moreOpen}

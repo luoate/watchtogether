@@ -23,14 +23,13 @@ function Player({
   // Playback state
   playbackPaused, loading, buffering, mediaError, videoAspect,
   soundPrompt, autoplayBlocked, controlsAwake, isMuted, following,
-  roomState, duration, bufferStore,
+  roomState, duration,
   // Player UI
   isFullscreen, theater, moreOpen, debugVisible, debugStore, qualityPref,
   favoriteActive, exploreNextBusy, agentConnected,
   queueLength, queueCursor, syncLabel, syncTone, syncTitle,
 }) {
   const positionMs = useSyncExternalStore(positionStore.subscribe, positionStore.get);
-  const bufferedEnd = useSyncExternalStore(bufferStore.subscribe, bufferStore.get);
   const debugStats = useSyncExternalStore(debugStore.subscribe, debugStore.get);
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const lastWholeSecondRef = useRef(0);
@@ -54,7 +53,7 @@ function Player({
       <div
         className="video-frame"
         style={{ '--aspect': videoAspect || 16 / 9 }}
-        onTouchStart={(event) => api.current.onTouchStart(event)}
+        onClick={(event) => api.current.onVideoClick(event)}
       >
         {localPlaybackEnabled ? <video
           key={isSoloRoom ? undefined : generation}
@@ -65,7 +64,6 @@ function Player({
           playsInline
           preload={preloadAuto ? 'auto' : 'metadata'}
           referrerPolicy="no-referrer"
-          onClick={(event) => api.current.onVideoClick(event)}
           onLoadStart={() => api.current.setLoading(true)}
           onCanPlay={() => {
             api.current.setMediaError('');
@@ -116,8 +114,7 @@ function Player({
               api.current.setSoundPrompt(false);
             }
           }}
-          onLoadedMetadata={(event) => { api.current.sampleBuffer(); api.current.onLoadedMetadata(event); }}
-          onProgress={() => api.current.sampleBuffer()}
+          onLoadedMetadata={(event) => { api.current.onLoadedMetadata(event); }}
           onEnded={(event) => {
             if (!localPlaybackEnabledRef.current) return;
             if (seekingRef.current) return;
@@ -269,37 +266,27 @@ function Player({
       </div>
 
       <div className="transport" onPointerDown={() => api.current.wakeControls()}>
-        <div className="seek-wrap">
-          <div
-            className="seek-buffer"
-            aria-hidden="true"
-            style={{
-              '--progress': `${progress}%`,
-              '--buffered': `${bufferedEnd > 0 && duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0}%`,
-            }}
-          />
-          <input
-            ref={seekInputRef}
-            className="seek"
-            type="range"
-            min="0"
-            max={duration || 0}
-            step="0.1"
-            defaultValue={0}
-            style={{ '--progress': `${progress}%` }}
-            aria-label="播放进度"
-            aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
-            onPointerDown={() => api.current.beginSeek()}
-            onPointerUp={() => api.current.endSeek()}
-            onPointerCancel={() => api.current.endSeek()}
-            onTouchStart={() => api.current.beginSeek()}
-            onTouchEnd={() => api.current.endSeek()}
-            onInput={(event) => api.current.onSeek(event)}
-            onChange={(event) => api.current.onSeek(event)}
-            onKeyUp={() => api.current.commitSeekDebounced()}
-            onBlur={() => api.current.endSeek()}
-          />
-        </div>
+        <input
+          ref={seekInputRef}
+          className="seek"
+          type="range"
+          min="0"
+          max={duration || 0}
+          step="0.1"
+          defaultValue={0}
+          style={{ '--progress': `${progress}%` }}
+          aria-label="播放进度"
+          aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
+          onPointerDown={() => api.current.beginSeek()}
+          onPointerUp={() => api.current.endSeek()}
+          onPointerCancel={() => api.current.endSeek()}
+          onTouchStart={() => api.current.beginSeek()}
+          onTouchEnd={() => api.current.endSeek()}
+          onInput={(event) => api.current.onSeek(event)}
+          onChange={(event) => api.current.onSeek(event)}
+          onKeyUp={() => api.current.commitSeekDebounced()}
+          onBlur={() => api.current.endSeek()}
+        />
 
         <div className="transport-row">
           <div className="transport-group">

@@ -2,7 +2,7 @@
 // Separates playback state (managed here) from room-sync concerns (stay in Room).
 // Video event handlers live in Room; hook functions handle the inner logic.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { playbackCorrection, clockIsFresh, NOOP_DRIFT_MS } from '../playback-sync.js';
 import { bufferedAhead } from '../room-sync.js';
 import { createValueStore } from './position-store.js';
@@ -25,7 +25,6 @@ export function usePlaybackEngine({ videoRef }) {
   const autoplayBlockedRef = useRef(false);
   const bufferingRef = useRef(false);
 
-  const controlsTimerRef = useRef(0);
   const soundEnabledRef = useRef(false);
   const userMutedRef = useRef(false);
 
@@ -223,36 +222,16 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
 
   // ── Controls: wake / toggle ───────────────────────────────────────────────
 
-  const isTouchUi = typeof window !== 'undefined'
-    && (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth <= 600);
-
-  const wakeControls = useCallback(({ isFullscreen = false, theater = false } = {}) => {
+  // The transport stays up until the viewer hides it by tapping the picture.
+  // No idle timer: losing the bar while watching is exactly the surprise this
+  // is meant to avoid.
+  const wakeControls = useCallback(() => {
     setControlsAwake(true);
-    window.clearTimeout(controlsTimerRef.current);
-    if (!isTouchUi || isFullscreen || theater) return;
-    controlsTimerRef.current = window.setTimeout(() => {
-      if (playbackRef.current?.paused === false) setControlsAwake(false);
-    }, 2500);
-  }, [isTouchUi]);
-
-  const toggleControls = useCallback(() => {
-    window.clearTimeout(controlsTimerRef.current);
-    setControlsAwake((awake) => !awake);
   }, []);
 
-  // Controls auto-hide on idleness.
-  useEffect(() => {
-    window.clearTimeout(controlsTimerRef.current);
-    if (playback?.paused !== false) {
-      setControlsAwake(true);
-      return undefined;
-    }
-    wakeControls({});
-    return () => window.clearTimeout(controlsTimerRef.current);
-  }, [playback?.paused, playback?.itemId, wakeControls]);
-
-  // Always clear the timer on unmount.
-  useEffect(() => () => window.clearTimeout(controlsTimerRef.current), []);
+  const toggleControls = useCallback(() => {
+    setControlsAwake((awake) => !awake);
+  }, []);
 
   // ── Expose ───────────────────────────────────────────────────────────────
 
@@ -268,7 +247,6 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     bufferingRef,
     debugStatsRef,
     autoplayBlockedRef,
-    controlsTimerRef,
     soundEnabledRef,
     userMutedRef,
     futureStartRef,
@@ -305,6 +283,5 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     // Controls
     wakeControls,
     toggleControls,
-    isTouchUi,
   };
 }
