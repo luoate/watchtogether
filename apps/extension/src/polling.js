@@ -1,4 +1,11 @@
 // Dependency-free HTTPS transport shared by the page and MV3 extension.
+
+// A room with nobody else in it does not need a 1s heartbeat. Back off while
+// alone so idle rooms cost a fraction of the D1 reads; a second participant
+// snaps back to 1s so a peer's pause still lands within one interval.
+const IDLE_DELAYS = [1000, 2000, 3000];
+const HIDDEN_DELAY_MS = 5000;
+
 export class PollSession {
   constructor(base, input, handlers = {}) {
     this.base = base.replace(/\/$/, '');
@@ -11,6 +18,20 @@ export class PollSession {
     this.queue = Promise.resolve();
     this.controller = new AbortController();
     this.recoveryPending = false;
+    this.idlePolls = 0;
+    this.wakeRequested = false;
+    this.hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if (typeof document !== 'undefined') {
+      this.onVisibility = () => {
+        const hidden = document.visibilityState === 'hidden';
+        if (hidden === this.hidden) return;
+        this.hidden = hidden;
+        // Coming back to the tab should sync at once instead of waiting out a
+        // backoff earned while hidden.
+        if (!hidden) { this.idlePolls = 0; this.wake(); }
+      };
+      document.addEventListener('visibilitychange', this.onVisibility);
+    }
     this.loop();
   }
   async request(action, data, method = 'POST') {
@@ -57,7 +78,11 @@ export class PollSession {
           this.handlers.reconnect?.();
           this.recoveryPending = false;
         }
-        delay = 1000;
+        this.errorDelay = 1000;
+        const alone = !(update.participants || []).some(p => p.clientId !== this.input.clientId);
+        this.idlePolls = alone ? Math.min(this.idlePolls + 1, IDLE_DELAYS.length - 1) : 0;
+        delay = IDLE_DELAYS[this.idlePolls];
+        if (this.hidden) delay = Math.max(delay, HIDDEN_DELAY_MS);
       } catch (error) {
         if (!this.active) return;
         const wasConnected = this.connected;
@@ -73,9 +98,15 @@ export class PollSession {
           return;
         }
         if (error.status === 401) this.token = '';
-        delay = Math.min(delay * 2, 10_000);
+        // Error backoff is independent of the idle cadence, so a reconnect
+        // never inherits a slow heartbeat.
+        this.errorDelay = Math.min((this.errorDelay || 1000) * 2, 10_000);
+        delay = this.errorDelay;
       }
       if (!this.active) return;
+      // A send landed while this poll was in flight; fetch the echo right away
+      // instead of waiting out the backoff.
+      if (this.wakeRequested) { this.wakeRequested = false; continue; }
       await new Promise(resolve => {
         this.wakeResolver = resolve;
         this.timer = setTimeout(() => {
@@ -90,14 +121,18 @@ export class PollSession {
     // Signals are ephemeral: one attempt, independent of history's retry queue.
     if (action === 'signals') {
       if (!this.active) return Promise.reject(new Error('disconnected'));
-      return this.request('signals', envelope);
+      return this.request('signals', envelope).then(result => { this.wake(); return result; });
     }
     if (action !== 'messages') return Promise.reject(new Error('invalid send action'));
     const task = this.queue.then(async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         if (!this.active) throw new Error('disconnected');
-        try { return await this.request('messages', envelope); }
-        catch (error) {
+        try {
+          const result = await this.request('messages', envelope);
+          // There is now something to read back; don't sit in a backoff.
+          this.wake();
+          return result;
+        } catch (error) {
           if (error.status && error.status < 500 || attempt === 2) throw error;
           await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
         }
@@ -107,6 +142,7 @@ export class PollSession {
     return task;
   }
   wake() {
+    if (!this.timer) { this.wakeRequested = true; return; }
     clearTimeout(this.timer);
     this.timer = null;
     const wake = this.wakeResolver;
@@ -114,6 +150,10 @@ export class PollSession {
     wake?.();
   }
   close() {
+    if (this.onVisibility && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibility);
+      this.onVisibility = null;
+    }
     if (!this.active) return;
     this.active = false;
     this.connected = false;

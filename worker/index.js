@@ -33,7 +33,11 @@ async function computerKeyId(publicKey) {
 }
 const cleanRoomName = value => String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
 const B64URL = /^[A-Za-z0-9_-]+$/;
+const SIGNAL_CLEANUP_INTERVAL_MS = 30_000;
 let lastRoomPruneAt = 0;
+// Signal TTL is enforced by the read query, so these cleanup writes only
+// reclaim storage. Throttling them per room keeps the 1s poll read-mostly.
+const signalCleanupAt = new Map();
 
 function b64urlLength(value) {
   if (typeof value !== 'string' || !value || !B64URL.test(value)) return -1;
@@ -177,34 +181,55 @@ const touchComputer = (db, now = Date.now()) => run(
   db, 'UPDATE users SET computer_seen_at = ? WHERE id = ?', now, COMPUTER_USER_ID,
 );
 
-async function state(db, room, after = 0) {
-  const cutoff = Date.now() - LEASE_MS;
-  const [people, agents, envelopes, signals] = await db.batch([
-    // Cleanup is scoped to this room, never a global scan on polling traffic.
-    // Expired payloads retain their watermark until their session expires.
+function signalCleanupDue(roomId, now) {
+  const last = signalCleanupAt.get(roomId) || 0;
+  if (now - last < SIGNAL_CLEANUP_INTERVAL_MS) return false;
+  if (signalCleanupAt.size > 1000) signalCleanupAt.delete(signalCleanupAt.keys().next().value);
+  signalCleanupAt.set(roomId, now);
+  return true;
+}
 
-    statement(db, "SELECT client_id AS clientId, session_id AS sessionId, name, user_id AS userId, username, is_computer AS isComputer, joined_at AS joinedAt FROM sessions WHERE room_id = ? AND kind = 'web' AND last_seen > ? ORDER BY joined_at", room.id, cutoff),
-    statement(db, "SELECT COUNT(*) AS count FROM sessions WHERE room_id = ? AND kind = 'agent' AND last_seen > ?", room.id, cutoff),
+async function state(db, room, after = 0) {
+  const now = Date.now();
+  const cutoff = now - LEASE_MS;
+  const batch = [
+    // Web participants and agent sessions share one read; the split is cheap
+    // and saves a statement on every poll.
+    statement(db, "SELECT kind, client_id AS clientId, session_id AS sessionId, name, user_id AS userId, username, is_computer AS isComputer, joined_at AS joinedAt FROM sessions WHERE room_id = ? AND last_seen > ? ORDER BY joined_at", room.id, cutoff),
     statement(db, 'SELECT seq, sender_id AS senderId, client_seq AS clientSeq, nonce, ciphertext, server_time AS serverTime FROM (SELECT * FROM envelopes WHERE room_id = ? AND seq > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq', room.id, after, ENVELOPE_LOG_LIMIT),
     statement(db, `SELECT s.client_id AS senderId, s.session_id AS sessionId, g.slot, g.client_seq AS clientSeq,
       g.nonce, g.ciphertext, g.server_time AS serverTime, g.expires_at AS expiresAt
       FROM room_signals g JOIN sessions s ON s.token_hash = g.token_hash
-      WHERE s.room_id = ? AND s.kind = 'web' AND s.last_seen > ? AND g.expires_at > ?`, room.id, cutoff, Date.now()),
-    statement(db, `UPDATE room_signals SET ciphertext = '', nonce = '' WHERE expires_at <= ? AND ciphertext <> ''
-      AND token_hash IN (SELECT token_hash FROM sessions WHERE room_id = ?)`, Date.now(), room.id),
-    statement(db, `DELETE FROM room_signals WHERE token_hash IN
-      (SELECT token_hash FROM sessions WHERE room_id = ? AND last_seen <= ?)`, room.id, cutoff),
-  ]);
+      WHERE s.room_id = ? AND s.kind = 'web' AND s.last_seen > ? AND g.expires_at > ?`, room.id, cutoff, now),
+  ];
+  if (signalCleanupDue(room.id, now)) {
+    batch.push(
+      statement(db, `UPDATE room_signals SET ciphertext = '', nonce = '' WHERE expires_at <= ? AND ciphertext <> ''
+        AND token_hash IN (SELECT token_hash FROM sessions WHERE room_id = ?)`, now, room.id),
+      statement(db, `DELETE FROM room_signals WHERE token_hash IN
+        (SELECT token_hash FROM sessions WHERE room_id = ? AND last_seen <= ?)`, room.id, cutoff),
+    );
+  }
+  const [sessions, envelopes, signals] = await db.batch(batch);
+  const people = [];
+  let agents = 0;
+  for (const s of sessions.results) {
+    if (s.kind === 'agent') { agents += 1; continue; }
+    people.push({
+      clientId: s.clientId, sessionId: s.sessionId, name: s.name, userId: s.userId,
+      username: s.username, isComputer: Boolean(s.isComputer), joinedAt: s.joinedAt,
+    });
+  }
   return {
-    roomId: room.id, participants: people.results.map(p => ({ ...p, isComputer: Boolean(p.isComputer) })), capacity: ROOM_CAPACITY,
-    agentConnected: agents.results[0].count > 0, serverTime: Date.now(),
+    roomId: room.id, participants: people, capacity: ROOM_CAPACITY,
+    agentConnected: agents > 0, serverTime: Date.now(),
     envelopes: envelopes.results.map(e => ({ v: 1, roomId: room.id, ...e })),
     signalSupported: true,
     signals: signals.results.map(e => ({ v: 1, channel: 'signal', roomId: room.id, ...e })),
   };
 }
 
-export async function api(request, env) {
+export async function api(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
   if (request.method === 'OPTIONS') return new Response(null, { status: 204 });
@@ -213,7 +238,9 @@ export async function api(request, env) {
   if (path === '/api/config') return json({ capacity: ROOM_CAPACITY, maxEnvelopeBytes: MAX_ENVELOPE_BYTES, envelopeLogLimit: ENVELOPE_LOG_LIMIT, transport: 'https-polling' });
   const db = env.DB;
   if (!db) fail('database_unavailable', 503);
-  await pruneExpiredRooms(db);
+  // Cleanup must not sit on the request path; it is throttled per isolate anyway.
+  if (ctx?.waitUntil) ctx.waitUntil(pruneExpiredRooms(db).catch(() => {}));
+  else void pruneExpiredRooms(db).catch(() => {});
 
   if (path === '/api/auth/login' && request.method === 'POST') {
     const input = await body(request);
@@ -640,8 +667,8 @@ export async function api(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
-    try { return await api(request, env); }
+  async fetch(request, env, ctx) {
+    try { return await api(request, env, ctx); }
     catch (error) {
       if (!error.status) console.error('WatchTogether API failure', error.message);
       return json({ error: error.status ? error.message : 'internal_error' }, error.status || 500);
