@@ -127,15 +127,34 @@ function handleQueueEdit(event, envelope, ctx) {
   };
 }
 
+// Walk one step along the list by id instead of by array slot. A client that
+// missed an event still holds the item it was on, so it can follow the named
+// target; a client already past fromItemId (its own echo, a duplicate) ignores
+// the event rather than jumping backwards.
+export function followCursor(items, index, event, step) {
+  if (!items[index]) return -1;
+  const from = event.fromItemId ? items.findIndex(entry => entry.id === event.fromItemId) : index;
+  if (from < 0) return -1;
+  const missed = step > 0 ? from > index : from < index;
+  if (missed) {
+    if (!event.toItemId) return -1;
+    const target = items.findIndex(entry => entry.id === event.toItemId);
+    if (target < 0) return -1;
+    return step > 0 ? (target > index ? target : -1) : (target < index ? target : -1);
+  }
+  if (from !== index) return -1;
+  const target = index + step;
+  if (target < 0 || target >= items.length) return -1;
+  if (event.toItemId && items[target].id !== event.toItemId) return -1;
+  return target;
+}
+
 function handleQueueNext(event, envelope, ctx) {
   const { queueRef, queueCursorRef, showItem } = ctx;
   const items = queueRef.current;
-  const index = queueCursorRef.current;
-  const current = items[index];
-  if (!current || (event.fromItemId && event.fromItemId !== current.id)) return null;
-  const target = items[index + 1];
-  if (!target || (event.toItemId && event.toItemId !== target.id)) return null;
-  return () => showItem(items, index + 1, {
+  const target = followCursor(items, queueCursorRef.current, event, 1);
+  if (target < 0) return null;
+  return () => showItem(items, target, {
     paused: Boolean(event.paused),
     anchorServerMs: envelope.serverTime,
     updatedBy: envelope.senderId,
@@ -145,12 +164,9 @@ function handleQueueNext(event, envelope, ctx) {
 function handleQueuePrev(event, envelope, ctx) {
   const { queueRef, queueCursorRef, showItem } = ctx;
   const items = queueRef.current;
-  const index = queueCursorRef.current;
-  const current = items[index];
-  if (!current || index <= 0 || (event.fromItemId && event.fromItemId !== current.id)) return null;
-  const target = items[index - 1];
-  if (!target || (event.toItemId && event.toItemId !== target.id)) return null;
-  return () => showItem(items, index - 1, {
+  const target = followCursor(items, queueCursorRef.current, event, -1);
+  if (target < 0) return null;
+  return () => showItem(items, target, {
     paused: Boolean(event.paused),
     anchorServerMs: envelope.serverTime,
     updatedBy: envelope.senderId,
@@ -160,16 +176,22 @@ function handleQueuePrev(event, envelope, ctx) {
 function handleQueueJump(event, envelope, ctx) {
   const { queueRef, queueCursorRef, showItem } = ctx;
   const items = queueRef.current;
-  const index = Number(event.index);
   const move = event.moveToFront === true && typeof event.toItemId === 'string';
-  if (!move && (!Number.isInteger(index) || index < 0 || index >= items.length)) return null;
-  if (move && event.toItemId === event.fromItemId) return null;
-  const targetIndex = move ? items.findIndex(entry => entry.id === event.toItemId) : index;
+  const byId = typeof event.toItemId === 'string' && event.toItemId;
+  let targetIndex;
+  if (byId) {
+    targetIndex = items.findIndex(entry => entry.id === event.toItemId);
+  } else {
+    const index = Number(event.index);
+    if (!Number.isInteger(index) || index < 0 || index >= items.length) return null;
+    targetIndex = index;
+  }
   if (targetIndex < 0) return null;
-  if (event.toItemId && items[targetIndex].id !== event.toItemId) return null;
-  if (event.fromItemId && items[queueCursorRef.current]?.id !== event.fromItemId) return null;
+  // A jump carries its own target, so a stale one is filtered by its version
+  // clock rather than by position. Landing on the current item is a no-op.
+  if (targetIndex === queueCursorRef.current) return null;
   const next = move ? moveToFront(items, event.toItemId) : items;
-  const nextIndex = move ? next.findIndex(entry => entry.id === event.toItemId) : targetIndex;
+  const nextIndex = move ? 0 : targetIndex;
   return () => showItem(next, nextIndex, {
     paused: Boolean(event.paused),
     anchorServerMs: envelope.serverTime,
@@ -200,7 +222,7 @@ function handleSearchItems(event, envelope, ctx) {
     };
   }
   const currentId = currentItemRef.current?.id || '';
-  const result = insertNext(queueRef.current, incoming, currentId);
+  const result = insertNext(queueRef.current, incoming, currentId, ctx.queueCursorRef.current);
   const placed = result.placed;
   autoFeedSuppressedItemRef.current = '';
   const finalQuery = query;

@@ -218,12 +218,12 @@ export function roomAccent(roomId = '') {
 ```
 
 - 数据来自队列本身：`prev = queue[queueCursor - 1]`、`next = queue[queueCursor + 1]`。
-- 注意：切到下一条时 `showItem` 会把刚播完的条目从队列里移除，所以「上一条」卡在多数情况下是空的（下滑时会看到空位）。这是队列「看过即出列」的既有语义，不是轨道缺数据；从队列条跳选后，prev 才会出现。
+- 队列改成「只追加 + 游标」之后，「上一条」卡始终指向游标前一条：已经播过的视频留在列表里（保留最近 20 条），所以下滑看到的是真实上一条，而不是空位。
 - 前后卡只渲染 `poster`（`object-fit: cover` + `filter: brightness(.55)`）；没有 poster 时用房间色渐变 + `@handle` 文本。
 - 当前卡保留 `.video-frame` 的 `--aspect` 逻辑：桌面 `object-fit: contain`，窄屏 `cover`。
 - 根节点必须带 `.player` 类（见事实 6）。
 
-**实现（P3，已落地）**：`StageTrack` 的三张卡各占轨道 1/3，轨道 `top: -100%; bottom: -100%`，位移百分比与卡片高度天然对齐；手势把 transform 直接写在轨道上。非手势导致的切换（按钮、↑↓/K J、队列自动前进、远端回显）用 `is-enter-next/prev` 的 260ms 位移淡入区分方向——方向靠「新当前项是否等于旧的 next/prev」判断，而不是索引，因为出列会让索引保持不变。视频 `opacity` 由 `onLoadStart` 清 `.is-ready`、`onCanPlay` 加回，中间露出的是当前卡的海报层，所以任何一次换源都不会出现黑帧。`prefers-reduced-motion` 下手势收尾、进场动画与首帧淡入全部瞬时。
+**实现（P3，已落地）**：`StageTrack` 的三张卡各占轨道 1/3，轨道 `top: -100%; bottom: -100%`，位移百分比与卡片高度天然对齐；手势把 transform 直接写在轨道上。非手势导致的切换（按钮、↑↓/K J、队列自动前进、远端回显）用 `is-enter-next/prev` 的 260ms 位移淡入区分方向——方向靠「新当前项是否等于旧的 next/prev」判断，而不是索引，因为同样的切换可能来自按钮、回显或播完自动前进。视频 `opacity` 由 `onLoadStart` 清 `.is-ready`、`onCanPlay` 加回，中间露出的是当前卡的海报层，所以任何一次换源都不会出现黑帧。`prefers-reduced-motion` 下手势收尾、进场动画与首帧淡入全部瞬时。
 
 **为什么不是三卡各一个 video**：同步引擎只认一个 `videoRef`；`usePrefetch` 只预热一条；iOS 同时活跃解码器有限；三条 `preload` 会抢带宽。前后卡用海报，切换瞬间由 220ms 动画 + 首帧淡入衔接。
 

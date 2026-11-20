@@ -4,7 +4,7 @@
 // can skip this subtree whenever none of the rendered values changed.
 
 import { memo, useEffect, useRef, useSyncExternalStore } from 'react';
-import { MAX_QUEUE_ITEMS, MSG, RECOMMEND_EXPLORE_NEXT_LIMIT } from '@wt/shared';
+import { MAX_QUEUE_ITEMS, RECOMMEND_EXPLORE_NEXT_LIMIT } from '@wt/shared';
 import { START_GRACE_MS } from '../../playback-sync.js';
 import { eligiblePeers } from '../../room-sync.js';
 import { Icon } from '../../icons.jsx';
@@ -146,11 +146,9 @@ function Player({
           paused: true,
           positionMs: Math.round((video.duration || 0) * 1000),
         });
-        if (isSoloRoom) {
-          api.current.sendEvent({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: currentItemRef.current?.id || '' });
-        } else {
-          api.current.setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
-        }
+        // The played video stays in the queue so the cursor can walk back to
+        // it; removing it used to empty the room and reset the time code.
+        api.current.setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
       }}
       onTimeUpdate={(event) => {
         if (seekingRef.current) return;

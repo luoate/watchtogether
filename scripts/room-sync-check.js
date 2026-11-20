@@ -51,6 +51,9 @@ console.log('room sync versions, recovery, TTL, readiness and ingress checks pas
 assert.deepEqual(eventFields({ type: MSG.QUEUE_ADD, items: [{ id: 'two' }] }, 'one'), ['queue']);
 assert.deepEqual(eventFields({ type: MSG.QUEUE_EDIT, action: 'move-up', itemId: 'two' }, 'one'), ['queue']);
 assert.deepEqual(eventFields({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: 'one' }, 'one'), ['queue', 'selection', 'playback']);
+// A jump is a selection even when it carries no moveToFront flag: the target
+// id alone defines the new item, so the queue is not reordered.
+assert.deepEqual(eventFields({ type: MSG.QUEUE_JUMP, fromItemId: 'one', toItemId: 'two' }, 'one'), ['queue', 'selection', 'playback']);
 const before = { ...state.versions }; const generation = state.generation;
 assert(acceptIntent(state, { type: MSG.QUEUE_ADD, version: { counter: 20, actor: 'a' }, generation: 'unused' }, { currentItemId: 'one' }));
 assert.equal(state.generation, generation);

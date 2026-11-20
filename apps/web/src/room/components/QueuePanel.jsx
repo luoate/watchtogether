@@ -49,10 +49,10 @@ function QueuePanel({
           </div>
           <ol className="queue-manager-list">
             {queue.map((item, index) => (
-              <li key={item.id} className={`queue-manager-row${index === queueCursor ? ' active' : ''}`}>
+              <li key={item.id} className={`queue-manager-row${index === queueCursor ? ' active' : ''}${index < queueCursor ? ' played' : ''}`}>
                 <button type="button" className="queue-manager-title" onClick={() => onJump(index)} title={item.text || item.id}>
                   <span className="mono">{index + 1}</span>
-                  <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : item.text || item.id}</small></span>
+                  <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : index < queueCursor ? '已播' : item.text || item.id}</small></span>
                 </button>
                 <div className="queue-manager-buttons">
                   {item.handle ? (() => {
@@ -96,12 +96,12 @@ function QueuePanel({
             <button
               type="button"
               key={item.id}
-              className={`queue-chip ${index === queueCursor ? 'active' : ''}`}
+              className={`queue-chip${index === queueCursor ? ' active' : ''}${index < queueCursor ? ' is-played' : ''}`}
               onClick={() => onJump(index)}
-              title={`载入收藏（暂停等待播放）：${item.text || item.id}`}
-              aria-label={`载入收藏 @${item.handle || item.id}`}
+              title={`${index < queueCursor ? '已播，回看' : '载入收藏（暂停等待播放）'}：${item.text || item.id}`}
+              aria-label={`${index < queueCursor ? '回看' : '载入收藏'} @${item.handle || item.id}`}
             >
-              <span className="queue-index">{String(index + 1).padStart(2, '0')}</span>
+              <span className="queue-index">{index < queueCursor ? '✓' : String(index + 1).padStart(2, '0')}</span>
               <span className="queue-handle">@{item.handle || item.id}</span>
             </button>
           ))}

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { sendRoomEvent, queueAdmission, confirmationStillValid } from '../apps/web/src/interaction.js';
+import { followCursor } from '../apps/web/src/room/handlers.js';
 const items = [{ id: 'a' }, { id: 'b' }];
 assert.equal(queueAdmission(items, 'a', 2), 'duplicate');
 assert.equal(queueAdmission(items, 'c', 2), 'full');
@@ -25,4 +26,23 @@ assert(!(await sendRoomEvent({ ...options, seal: async () => { socket.connected 
 assert.equal(emits, 1);
 socket.connected = true;
 assert((await sendRoomEvent(options)).ok);
-console.log('[ok] admission, stale confirmations, disconnected/failed sends, connection changes and recovery');
+
+// Cursor walking over a cursor list: the sender names both ends of the step,
+// so a client that missed an event can catch up and its own echo is ignored.
+const queue = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+assert.equal(followCursor(queue, 0, { fromItemId: 'a', toItemId: 'b' }, 1), 1);
+assert.equal(followCursor(queue, 2, { fromItemId: 'b', toItemId: 'a' }, -1), 0);
+// Catch-up: the client is behind, the event names a target further along.
+assert.equal(followCursor(queue, 0, { fromItemId: 'b', toItemId: 'c' }, 1), 2);
+assert.equal(followCursor(queue, 2, { fromItemId: 'b', toItemId: 'a' }, -1), 0);
+// Own echo: the client already moved past fromItemId, so it drops the event.
+assert.equal(followCursor(queue, 1, { fromItemId: 'a', toItemId: 'b' }, 1), -1);
+assert.equal(followCursor(queue, 1, { fromItemId: 'c', toItemId: 'b' }, -1), -1);
+// Edges, unknown ids and a target that does not sit next to fromItemId.
+assert.equal(followCursor(queue, 0, { fromItemId: 'a', toItemId: 'b' }, -1), -1);
+assert.equal(followCursor(queue, 2, { fromItemId: 'c', toItemId: 'b' }, 1), -1);
+assert.equal(followCursor(queue, 1, { fromItemId: 'gone', toItemId: 'c' }, 1), -1);
+assert.equal(followCursor(queue, 1, { fromItemId: 'a', toItemId: 'c' }, 1), -1);
+assert.equal(followCursor([], -1, { fromItemId: 'a', toItemId: 'b' }, 1), -1);
+
+console.log('[ok] admission, stale confirmations, disconnected/failed sends, connection changes and recovery, cursor walking');

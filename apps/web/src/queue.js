@@ -5,11 +5,15 @@
 // simply not accepted.
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
 
-export function selectQueueItem(items, index, previousId) {
-  const item = items[index];
-  if (!item) return { items, index };
-  const next = previousId && previousId !== item.id ? items.filter(entry => entry.id !== previousId) : items;
-  return { items: next, index: next.findIndex(entry => entry.id === item.id) };
+// The queue keeps the videos that already played so the cursor can walk back
+// through them. Only the oldest played entries are dropped, and only once the
+// played prefix is full; pending items are never touched.
+export const MAX_PLAYED_ITEMS = 20;
+
+export function trimPlayed(items, index) {
+  if (index <= MAX_PLAYED_ITEMS) return { items, index };
+  const drop = index - MAX_PLAYED_ITEMS;
+  return { items: items.slice(drop), index: MAX_PLAYED_ITEMS };
 }
 
 // A picked item becomes the first entry; everything else keeps its relative
@@ -50,7 +54,9 @@ export function insertQueue(current, incoming, afterId) {
 
 // Search results take priority, including results already elsewhere in the
 // queue. Keep the current item in place and never exceed the queue limit.
-export function insertNext(current, incoming, currentId) {
+// Played entries (before the cursor) are left where they are: pulling one back
+// would reorder history and move the current item under the cursor.
+export function insertNext(current, incoming, currentId, cursor = -1) {
   const existing = new Map(current.map(item => [item.id, item]));
   const seen = new Set([currentId]);
   const selected = [];
@@ -58,6 +64,8 @@ export function insertNext(current, incoming, currentId) {
   for (const item of incoming) {
     if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
+    const at = current.findIndex(entry => entry.id === item.id);
+    if (at >= 0 && cursor >= 0 && at < cursor) continue;
     if (!existing.has(item.id)) {
       if (current.length + added >= MAX_QUEUE_ITEMS) continue;
       added++;

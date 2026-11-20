@@ -29,9 +29,9 @@ export function StageTrack({ trackRef, currentItem, prevItem, nextItem, api, chi
   const currentId = currentItem?.id || '';
   const prevId = prevItem?.id || '';
   const nextId = nextItem?.id || '';
-  // Direction comes from the neighbours, not from the index: advancing drops
-  // the played item from the queue, so the cursor keeps pointing at the same
-  // slot even though the item under it changed.
+  // Direction comes from the neighbours, not from the index: a queue change is
+  // identified by item id, so the enter animation matches where the new card
+  // sits relative to the one that was on screen.
   const seenRef = useRef({ id: currentId, prevId, nextId });
   const [enter, setEnter] = useState('');
 

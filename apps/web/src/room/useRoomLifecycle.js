@@ -285,9 +285,17 @@ export function useRoomLifecycle(deps) {
     } catch { return false; }
   }
 
+  // A joining client needs the playing item and the pending tail; the played
+  // prefix is only history. Sending all 20 kept entries would push a large
+  // queue past the 46KB signal cap, so recovery carries the last 10.
+  const RECOVERY_PLAYED_ITEMS = 10;
+
   function recoveryBundle() {
     const { queueRef, queueCursorRef, playbackRef, roomSyncRef } = depsRef.current;
-    return { items: queueRef.current, index: queueCursorRef.current,
+    const items = queueRef.current;
+    const index = queueCursorRef.current;
+    const drop = Math.max(0, index - RECOVERY_PLAYED_ITEMS);
+    return { items: drop ? items.slice(drop) : items, index: index - drop,
       playback: playbackRef.current && { ...playbackRef.current, generation: roomSyncRef.current.generation },
       generation: roomSyncRef.current.generation, versions: { ...roomSyncRef.current.versions } };
   }

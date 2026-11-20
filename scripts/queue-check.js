@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict';
 import { MAX_QUEUE_ITEMS } from '@wt/shared';
-import { autoFeedKey, editQueue, insertNext, insertQueue, moveToFront, selectQueueItem } from '../apps/web/src/queue.js';
+import { MAX_PLAYED_ITEMS, autoFeedKey, editQueue, insertNext, insertQueue, moveToFront, trimPlayed } from '../apps/web/src/queue.js';
 
 const item = (id) => ({ id, handle: id });
 const ids = (list) => list.map((entry) => entry.id);
-const advanced = selectQueueItem(['old', 'next', 'later'].map(item), 1, 'old');
-assert.deepEqual(ids(advanced.items), ['next', 'later']);
-assert.equal(advanced.index, 0);
-const jumped = selectQueueItem(['old', 'skipped', 'target'].map(item), 2, 'old');
-assert.deepEqual(ids(jumped.items), ['skipped', 'target']);
-assert.equal(jumped.index, 1);
-assert.deepEqual(ids(selectQueueItem(['current', 'next'].map(item), 0, 'current').items), ['current', 'next']);
-console.log('[ok] advancing removes the played item while preserving skipped, unplayed items');
+
+// Advancing only moves the cursor: the played entry stays in the list so the
+// stage can walk back to it.
+const kept = trimPlayed(['old', 'next', 'later'].map(item), 1);
+assert.deepEqual(ids(kept.items), ['old', 'next', 'later']);
+assert.equal(kept.index, 1);
+assert.equal(trimPlayed([], -1).index, -1);
+// The played prefix is capped; pending entries are never trimmed.
+const longList = Array.from({ length: 30 }, (_, i) => item(`p${i}`));
+assert.equal(trimPlayed(longList, MAX_PLAYED_ITEMS).items, longList);
+const trimmed = trimPlayed(longList, MAX_PLAYED_ITEMS + 1);
+assert.equal(trimmed.items.length, 30 - 1);
+assert.deepEqual(ids(trimmed.items).slice(0, 2), ['p1', 'p2']);
+assert.equal(trimmed.index, MAX_PLAYED_ITEMS);
+console.log('[ok] advancing keeps played items and trims only the oldest prefix');
 
 const source = ['a', 'b', 'c', 'd'].map(item);
 assert.deepEqual(ids(moveToFront(source, 'd')), ['d', 'a', 'b', 'c']);
@@ -29,6 +36,10 @@ assert.equal(priority.placed, 2);
 assert.deepEqual(ids(insertNext([], ['first', 'second'].map(item), '').items), ['first', 'second']);
 // Results from earlier in the queue move next without changing the active ID.
 assert.deepEqual(ids(insertNext(original, [item('played')], 'current').items), ['current', 'played', 'old-next', 'existing', 'tail']);
+// With a cursor, an entry before it is played history and must not be pulled
+// forward; an entry after it is still pending and keeps the move-next rule.
+assert.deepEqual(ids(insertNext(original, [item('played')], 'current', 2).items), ['played', 'current', 'old-next', 'existing', 'tail']);
+assert.deepEqual(ids(insertNext(original, [item('tail')], 'current', 2).items), ['played', 'current', 'tail', 'old-next', 'existing']);
 let edit = editQueue(original, 'current', { action: 'next', itemId: 'tail' });
 assert.deepEqual(ids(edit.items), ['played', 'current', 'tail', 'old-next', 'existing']);
 assert.equal(edit.items[edit.index].id, 'current');

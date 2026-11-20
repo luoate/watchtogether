@@ -418,8 +418,9 @@ Room (App.jsx)
 
 - 事件里带意图版本 `(counter, actor)`（`room-sync.js: createIntentClock / version / compareVersion`）。
 - 每个字段（`queue` / `selection` / `playback`）独立版本，避免改队列把播放版本也顶掉。
-- `queue.js` 里全是纯函数：`insertQueue`、`insertNext`、`editQueue`、`selectQueueItem`、`moveToFront`。**不要在这些函数里读时钟、读随机数、读本地状态**，否则回放会分叉。
-- 晚加入或断线重连时，客户端用 `RECOVERY_MS = 2000` 内的 `SYNC_REQUEST` / `SYNC_STATE` 拿到别人的完整快照（`validRecovery` / `recoveryWins` 判定），再用它覆盖本地。
+- `queue.js` 里全是纯函数：`insertQueue`、`insertNext`、`editQueue`、`moveToFront`、`trimPlayed`。**不要在这些函数里读时钟、读随机数、读本地状态**，否则回放会分叉。
+- 队列是「只追加 + 游标」：切到下一条只移动 `queueCursor`，已播条目留在数组里（`showItem` 里由 `trimPlayed` 保留最近 20 条，`MAX_QUEUE_ITEMS = 100` 仍是总数上限）。`QUEUE_NEXT` / `QUEUE_PREV` 的事件按 `fromItemId` / `toItemId` 定位，不依赖数组下标，漏收一条也能在后续事件里追上。
+- 晚加入或断线重连时，客户端用 `RECOVERY_MS = 2000` 内的 `SYNC_REQUEST` / `SYNC_STATE` 拿到别人的完整快照（`validRecovery` / `recoveryWins` 判定），再用它覆盖本地。恢复包只带最近 10 条已播前缀，避免撞上 46KB 的信号大小上限。
 
 ### 7.6 播放同步
 

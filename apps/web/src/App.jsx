@@ -108,7 +108,7 @@ import {
   saveLibraryMeta,
   sealLibrary,
 } from './library-sync.js';
-import { autoFeedKey, editQueue, insertNext, moveToFront, selectQueueItem } from './queue.js';
+import { autoFeedKey, trimPlayed } from './queue.js';
 import { cleanSeenKeys, loadUserSeen, mergeSeenKeys, persistUserSeen } from './seen.js';
 import { roomPositionMs } from './playback-clock.js';
 import { clockIsFresh, playbackCorrection, NOOP_DRIFT_MS, START_GRACE_MS } from './playback-sync.js';
@@ -142,10 +142,6 @@ function stageIdFromPath() {
   const match = location.pathname.match(/^\/s\/([A-Z0-9]{6})\/?$/);
   return match ? match[1] : null;
 }
-
-// How many videos the session trail keeps. Browsing older history appends to
-// it too, so it is capped like the watch history rather than growing forever.
-const STAGE_TRAIL_LIMIT = 60;
 
 // One of three stage skins per room, so the same room looks the same on every
 // device without storing anything.
@@ -749,12 +745,6 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const [seenHistory, setSeenHistory] = useState(() => loadSeenHistory(user.id));
   const seenHistoryRef = useRef(seenHistory);
   seenHistoryRef.current = seenHistory;
-  const historyFeedRef = useRef(null);
-  // Viewing order of this session, oldest first. A stage swipe-up must reach
-  // the video just left even when it never played long enough to enter the
-  // watch history (a paused room, a quick hop), so the walk back follows this
-  // trail and only continues into the history once the trail runs out.
-  const stageTrailRef = useRef([]);
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [follows, setFollows] = useState(() => loadFollows(user.id));
   // Last follow refresh fetched by any device that runs the extension. Phones
@@ -1411,7 +1401,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     seekCommittedRef.current = { value: null, at: 0 };
     seekValueRef.current = 0;
     mediaProgressRef.current = { position: 0, at: 0 };
-    ({ items, index } = selectQueueItem(items, index, currentItemRef.current?.id));
+    ({ items, index } = trimPlayed(items, index));
     const item = items[index];
     if (!item) return;
     // Clear all seek timers (hook's two + the room broadcast coalescer).
@@ -1424,10 +1414,6 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     setQueueCursor(index);
     currentItemRef.current = item;
     setCurrentItem(item);
-    stageTrailRef.current = [
-      ...stageTrailRef.current.filter((entry) => entry.id !== item.id),
-      item,
-    ].slice(-STAGE_TRAIL_LIMIT);
     setVariantIndex(preferredVariantIndex(item));
     setPositionMs(0);
     setDuration(0);
@@ -1770,12 +1756,15 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const items = queueRef.current;
     const currentId = currentItemRef.current?.id || '';
     const pending = Math.max(0, items.length - queueCursorRef.current - 1);
+    const played = Math.max(0, queueCursorRef.current);
     const shared = isSoloRoom ? '' : '此操作会同步影响房间内所有观看者。';
     const details = kind === 'replace'
       ? { title: '用收藏替换队列？', message: `将用 ${favoriteQueueBatch(favorites, MAX_QUEUE_ITEMS).length} 条收藏替换当前 ${items.length} 条队列，载入第一条并暂停。${shared}` }
       : kind === 'clear-pending'
         ? { title: '清空待播视频？', message: `将删除当前视频后面的 ${pending} 条视频，当前播放不变。${shared}` }
-        : { title: '删除当前视频？', message: `将移除正在观看的视频，并切换到剩余队列中的视频；队列为空时停止。${shared}` };
+        : kind === 'clear-played'
+          ? { title: '清理已播记录？', message: `将清空当前视频之前的 ${played} 条已播记录，当前播放不变。${shared}` }
+          : { title: '删除当前视频？', message: `将移除正在观看的视频，并切换到剩余队列中的视频；队列为空时停止。${shared}` };
     setDialogError('');
     setConfirmation({ kind, itemId, currentId, ids: items.map(item => item.id), ...details });
   }
@@ -1803,7 +1792,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       const validate = () => confirmationStillValid(confirmation, queueRef.current, currentItemRef.current?.id || '');
       const result = confirmation.kind === 'replace'
         ? await useFavoritesAsQueue(true, validate)
-        : await sendEvent({ type: MSG.QUEUE_EDIT, action: confirmation.kind === 'remove' ? 'remove' : 'clear-pending', itemId: confirmation.itemId }, validate);
+        : await sendEvent({ type: MSG.QUEUE_EDIT, action: confirmation.kind, itemId: confirmation.itemId }, validate);
       if (result?.ok) setConfirmation(null);
       else setDialogError(result?.message || '操作未发送，请重试');
     } finally {
@@ -2007,7 +1996,10 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   }, [favorites, topics, follows, followFeedCache, libraryState, seenRevision]);
 
   function manageQueue(action, itemId = '') {
-    if (action === 'clear-pending' || (action === 'remove' && itemId === currentItemRef.current?.id)) {
+    // clear-played now removes real history, and clear-pending/removing the
+    // current item change what everyone is watching: all three ask first.
+    if (action === 'clear-pending' || action === 'clear-played'
+      || (action === 'remove' && itemId === currentItemRef.current?.id)) {
       askQueueConfirmation(action, itemId);
       return;
     }
@@ -2037,7 +2029,8 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     }
     // Start locally before the encrypted round trip so the next video uses the
     // prefetched buffer immediately. The echoed QUEUE_NEXT is ignored here
-    // (fromItemId no longer matches) but still advances every other viewer.
+    // (its fromItemId now sits behind the cursor) but still advances every
+    // other viewer.
     showItem(items, index + 1, {
       paused,
       anchorServerMs: serverNow(),
@@ -2050,100 +2043,27 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const items = queueRef.current;
     const index = queueCursorRef.current;
     const current = items[index];
-    if (!current || index <= 0) return;
+    if (!current || index <= 0) {
+      setStatus('已经是队列第一条');
+      return;
+    }
     const target = items[index - 1];
     if (!target) return;
     const paused = Boolean(playbackRef.current?.paused ?? true);
-    // The stage is a swipe surface: waiting for the encrypted round trip makes
-    // the gesture look like it overshot and snapped back. Move locally first,
-    // exactly like queueNext, and let the echoed QUEUE_PREV be ignored.
-    if (stage) {
-      showItem(items, index - 1, {
-        paused,
-        anchorServerMs: serverNow(),
-        updatedBy: clientIdRef.current,
-      });
-    }
+    // Waiting for the encrypted round trip makes a swipe look like it
+    // overshot and snapped back. Move locally first, exactly like queueNext,
+    // and let the echoed QUEUE_PREV be ignored.
+    showItem(items, index - 1, {
+      paused,
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    });
     sendEvent({
       type: MSG.QUEUE_PREV,
       fromItemId: current.id,
       toItemId: target.id,
       paused,
     });
-  }
-
-  // Upward stage swipes walk back through the videos this session showed, then
-  // through older entries of this device's watched list. The snapshot keeps
-  // that order fixed while browsing: a replay re-records an entry at the top
-  // of the history, which would otherwise send the next swipe backwards again.
-  function historyFeedList() {
-    const current = currentItemRef.current;
-    if (!current) return { list: [], index: -1 };
-    const feed = historyFeedRef.current;
-    if (feed && feed.list[feed.index]?.id === current.id) return feed;
-    const history = seenHistoryRef.current;
-    const trail = stageTrailRef.current;
-    // Everything the current video was shown after, newest first. The trail
-    // holds the real viewing order, including videos that never played long
-    // enough to enter the history.
-    let at = trail.length - 1;
-    while (at >= 0 && trail[at].id !== current.id) at -= 1;
-    const walk = at >= 0 ? trail.slice(0, at + 1) : [...trail, current];
-    const back = [];
-    const seen = new Set();
-    for (let i = walk.length - 1; i >= 0; i -= 1) {
-      const entry = walk[i];
-      if (seen.has(entry.id)) continue;
-      seen.add(entry.id);
-      back.push(entry);
-    }
-    // The history resumes after the oldest trail video it still holds; a video
-    // it never recorded (a paused hop, a room item) leaves no anchor, so the
-    // whole list follows.
-    let anchor = -1;
-    for (let i = back.length - 1; i >= 0 && anchor < 0; i -= 1) {
-      anchor = history.findIndex((entry) => entry.id === back[i].id);
-    }
-    const list = [
-      ...back,
-      ...history.filter((entry, at) => !seen.has(entry.id) && at > anchor),
-    ];
-    const next = { list, index: 0 };
-    historyFeedRef.current = next;
-    return next;
-  }
-
-  function historyNeighbour(direction) {
-    if (!currentItemRef.current) return null;
-    const feed = historyFeedList();
-    return feed.list[feed.index + direction] || null;
-  }
-
-  function browseHistory(direction) {
-    const target = historyNeighbour(direction);
-    if (!target) {
-      setStatus(direction > 0 ? '没有更早的观看记录' : '没有更新的观看记录');
-      return;
-    }
-    const items = queueRef.current.some(entry => entry.id === target.id)
-      ? queueRef.current : [...queueRef.current, target];
-    const index = items.findIndex(entry => entry.id === target.id);
-    if (historyFeedRef.current) historyFeedRef.current.index += direction;
-    showItem(items, index, {
-      paused: Boolean(playbackRef.current?.paused ?? true),
-      anchorServerMs: serverNow(),
-      updatedBy: clientIdRef.current,
-    });
-    sendEvent({ type: MSG.QUEUE_ADD, items: [target], selectItemId: target.id });
-  }
-
-  function historyFeedPreview() {
-    if (!currentItem) return { prev: null, next: null };
-    const feed = historyFeedList();
-    return {
-      prev: feed.list[feed.index - 1] || null,
-      next: feed.list[feed.index + 1] || null,
-    };
   }
 
   function queueJump(index) {
@@ -2154,15 +2074,13 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     // Clicking the item that is already playing is a no-op; otherwise the
     // selection would rebuild its playback record at 0s.
     if (target.id === fromItemId) return;
-    // Move first, then select. The rest of the queue keeps its relative order,
-    // and showItem drops the previous current item just like next/prev do.
-    const moved = moveToFront(items, target.id);
-    const movedIndex = moved.findIndex(entry => entry.id === target.id);
-    const intent = stampIntent({ type: MSG.QUEUE_JUMP, fromItemId, toItemId: target.id, index, moveToFront: true, paused: Boolean(playbackRef.current?.paused ?? true) });
+    // A jump only moves the cursor: the list is the room's play order, so
+    // reordering it would move every played entry under everyone's cursor.
+    const intent = stampIntent({ type: MSG.QUEUE_JUMP, fromItemId, toItemId: target.id, index, paused: Boolean(playbackRef.current?.paused ?? true) });
     // Switch locally before the encrypted round trip so the click feels direct.
-    // The echoed QUEUE_JUMP is ignored by this client (fromItemId no longer
-    // matches) but still moves every other viewer.
-    showItem(moved, movedIndex, {
+    // The echoed QUEUE_JUMP is ignored by this client (its fromItemId now sits
+    // behind the cursor) but still moves every other viewer.
+    showItem(items, index, {
       paused: Boolean(playbackRef.current?.paused ?? true),
       anchorServerMs: serverNow(),
       updatedBy: clientIdRef.current,
@@ -2602,19 +2520,20 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const stageTrackRef = useRef(null);
   const stageHudRef = useRef(null);
   const stageScrubStartRef = useRef(0);
-  // Downward swipes advance the queue; upward swipes browse older watch history.
+  // Swipes walk the room queue: up goes back to the video before the cursor,
+  // down goes forward. Played items stay in the list, so the walk back is the
+  // same order the room played in.
   const stageQueuePrev = stage && queueCursor > 0 ? queue[queueCursor - 1] : null;
   const stageQueueNext = stage && queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
-  const stageHistoryPreview = stage ? historyFeedPreview() : { prev: null, next: null };
   const stageGesture = useStageGesture({
     enabled: stage && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
     videoRef,
     trackRef: stageTrackRef,
     canPrev: Boolean(stageQueueNext),
-    canNext: Boolean(stageHistoryPreview.next),
+    canNext: Boolean(stageQueuePrev),
     onGestureStart: wakeControls,
     onPrev: queueNext,
-    onNext: () => browseHistory(1),
+    onNext: queuePrev,
     onScrubStart: () => {
       stageScrubStartRef.current = videoRef.current?.currentTime || 0;
       beginSeek();
@@ -2634,7 +2553,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       stageHudRef.current?.hide();
       endSeek(value);
     },
-    onBlocked: (direction) => setStatus(direction === 'prev' ? '已经是队列最后一条' : '没有更早的观看记录'),
+    onBlocked: (direction) => setStatus(direction === 'prev' ? '已经是队列最后一条' : '已经是队列第一条'),
   });
 
   function onLoadedMetadata(event) {
@@ -3445,8 +3364,8 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 stageFill={stageFill}
                 stageImmersive={stageImmersive}
                 stageTrackRef={stageTrackRef}
-                stagePrevItem={stageQueueNext}
-                stageNextItem={stageHistoryPreview.next}
+                stagePrevItem={stageQueuePrev}
+                stageNextItem={stageQueueNext}
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
                 generation={roomSyncRef.current.generation}
