@@ -745,12 +745,6 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const [seenHistory, setSeenHistory] = useState(() => loadSeenHistory(user.id));
   const seenHistoryRef = useRef(seenHistory);
   seenHistoryRef.current = seenHistory;
-  // Swiping the stage browses the watched history like a feed. The list is
-  // captured when browsing starts: replaying an entry records it again and
-  // moves it to the top, which would otherwise make the next swipe bounce
-  // between the same two videos. { list, index } where index is the entry
-  // currently on screen.
-  const historyFeedRef = useRef(null);
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [follows, setFollows] = useState(() => loadFollows(user.id));
   // Last follow refresh fetched by any device that runs the extension. Phones
@@ -2088,56 +2082,6 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     sendEvent(intent);
   }
 
-  // ── Watched-history feed (stage swipes) ──────────────────────────────────
-  // A swipe moves through the same list the 看过 panel shows: +1 is one step
-  // further back in time, -1 back towards the newest. The feed snapshot keeps
-  // its own order even as each replay re-records the entry at the top.
-
-  function historyFeedList() {
-    const feed = historyFeedRef.current;
-    if (feed && feed.list[feed.index]?.id === currentItemRef.current?.id) return feed;
-    const list = seenHistoryRef.current;
-    const index = list.findIndex(entry => entry.id === currentItemRef.current?.id);
-    const next = { list, index };
-    historyFeedRef.current = next;
-    return next;
-  }
-
-  function historyNeighbour(direction) {
-    if (!currentItemRef.current) return null;
-    const feed = historyFeedList();
-    return feed.list[feed.index + direction] || null;
-  }
-
-  function browseHistory(direction) {
-    const target = historyNeighbour(direction);
-    if (!target) {
-      setStatus(direction > 0 ? '没有更早的观看记录' : '没有更新的观看记录');
-      return;
-    }
-    const queued = queueRef.current.some(entry => entry.id === target.id);
-    const items = queued ? queueRef.current : [...queueRef.current, target];
-    const index = items.findIndex(entry => entry.id === target.id);
-    // Same local-first stride as queueNext: the swipe must not wait for the
-    // encrypted round trip, and the echoed QUEUE_ADD only reconciles the queue.
-    if (historyFeedRef.current) historyFeedRef.current.index += direction;
-    showItem(items, index, {
-      paused: Boolean(playbackRef.current?.paused ?? true),
-      anchorServerMs: serverNow(),
-      updatedBy: clientIdRef.current,
-    });
-    sendEvent({ type: MSG.QUEUE_ADD, items: [target], selectItemId: target.id });
-  }
-
-  function historyFeedPreview() {
-    if (!currentItem) return { prev: null, next: null };
-    const feed = historyFeedList();
-    return {
-      prev: feed.list[feed.index - 1] || null,
-      next: feed.list[feed.index + 1] || null,
-    };
-  }
-
   async function handleEnvelope(envelope) {
     if (!envelope || !cipherRef.current) return;
     const dedupeKey = String(envelope.senderId) + ":" + String(envelope.clientSeq);
@@ -2570,18 +2514,19 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const stageTrackRef = useRef(null);
   const stageHudRef = useRef(null);
   const stageScrubStartRef = useRef(0);
-  // Vertical swipes browse the watched history, not the queue: the transport's
-  // ‹ › buttons still walk the queue, so both remain reachable.
-  const stageHistoryPreview = stage ? historyFeedPreview() : { prev: null, next: null };
+  // The stage is a queue feed: a downward swipe reveals the queued next item
+  // from the card above, while an upward swipe returns to the previous item.
+  const stageQueuePrev = stage && queueCursor > 0 ? queue[queueCursor - 1] : null;
+  const stageQueueNext = stage && queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
   const stageGesture = useStageGesture({
     enabled: stage && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
     videoRef,
     trackRef: stageTrackRef,
-    canPrev: Boolean(stageHistoryPreview.prev),
-    canNext: Boolean(stageHistoryPreview.next),
+    canPrev: Boolean(stageQueueNext),
+    canNext: Boolean(stageQueuePrev),
     onGestureStart: wakeControls,
-    onPrev: () => browseHistory(-1),
-    onNext: () => browseHistory(1),
+    onPrev: queueNext,
+    onNext: queuePrev,
     onScrubStart: () => {
       stageScrubStartRef.current = videoRef.current?.currentTime || 0;
       beginSeek();
@@ -2601,7 +2546,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       stageHudRef.current?.hide();
       endSeek(value);
     },
-    onBlocked: (direction) => setStatus(direction === 'next' ? '没有更早的观看记录' : '没有更新的观看记录'),
+    onBlocked: (direction) => setStatus(direction === 'prev' ? '已经是队列最后一条' : '已经是队列第一条'),
   });
 
   function onLoadedMetadata(event) {
@@ -3412,8 +3357,8 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 stageFill={stageFill}
                 stageImmersive={stageImmersive}
                 stageTrackRef={stageTrackRef}
-                stagePrevItem={stageHistoryPreview.prev}
-                stageNextItem={stageHistoryPreview.next}
+                stagePrevItem={stageQueueNext}
+                stageNextItem={stageQueuePrev}
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
                 generation={roomSyncRef.current.generation}
