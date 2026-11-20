@@ -3023,6 +3023,34 @@ button:focus-visible {
 
 .favorites-list .queue-remove { color: color-mix(in srgb, var(--danger) 88%, var(--text-2)); }
 
+/* Watched history: paged list, 10 per page. */
+.seen-list {
+  max-height: 360px;
+  margin: 0 0 12px;
+}
+
+.seen-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.seen-pager .btn {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.seen-panel .panel-head .seen-clear {
+  margin-left: auto;
+}
+
+@media (max-width: 600px) {
+  .seen-list { max-height: 280px; }
+}
+
 @media (max-width: 600px) {
   .favorites-list { max-height: 280px; }
 }

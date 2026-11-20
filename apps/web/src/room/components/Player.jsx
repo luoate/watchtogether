@@ -26,6 +26,7 @@ function Player({
   roomState, duration,
   // Player UI
   isFullscreen, theater, moreOpen, debugVisible, debugStore, qualityPref,
+  localRate,
   favoriteActive, followAuthorActive, exploreNextBusy, agentConnected,
   queueLength, queueCursor, syncLabel, syncTone, syncTitle,
 }) {
@@ -445,6 +446,24 @@ function Player({
                       {qualityPref === 'data' ? <Icon name="check" size={15} /> : null}
                     </button>
                   </div>
+                  {isSoloRoom ? (
+                    <div className="menu-group">
+                      <span className="menu-label">倍速</span>
+                      {[0.75, 1, 1.25, 1.5, 2].map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={localRate === rate}
+                          className={`menu-item${localRate === rate ? ' active' : ''}`}
+                          onClick={() => api.current.chooseLocalRate(rate)}
+                        >
+                          <span>{rate === 1 ? '正常' : `${rate}×`}</span>
+                          {localRate === rate ? <Icon name="check" size={15} /> : null}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                   <div className="menu-group">
                     <button
                       type="button"

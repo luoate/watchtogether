@@ -40,6 +40,7 @@ import MembersMenu from './room/components/MembersMenu.jsx';
 import QueuePanel, { TopicStrip } from './room/components/QueuePanel.jsx';
 import DiscoveryPanel from './room/components/DiscoveryPanel.jsx';
 import FavoritesPanel from './room/components/FavoritesPanel.jsx';
+import SeenHistoryPanel from './room/components/SeenHistoryPanel.jsx';
 import FollowsPanel from './room/components/FollowsPanel.jsx';
 import ParsePanel from './room/components/ParsePanel.jsx';
 import SettingsPanel from './room/components/SettingsPanel.jsx';
@@ -68,6 +69,12 @@ import {
   removeFavorite as withoutFavorite,
   toggleFavorite as toggleFavoriteIn,
 } from './favorites.js';
+import {
+  clearSeenHistory as wipeSeenHistory,
+  loadSeenHistory,
+  persistSeenHistory,
+  recordSeenHistory,
+} from './seen-history.js';
 import {
   TOPIC_LIMIT,
   addTopic as appendTopic,
@@ -647,6 +654,13 @@ function Room({ roomId, account, onLogout }) {
   const [qualityPref, setQualityPref] = useState(
     () => (localStorage.getItem('wt:quality') === 'data' ? 'data' : 'auto'),
   );
+  // Local playback speed. Only meaningful in a solo room: a shared room's
+  // sync loop would fight a faster rate by nudging it back toward the
+  // room's position. Player renders the same rate list.
+  const [localRate, setLocalRate] = useState(() => {
+    const saved = Number(localStorage.getItem('wt:rate'));
+    return [0.75, 1.25, 1.5, 2].includes(saved) ? saved : 1;
+  });
   const [moreOpen, setMoreOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -661,6 +675,11 @@ function Room({ roomId, account, onLogout }) {
   const [sideTab, setSideTab] = useState('discover');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [favorites, setFavorites] = useState(() => loadFavorites(user.id));
+  // Watched history is local-only: a trail of what this account watched on
+  // this device, never uploaded with the encrypted account library.
+  const [seenHistory, setSeenHistory] = useState(() => loadSeenHistory(user.id));
+  const seenHistoryRef = useRef(seenHistory);
+  seenHistoryRef.current = seenHistory;
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [follows, setFollows] = useState(() => loadFollows(user.id));
   // Last follow refresh fetched by any device that runs the extension. Phones
@@ -811,7 +830,17 @@ function Room({ roomId, account, onLogout }) {
     setStatus, setSeenRevision,
     queueRef, currentItemRef,
     userSeenRef, peerSeenRef, watchProgressRef,
+    recordSeenItem,
   });
+
+  // Watched history record: newest first, capped at 100 entries.
+  function recordSeenItem(item) {
+    if (!item?.id) return;
+    const result = recordSeenHistory(seenHistoryRef.current, item);
+    if (!result.changed) return;
+    persistSeenHistory(user.id, result.history);
+    setSeenHistory(result.history);
+  }
 
   // ── useRecommendation — candidate batches, requests and cooldown memory.
   // Room keeps the socket, queue and status line; the hook is handed them.
@@ -1465,6 +1494,12 @@ function Room({ roomId, account, onLogout }) {
       : '已从收藏移除，但浏览器本地存储不可写，刷新后可能恢复');
   }
 
+  function clearSeenHistory() {
+    wipeSeenHistory(user.id);
+    setSeenHistory([]);
+    setStatus('已清空看过记录');
+  }
+
   // ---------------------------------------------------------------------------
   // Followed X authors. The list is private to the account: it mirrors to this
   // browser and rides the encrypted library, never a room event. Only queueing
@@ -2115,6 +2150,21 @@ function Room({ roomId, account, onLogout }) {
     setMoreOpen(false);
   }
 
+  function chooseLocalRate(rate) {
+    setLocalRate(rate);
+    localStorage.setItem('wt:rate', String(rate));
+    const video = videoRef.current;
+    if (video && soloRoomRef.current && localPlaybackEnabledRef.current) {
+      try {
+        video.playbackRate = rate;
+      } catch {
+        // Media not ready yet; the load effect reapplies it.
+      }
+    }
+    setStatus(rate === 1 ? '已恢复原速播放' : `已切换到 ${rate} 倍速`);
+    setMoreOpen(false);
+  }
+
   function toggleFullscreen() {
     const player = playerRef.current;
     const doc = document;
@@ -2248,8 +2298,20 @@ function Room({ roomId, account, onLogout }) {
       setVideoAspect(Math.min(3, Math.max(0.33, video.videoWidth / video.videoHeight)));
     }
     setDuration(Number.isFinite(video.duration) ? video.duration : 0);
+    if (soloRoomRef.current && localRate !== 1) {
+      try { video.playbackRate = localRate; } catch { /* Not ready yet. */ }
+    }
     if (!seekingRef.current) applyPlayback(playbackRef.current);
   }
+
+  // A rate chosen before the current media loaded must survive every new
+  // source, so reapply it whenever the saved preference or the solo flag
+  // changes; the shared-room sync loop owns playbackRate elsewhere.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !soloRoomRef.current || !localPlaybackEnabledRef.current) return;
+    try { video.playbackRate = localRate; } catch { /* Not ready yet. */ }
+  }, [localRate]);
 
   function onVideoError() {
     // Swapping src fires abort/emptied events; only a real MediaError should
@@ -2506,6 +2568,9 @@ function Room({ roomId, account, onLogout }) {
   const onPlayFavorite = useEvent((item) => playFavorite(item));
   const onQueueFavorite = useEvent((item) => queueFavorite(item));
   const onRemoveFavorite = useEvent((id) => dropFavorite(id));
+  const onPlayHistoryItem = useEvent((item) => playFavorite(item));
+  const onQueueHistoryItem = useEvent((item) => queueFavorite(item));
+  const onClearSeenHistory = useEvent(() => clearSeenHistory());
   const onOpenDiscover = useEvent(() => openSideTab('discover'));
   const onAddFollow = useEvent((raw) => followAuthor(raw));
   const onRemoveFollow = useEvent((raw) => unfollowAuthor(raw));
@@ -2759,6 +2824,7 @@ function Room({ roomId, account, onLogout }) {
     requestExploreNext,
     seekBy,
     chooseQuality,
+    chooseLocalRate,
     beginSeek,
     endSeek,
     onSeek,
@@ -2886,6 +2952,8 @@ function Room({ roomId, account, onLogout }) {
                 debugVisible={debugVisible}
                 debugStore={debugStatsRef.current}
                 qualityPref={qualityPref}
+                localRate={isSoloRoom ? localRate : 1}
+                isSoloRoom={isSoloRoom}
                 favoriteActive={favoriteActive}
                 followAuthorActive={Boolean(currentItem?.handle)
                   && followHandles.has(String(currentItem.handle).toLowerCase())}
@@ -2990,6 +3058,7 @@ function Room({ roomId, account, onLogout }) {
             onClose={onCloseDrawer}
             role={role}
             favoriteCount={favorites.length}
+            seenCount={seenHistory.length}
             followCount={follows.length}
             chatCount={chat.length}
           />
@@ -3033,6 +3102,16 @@ function Room({ roomId, account, onLogout }) {
             onQueue={onQueueFavorite}
             onRemove={onRemoveFavorite}
             onOpenDiscover={onOpenDiscover}
+          />
+
+          <SeenHistoryPanel
+            active={sideTab === 'seen'}
+            history={seenHistory}
+            queue={queue}
+            currentItem={currentItem}
+            onPlay={onPlayHistoryItem}
+            onQueue={onQueueHistoryItem}
+            onClear={onClearSeenHistory}
           />
 
           <FollowsPanel
@@ -3136,6 +3215,7 @@ function Room({ roomId, account, onLogout }) {
           onSelect={onSelectTab}
           role={role}
           favoriteCount={favorites.length}
+          seenCount={seenHistory.length}
           followCount={follows.length}
           chatCount={chat.length}
         />

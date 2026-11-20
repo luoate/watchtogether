@@ -73,11 +73,12 @@ export function useDiscovery(deps) {
     }, delay);
   }
 
-  function saveSeenHistory() {
-    const { user, userSeenRef, setSeenRevision } = depsRef.current;
+  function saveSeenHistory(item) {
+    const { user, userSeenRef, setSeenRevision, recordSeenItem } = depsRef.current;
     persistUserSeen(user.id, userSeenRef.current);
     setSeenRevision((revision) => revision + 1);
     scheduleSeenBroadcast(1200);
+    if (item) recordSeenItem?.(item);
   }
 
   // A video is "seen" only after one second of real playback. timeupdate fires
@@ -112,7 +113,7 @@ export function useDiscovery(deps) {
     if (state.ms < 1000) return;
     state.done = true;
     if (rememberItems(userSeenRef.current, [item])) {
-      saveSeenHistory();
+      saveSeenHistory(item);
     }
   }
 

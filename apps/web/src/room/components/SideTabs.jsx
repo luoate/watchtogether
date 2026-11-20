@@ -6,12 +6,13 @@ import { Icon } from '../../icons.jsx';
 const TABS = [
   { id: 'discover', label: '发现', icon: 'search' },
   { id: 'favorites', label: '收藏', icon: 'star' },
+  { id: 'seen', label: '看过', icon: 'film' },
   { id: 'follows', label: '关注', icon: 'users' },
   { id: 'chat', label: '聊天', icon: 'message' },
   { id: 'settings', label: '设置', icon: 'settings', className: 'side-tab side-tab-settings' },
 ];
 
-function SideTabs({ active, onSelect, onClose, role, favoriteCount, followCount, chatCount }) {
+function SideTabs({ active, onSelect, onClose, role, favoriteCount, seenCount, followCount, chatCount }) {
   const tabs = role === 'host'
     ? [...TABS.slice(0, 2), { id: 'parse', label: '解析台', icon: 'monitor' }, ...TABS.slice(2)]
     : TABS;
@@ -23,7 +24,7 @@ function SideTabs({ active, onSelect, onClose, role, favoriteCount, followCount,
           const selected = active === tab.id;
           const count = tab.id === 'favorites'
             ? favoriteCount
-            : tab.id === 'follows' ? followCount : tab.id === 'chat' ? chatCount : 0;
+            : tab.id === 'seen' ? seenCount : tab.id === 'follows' ? followCount : tab.id === 'chat' ? chatCount : 0;
           return (
             <button
               key={tab.id}
