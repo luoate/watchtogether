@@ -72,6 +72,10 @@
     // No queryId fallback: X rotates search often, so an empty id forces a
     // live lookup in X's own bundles. A stale id would just 404.
     SearchTimeline: { id: '', method: 'GET', chunk: 'main', features: IMMERSIVE_FEATURES },
+    // Same situation as SearchTimeline: X rotates this id, and the live lookup
+    // must find it. The media timeline gives an author's videos in exact
+    // chronology, which search (`from:` + filter:videos) can miss.
+    UserMedia: { id: '', method: 'GET', chunk: 'main', features: IMMERSIVE_FEATURES },
     CreateBookmark: { id: 'aoDbu3RHznuiSkQ9aNM67Q', method: 'POST', chunk: 'main' },
     DeleteBookmark: { id: 'Wlmlj2-xzyS1GN3a6cj-mQ', method: 'POST', chunk: 'main' },
     FavoriteTweet: { id: 'lI07N6Otwv1PhnEgXILM7A', method: 'POST', chunk: 'main' },
@@ -749,11 +753,23 @@
     return toItem(json?.data?.tweetResult?.result);
   }
 
+  // The author's media timeline: their videos in exact chronology, unaffected
+  // by search ranking. `rest_id` comes from UserByScreenName-free introspection:
+  // a screen name is passed through a small lookup X accepts on this operation
+  // via `screen_name`. Falls back to the search path at the call site when X
+  // refuses the operation or the variables.
+  async function userMedia(handle, cursor) {
+    const variables = { screen_name: String(handle || ''), count: 20 };
+    if (cursor) variables.cursor = cursor;
+    const json = await gql('UserMedia', variables);
+    return parseTimeline(json);
+  }
+
   const setLike = (id, on) => gql(on ? 'FavoriteTweet' : 'UnfavoriteTweet', { tweet_id: String(id) });
   const setBookmark = (id, on) => gql(on ? 'CreateBookmark' : 'DeleteBookmark', { tweet_id: String(id) });
 
   globalThis.XRF_API = {
-    relatedVideos, searchVideos, tweet, setLike, setBookmark, XApiError,
+    relatedVideos, searchVideos, userMedia, tweet, setLike, setBookmark, XApiError,
     // Exposed for testing.
     _internal: {
       createSigner, chunkUrls, findOpInSource, featureValueFromShell, parseTimeline, toItem, gql, animate,

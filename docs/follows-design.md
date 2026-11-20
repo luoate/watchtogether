@@ -62,16 +62,20 @@ Worker 直接 import 这个 `isLibraryKind`（`worker/index.js`），**服务端
 
 | 方案 | 做法 | 优点 | 缺点 |
 |---|---|---|---|
-| **A. 搜索（P1）** | `(from:a OR from:b) filter:videos` | 零新 op，复用现成代码 | query 长度受限；Top 排序会漏新视频 |
-| B. UserMedia 时间线（P2） | 每人一次 `UserMedia` GraphQL | 作者全部视频、严格按时间 | 依赖 op 发现，可能失效 |
+| **A. 媒体时间线（P2，首选）** | 每人一次 `UserMedia` GraphQL | 作者全部视频、严格按时间、不受搜索排序影响 | 依赖 op 发现，X 换 id 时要靠运行时查找 |
+| B. 搜索（原 P1） | `from:<handle> filter:videos` | 零新 op，复用现成代码 | Top/Latest 排序会漏视频、相邻页可能重复 |
 | C. syndication 端点 | 已授权 `cdn.syndication.twimg.com` | 不需要 x.com 标签页 | 只能取单条，拿不到作者时间线 |
 
-**P1 选 A**，需要两处小改：
+**P2 起 A 为首选，B 是兜底**，两者都在 `apps/extension/content/xapi.js` / `apps/extension/src/follow-feed.js`：
 
-1. `searchVideos` 的 120 字符截断（`apps/extension/content/xapi.js`）放宽到 500——否则 `from:` 拼不到 4 个作者。
-2. 给 `searchVideos` 加 `product` 参数，关注场景用 `'Latest'`（现在硬编码 `'Top'`）。
+1. `UserMedia` 与 `SearchTimeline` 一样没有可靠的 fallback queryId，由运行时在 X 自己的
+   bundle 里查找；`screen_name` + `count: 20`，翻页走 `parseTimeline` 返回的 bottom cursor。
+2. 桥接消息 `wt-user-media`（`handle` + `cursor`），ping 时多报一个 `hasUserMedia`，
+   桥接版本升到 4，旧标签页会被自动重新注入。
+3. `fetchAuthorPage` 第一次请求先走时间线；时间线一旦失败（X 拒绝、op 找不到、旧内容
+   脚本），整页回退到搜索路径，一次刷新绝不混合两个来源。
 
-**每次刷新只查一位作者**：`from:<handle> filter:videos`，`Latest` 排序，要一页 **10 条**。
+**每次刷新只查一位作者**，要一页 **10 条**。
 
 翻页用两个东西配合，而不是只靠 `exclude`：
 
@@ -184,6 +188,9 @@ Worker 直接 import 这个 `isLibraryKind`（`worker/index.js`），**服务端
 - 发现面板搜索结果卡片右下角；
 - 关注面板顶部的手动输入框（支持粘贴 `@handle` 或主页链接）。
 
+每位作者卡片头部有「只看」按钮：只显示这一位作者的卡片（面板标题变为
+「只看 @handle」），再点一次回到全部。取消关注被过滤的作者时过滤自动失效。
+
 ### 2. 新面板
 
 侧栏和移动端 tab 加「关注」，与「收藏」「发现」并列。每位作者一张卡片，
@@ -245,13 +252,14 @@ Worker 直接 import 这个 `isLibraryKind`（`worker/index.js`），**服务端
 
 ## 九、分期
 
-**P1（可用）**
+**P1（可用，已完成）**
 关注/取关、加密同步、面板、**按作者刷新（每次十条，可翻到更早批次）**、单条卡片预览与
 展开、插到当前视频之后入队（本机扩展直连，或手机上经房间请在线电脑代读）、
 服务器加密库里的首页 `followfeed` 缓存、检查脚本。
 
-**P2（好用）**
-`UserMedia` 路径（更准更快）、未读徽标、自动刷新（默认关）、只看此人。
+**P2（好用，进行中）**
+`UserMedia` 路径（已完成：时间线优先、搜索兜底）、只看此人（已完成）、
+未读徽标（暂缓）、自动刷新（不做：默认关闭的自动轮询与性能方向冲突）。
 
 **P3（可选）**
 `chrome.alarms` + 通知的离线提醒；这需要新的 `notifications` 权限，且只在浏览器运行时可提醒。

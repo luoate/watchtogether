@@ -13,7 +13,7 @@
     // The old context may be gone; there is nothing to remove then.
   }
   globalThis.__wtFeedBridgeInstalled = true;
-  globalThis.__wtFeedBridgeVersion = 3;
+  globalThis.__wtFeedBridgeVersion = 4;
 
   function sendResponseSafe(sendResponse, payload) {
     try {
@@ -49,6 +49,7 @@
         pong: true,
         bridgeVersion: globalThis.__wtFeedBridgeVersion,
         hasSearch: Boolean(api?.searchVideos),
+        hasUserMedia: Boolean(api?.userMedia),
         hasFeed: Boolean(api?.relatedVideos),
         hasTweet: Boolean(api?.tweet),
       });
@@ -100,6 +101,37 @@
       const cursor = typeof message.cursor === 'string' ? message.cursor.slice(0, 4000) : '';
 
       api.searchVideos(query, cursor, { product: message.product })
+        .then((result) => {
+          sendResponseSafe(sendResponse, {
+            ok: true,
+            items: Array.isArray(result?.items) ? result.items : [],
+            cursor: typeof result?.cursor === 'string' ? result.cursor : '',
+          });
+        })
+        .catch((error) => {
+          sendResponseSafe(sendResponse, {
+            ok: false,
+            error: String(error?.message || error).slice(0, 400),
+          });
+        });
+      return true;
+    }
+
+    if (message?.type === 'wt-user-media') {
+      const api = apiOrError(sendResponse, 'userMedia');
+      if (!api?.userMedia) return false;
+
+      const handle = String(message.handle || '')
+        .replace(/[^A-Za-z0-9_]/g, '')
+        .slice(0, 30);
+      if (!handle) {
+        sendResponseSafe(sendResponse, { ok: false, error: 'invalid handle' });
+        return false;
+      }
+
+      const cursor = typeof message.cursor === 'string' ? message.cursor.slice(0, 4000) : '';
+
+      api.userMedia(handle, cursor)
         .then((result) => {
           sendResponseSafe(sendResponse, {
             ok: true,

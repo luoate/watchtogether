@@ -48,7 +48,15 @@ function FollowsPanel({
   const [handleDraft, setHandleDraft] = useState('');
   const [extensionDraft, setExtensionDraft] = useState('');
   const [expanded, setExpanded] = useState({});
+  const [onlyKey, setOnlyKey] = useState('');
   const connected = Boolean(extensionId) && bridgeAvailable;
+  // An unfollowed author must not leave the panel looking empty.
+  const activeOnlyKey = follows.some((entry) => entry.handle.toLowerCase() === onlyKey)
+    ? onlyKey
+    : '';
+  const shownFollows = activeOnlyKey
+    ? follows.filter((entry) => entry.handle.toLowerCase() === activeOnlyKey)
+    : follows;
 
   function submitFollow(event) {
     event.preventDefault();
@@ -68,7 +76,11 @@ function FollowsPanel({
     <section className="panel follows-panel" aria-labelledby="follows-title" hidden={!active}>
       <div className="panel-head">
         <h2 id="follows-title">关注</h2>
-        <span className="meta">{follows.length} 位 · 本账号</span>
+        <span className="meta">
+          {activeOnlyKey
+            ? `只看 @${activeOnlyKey}`
+            : `${follows.length} 位 · 本账号`}
+        </span>
       </div>
 
       <form className="follows-add" onSubmit={submitFollow}>
@@ -122,7 +134,7 @@ function FollowsPanel({
 
       {follows.length ? (
         <ul className="follows-list">
-          {follows.map((entry) => {
+          {shownFollows.map((entry) => {
             const key = entry.handle.toLowerCase();
             const state = feed[key];
             const items = state?.items || [];
@@ -144,6 +156,14 @@ function FollowsPanel({
                     <div className="follow-head">
                       <strong>@{entry.handle}</strong>
                       {entry.name ? <small className="follow-name">{entry.name}</small> : null}
+                      <button
+                        type="button"
+                        className={`text-button follow-only${activeOnlyKey === key ? ' active' : ''}`}
+                        onClick={() => setOnlyKey(activeOnlyKey === key ? '' : key)}
+                        title={activeOnlyKey === key ? '显示全部关注' : `只看 @${entry.handle}`}
+                      >
+                        {activeOnlyKey === key ? '显示全部' : '只看'}
+                      </button>
                     </div>
                     <span className="follow-meta">
                       {state

@@ -19,7 +19,36 @@ import {
   normalizeHandle,
   pageFollowItems,
 } from './follows.js';
-import { searchVideosFromTab } from './feed.js';
+import { searchVideosFromTab, userMediaFromTab } from './feed.js';
+
+// One fetch step for one author page. UserMedia (the author's media timeline)
+// gives exact chronology; X rotates its operation id and older content scripts
+// do not advertise it, so the search path stays as the fallback.
+async function authorPageSource(handle) {
+  let first;
+  try {
+    first = await userMediaFromTab({ handle, cursor: '' });
+    return {
+      via: 'timeline',
+      async next(cursor) {
+        return cursor ? userMediaFromTab({ handle, cursor }) : first;
+      },
+    };
+  } catch {
+    // No x.com tab, a refused operation, a rotated id the lookup missed — the
+    // search path answers all of these the same way it always has.
+    return {
+      via: 'search',
+      async next(cursor) {
+        return searchVideosFromTab({
+          query: followQuery([handle]),
+          cursor,
+          product: 'Latest',
+        });
+      },
+    };
+  }
+}
 
 // Same flat item shape the agent sends into a room, so the page can run its
 // existing sanitizer and queue it without a second conversion.
@@ -83,9 +112,11 @@ function cleanHandles(raw) {
   return wanted;
 }
 
-// Walks SearchTimeline pages until the page holds `limit` unseen videos, the
+// Walks timeline pages until the page holds `limit` unseen videos, the
 // cursor runs out, or the page budget is spent. `cursor` in the result is where
 // the next refresh continues; when it is empty the author has no older videos.
+// The timeline path fails over to search for the whole page, so a refresh is
+// never a mix of the two sources.
 async function fetchAuthorPage(handle, { cursor, exclude, limit } = {}) {
   const pageSize = Math.min(FOLLOW_PAGE_SIZE * 2, Math.max(1, Number(limit) || FOLLOW_PAGE_SIZE));
   const blocked = new Set();
@@ -98,13 +129,19 @@ async function fetchAuthorPage(handle, { cursor, exclude, limit } = {}) {
   let cursorIn = typeof cursor === 'string' ? cursor.slice(0, 4000) : '';
   let resumeCursor = cursorIn;
   let exhausted = false;
+  let via = 'timeline';
 
   for (let page = 0; page < FOLLOW_PAGE_MAX_PAGES; page += 1) {
-    const result = await searchVideosFromTab({
-      query: followQuery([handle]),
-      cursor: cursorIn,
-      product: 'Latest',
-    });
+    let result;
+    if (page === 0) {
+      const source = await authorPageSource(handle);
+      via = source.via;
+      result = await source.next(cursorIn);
+    } else {
+      result = await (via === 'timeline'
+        ? userMediaFromTab({ handle, cursor: cursorIn })
+        : searchVideosFromTab({ query: followQuery([handle]), cursor: cursorIn, product: 'Latest' }));
+    }
     const items = [];
     for (const raw of result.items) {
       const item = toFollowItem(raw);

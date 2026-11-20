@@ -6,7 +6,7 @@ import vm from 'node:vm';
 
 const state = {
   tabs: [],
-  // tabId -> { version, search, feed, tweet } | undefined (no live listener)
+  // tabId -> { version, search, userMedia, feed, tweet } | undefined (no live listener)
   bridges: new Map(),
   // tabId -> reply for a real action, undefined means the port is dead
   actions: new Map(),
@@ -28,6 +28,7 @@ function bridgeReply(bridge) {
     pong: true,
     bridgeVersion: bridge.version,
     hasSearch: bridge.search,
+    hasUserMedia: bridge.userMedia,
     hasFeed: bridge.feed,
     hasTweet: bridge.tweet,
   };
@@ -106,7 +107,7 @@ globalThis.chrome = {
   },
 };
 
-const { BRIDGE_VERSION, searchVideosFromTab, fetchRelatedFromTab, fetchTweetFromTab } =
+const { BRIDGE_VERSION, searchVideosFromTab, userMediaFromTab, fetchRelatedFromTab, fetchTweetFromTab } =
   await import('../apps/extension/src/feed.js');
 
 let passed = 0;
@@ -132,7 +133,7 @@ function reset() {
 
 function healthy(tabId, extra = {}) {
   state.bridges.set(tabId, {
-    version: BRIDGE_VERSION, search: true, feed: true, tweet: true, ...extra,
+    version: BRIDGE_VERSION, search: true, userMedia: true, feed: true, tweet: true, ...extra,
   });
 }
 
@@ -157,6 +158,31 @@ state.actions.set(1, { ok: true, items: [{ id: 'a' }], cursor: 'CUR' });
   assert(result.cursor === 'CUR', 'healthy tab returns cursor');
   assert(state.injected.length === 0, 'healthy tab is not re-injected');
   assert(state.created.length === 0, 'an existing x.com tab means no new tab is opened');
+}
+
+// 1b. The media-timeline request carries its own capability and payload.
+reset();
+state.tabs = [{ id: 1, active: true, index: 0 }];
+healthy(1);
+state.actions.set(1, { ok: true, items: [{ id: 'clip' }], cursor: 'OLDER' });
+{
+  const result = await userMediaFromTab({ handle: ' Alice ', cursor: 'C1' });
+  assert(result.items[0].id === 'clip', 'the media timeline returns items');
+  assert(result.cursor === 'OLDER', 'the media timeline returns its cursor');
+}
+
+// 1c. A tab whose content script predates the media timeline is re-injected.
+reset();
+state.tabs = [{ id: 2, active: true, index: 0 }];
+healthy(2, { userMedia: false });
+state.onInject = (tabId) => {
+  healthy(tabId);
+  state.actions.set(tabId, { ok: true, items: [{ id: 'upgraded' }], cursor: '' });
+};
+{
+  const result = await userMediaFromTab({ handle: 'alice' });
+  assert(state.injected.join(',') === '2', 'a bridge without userMedia is re-injected');
+  assert(result.items[0].id === 'upgraded', 'the timeline request runs after the upgrade');
 }
 
 // 2. A dead active tab does not block a healthy background tab.
@@ -312,7 +338,8 @@ state.onReload = (tabId) => {
     addListener: listener => listeners.add(listener),
     removeListener: listener => listeners.delete(listener),
   } } }, XRF_API: {
-    async searchVideos(query, cursor, options) { apiCalls.push([query, cursor, options]); return { items: [{ id: 'video' }], cursor: 'next' }; },
+    async searchVideos(query, cursor, options) { apiCalls.push(['search', query, cursor, options]); return { items: [{ id: 'video' }], cursor: 'next' }; },
+    async userMedia(handle, cursor) { apiCalls.push(['userMedia', handle, cursor]); return { items: [{ id: 'clip' }], cursor: 'older' }; },
     async relatedVideos() { return { items: [], cursor: '' }; },
     async tweet() { return {}; },
   } });
@@ -323,13 +350,138 @@ state.onReload = (tabId) => {
   const send = message => new Promise(resolve => [...listeners][0](message, {}, resolve));
   const pong = await send({ type: 'wt-ping' });
   assert(pong.bridgeVersion === BRIDGE_VERSION && pong.hasSearch, 'real content script advertises search');
+  assert(pong.hasUserMedia, 'real content script advertises the media timeline');
   const result = await send({ type: 'wt-search', query: '  cats\n videos  ', cursor: 'page2', product: 'Latest' });
   assert(result.ok && result.items[0].id === 'video', 'real search handler returns results');
-  assert(apiCalls[0][0] === 'cats  videos' && apiCalls[0][1] === 'page2', 'real bridge sanitizes and forwards query/cursor');
-  assert(apiCalls[0][2]?.product === 'Latest', 'real bridge forwards the search product');
-  delete context.XRF_API.searchVideos;
-  const missing = await send({ type: 'wt-search', query: 'cats' });
+  assert(apiCalls[0][1] === 'cats  videos' && apiCalls[0][2] === 'page2', 'real bridge sanitizes and forwards query/cursor');
+  assert(apiCalls[0][3]?.product === 'Latest', 'real bridge forwards the search product');
+  const media = await send({ type: 'wt-user-media', handle: '@Alice! ', cursor: 'CUR' });
+  assert(media.ok && media.items[0].id === 'clip' && media.cursor === 'older',
+    'real media-timeline handler returns results');
+  assert(apiCalls[1][1] === 'Alice' && apiCalls[1][2] === 'CUR',
+    'the bridge sanitizes the handle and forwards the cursor');
+  const badHandle = await send({ type: 'wt-user-media', handle: '///' });
+  assert(!badHandle.ok && /invalid handle/.test(badHandle.error), 'an unusable handle is refused');
+  delete context.XRF_API.userMedia;
+  const missing = await send({ type: 'wt-user-media', handle: 'alice' });
   assert(!missing.ok && /所需能力/.test(missing.error), 'missing capability returns an actionable response');
+  delete context.XRF_API.searchVideos;
+  const missingSearch = await send({ type: 'wt-search', query: 'cats' });
+  assert(!missingSearch.ok && /所需能力/.test(missingSearch.error), 'missing capability returns an actionable response');
+}
+
+// The follow fetcher prefers the author's media timeline and falls back to
+// search when X refuses it. Runs the real follow-feed.js against stub bridges.
+{
+  const fetchSource = fs.readFileSync('apps/extension/src/follow-feed.js', 'utf8');
+
+  function runFetch(timeline, search) {
+    const calls = [];
+    const context = vm.createContext({});
+    const bindings = {
+      FOLLOW_EXCLUDE_MAX: 40,
+      FOLLOW_FETCH_MAX: 8,
+      FOLLOW_ITEMS_PER_HANDLE: 10,
+      FOLLOW_PAGE_MAX_PAGES: 4,
+      FOLLOW_PAGE_SIZE: 10,
+      compareIds: (a, b) => (String(a).length !== String(b).length
+        ? String(a).length - String(b).length
+        : (a < b ? -1 : a > b ? 1 : 0)),
+      followQuery: (handles) => handles.map((h) => `from:${h}`).join(' OR ') + ' filter:videos',
+      followQueryBatches: (handles) => [handles],
+      groupFollowItems: () => [],
+      normalizeHandle: (v) => String(v || '').trim().replace(/^@+/, ''),
+      pageFollowItems: (items, exclude, limit) => items
+        .filter((item) => !exclude.includes(item.id))
+        .slice(0, limit),
+      searchVideosFromTab: (options) => { calls.push(['search', options]); return search(options); },
+      userMediaFromTab: (options) => { calls.push(['timeline', options]); return timeline(options); },
+    };
+    for (const [key, value] of Object.entries(bindings)) {
+      if (typeof value === 'function') context[`__bind_${key}`] = value;
+    }
+    const install = Object.entries(bindings)
+      .map(([key, value]) => `globalThis.${key} = ${typeof value === 'function' ? `__bind_${key}` : JSON.stringify(value)};`)
+      .join('\n');
+    vm.runInContext(install, context);
+    // Rewrite the module's import statements into bindings on globalThis.
+    const body = fetchSource
+      .replace(/import\s*\{[\s\S]*?\}\s*from\s*'\.\/follows\.js';/, '')
+      .replace(/import\s*\{[\s\S]*?\}\s*from\s*'\.\/feed\.js';/, '')
+      .replace(/export\s+async\s+function/, 'async function');
+    vm.runInContext(body, context, { filename: 'follow-feed.js' });
+    return { fetchFollowFeed: context.fetchFollowFeed, calls };
+  }
+
+  const item = (id) => ({
+    id,
+    screenName: 'alice',
+    text: `video ${id}`,
+    video: {
+      poster: 'https://pbs.twimg.com/p.jpg',
+      aspect: [16, 9],
+      variants: [{ url: `https://video.twimg.com/${id}.mp4`, bitrate: 1000 }],
+    },
+  });
+
+  // a. The timeline answers: only timeline calls are made.
+  {
+    const { fetchFollowFeed, calls } = runFetch(
+      async ({ cursor }) => ({
+        items: Array.from({ length: 10 }, (_, i) => item(`1000${i}`)).reverse(),
+        cursor: cursor ? '' : 'T-CUR',
+      }),
+      async () => { throw new Error('search must not run'); },
+    );
+    const reply = await fetchFollowFeed({ handles: ['alice'] });
+    assert(calls.every(([kind]) => kind === 'timeline'), 'a working timeline excludes search');
+    assert(reply.groups[0].items.length === 10, 'the timeline fills a full page');
+    assert(reply.groups[0].cursor === 'T-CUR', 'the timeline cursor reaches the reply');
+  }
+
+  // b. The timeline is refused: the whole page falls back to search.
+  {
+    const { fetchFollowFeed, calls } = runFetch(
+      async () => { throw new Error('X refused the request'); },
+      async ({ cursor }) => ({
+        items: Array.from({ length: 10 }, (_, i) => item(`2000${i}`)).reverse(),
+        cursor: cursor ? '' : 'S-CUR',
+      }),
+    );
+    const reply = await fetchFollowFeed({ handles: ['alice'] });
+    assert(calls[0][0] === 'timeline', 'the timeline is tried first');
+    assert(calls.slice(1).every(([kind]) => kind === 'search'), 'search takes over after a refusal');
+    assert(reply.groups[0].items.length === 10, 'the fallback fills a full page');
+    assert(reply.groups[0].cursor === 'S-CUR', 'the fallback cursor reaches the reply');
+  }
+
+  // c. Paging continues: the next refresh refetches the page and excludes.
+  {
+    const { fetchFollowFeed, calls } = runFetch(
+      async ({ cursor }) => {
+        // One 20-item page, so the first call takes the newest ten and leaves
+        // the rest on X's page — an empty cursor that means "come back", not
+        // "the end".
+        return { items: Array.from({ length: 20 }, (_, i) => item(`3000${String(i).padStart(2, '0')}`)).reverse(), cursor: cursor || '' };
+      },
+      async () => { throw new Error('unused'); },
+    );
+    const first = await fetchFollowFeed({ handles: ['alice'] });
+    assert(first.groups[0].cursor === '' && first.groups[0].exhausted === false,
+      'a page with videos left is not exhausted');
+    const second = await fetchFollowFeed({
+      handles: ['alice'],
+      cursor: first.groups[0].cursor,
+      exclude: first.groups[0].items.map((i) => i.id),
+    });
+    const firstIds = new Set(first.groups[0].items.map((entry) => entry.id));
+    assert(second.groups[0].items.length === 10, 'the refetch fills the next ten');
+    assert(!second.groups[0].items.some((entry) => firstIds.has(entry.id)),
+      'the refetch skips the ids the first page showed');
+    assert(second.groups[0].exhausted, 'the second page ends the author\'s timeline');
+    assert(calls.every(([kind]) => kind === 'timeline'), 'paging never falls back mid-stream');
+    assert(calls.length === 2, 'two refreshes are two timeline calls');
+  }
 }
 
 console.log(`bridge-check: ${passed} assertions passed`);

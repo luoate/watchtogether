@@ -21,7 +21,9 @@ const PING_TIMEOUT_MS = 2_000;
 const MAX_TABS = 8;
 // Keep in sync with content/feed.js. Bumping this makes the worker re-inject
 // tabs that still run an older content script.
-export const BRIDGE_VERSION = 3;
+// Keep in sync with content/feed.js. Bumping this makes the worker re-inject
+// tabs that still run an older content script.
+export const BRIDGE_VERSION = 4;
 const CONTENT_FILES = ['content/xapi.js', 'content/feed.js'];
 const X_HOME_URL = 'https://x.com/home';
 // Loading x.com cold (HTML, JS chunks, session restore) is slower than a
@@ -68,6 +70,7 @@ async function pingTab(tabId) {
       return {
         version: Number(reply.bridgeVersion) || 1,
         hasSearch: Boolean(reply.hasSearch),
+        hasUserMedia: Boolean(reply.hasUserMedia),
         hasFeed: Boolean(reply.hasFeed),
         hasTweet: Boolean(reply.hasTweet),
       };
@@ -81,6 +84,7 @@ async function pingTab(tabId) {
 function supports(bridge, capability) {
   if (!bridge || bridge.version < BRIDGE_VERSION) return false;
   if (capability === 'search') return bridge.hasSearch;
+  if (capability === 'userMedia') return bridge.hasUserMedia;
   if (capability === 'feed') return bridge.hasFeed;
   if (capability === 'tweet') return bridge.hasTweet;
   return true;
@@ -346,6 +350,20 @@ export async function searchVideosFromTab({ query, cursor, product }) {
     { type: 'wt-search', query, cursor, product },
     '在 x.com 搜索视频',
     'search',
+  );
+  return {
+    items: Array.isArray(reply.items) ? reply.items : [],
+    cursor: typeof reply.cursor === 'string' ? reply.cursor : '',
+  };
+}
+
+// One author's media timeline. Used by the follow refresh for exact
+// chronology; search stays as the fallback when X refuses this operation.
+export async function userMediaFromTab({ handle, cursor }) {
+  const reply = await askXTabs(
+    { type: 'wt-user-media', handle, cursor },
+    '在 x.com 读取作者视频时间线',
+    'userMedia',
   );
   return {
     items: Array.isArray(reply.items) ? reply.items : [],

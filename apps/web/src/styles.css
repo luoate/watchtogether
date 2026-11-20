@@ -3157,6 +3157,17 @@ button:focus-visible {
   font-size: 11.5px;
 }
 
+.follow-only {
+  flex: none;
+  height: 18px;
+  padding: 0 4px;
+  font-size: 10.5px;
+}
+
+.follow-only.active {
+  color: var(--accent-strong);
+}
+
 .follow-author-toggle.active,
 .follow-author-icon.active {
   color: var(--accent-strong);
