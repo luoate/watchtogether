@@ -92,7 +92,7 @@ function FavoritesPanel({
         </>
       ) : (
         <div className="panel-empty">
-          <p className="panel-note">播放视频时点播放器里的收藏，就会出现在这里，所有设备通用。</p>
+          <p className="panel-note">播放时点播放器里的收藏就会出现在这里。</p>
           <button type="button" className="btn secondary" onClick={onOpenDiscover}>
             去发现视频
           </button>
@@ -100,7 +100,7 @@ function FavoritesPanel({
       )}
       {favorites.length ? (
         <p className="panel-note">
-          “用收藏当队列”会用收藏列表替换房间队列，并加密同步给房间里的其他设备。
+          「用收藏当队列」会把收藏列表替换房间队列并同步给房间。
         </p>
       ) : null}
     </section>

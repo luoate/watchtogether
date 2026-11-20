@@ -46,9 +46,7 @@ export default function ManagePanel({
           </button>
         </form>
       ) : (
-        <p className="panel-note">
-          私人房间不出现在主页。房主可以在这里销毁房间。
-        </p>
+        <p className="panel-note">私人房间不出现在主页。</p>
       )}
       {manageError ? <p className="error" role="alert">{manageError}</p> : null}
       {confirmDestroy ? (

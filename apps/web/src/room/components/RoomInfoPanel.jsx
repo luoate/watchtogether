@@ -29,13 +29,10 @@ export default function RoomInfoPanel({
         <div><dt>密文</dt><dd>{count}</dd></div>
       </div>
       <p className="panel-note">
-        服务器只能看到房间号、发送者、序号和密文长度。视频链接、聊天和播放状态都在密文里。
+        服务器只能看到房间号、发送者、序号和密文长度。
       </p>
       {isPublicRoom ? (
-        <p className="panel-note">
-          这是公开房间{roomInfo?.name ? `「${roomInfo.name}」` : ''}：密钥由房间号推导，
-          主页上的人不用密码就能加入。服务器仍只转发密文，但内容不保密。
-        </p>
+        <p className="panel-note">公开房间：内容不保密，主页上的人可直接加入。</p>
       ) : null}
       <div className="envelope-list">
         {recent.map((envelope) => (

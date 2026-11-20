@@ -106,9 +106,7 @@ export default function AdminConsole({ admin }) {
             ))}
           </div>
         ) : (
-          <p className="panel-note">
-            还没有房间。任何人创建房间后都会出现在这里。
-          </p>
+          <p className="panel-note">还没有房间。</p>
         )}
       </div>
 

@@ -37,19 +37,12 @@ export default function ParsePanel({
             </div>
           ) : (
             <p className="panel-note">
-              电脑端扩展还没有连上这个房间。请在主页用「电脑」账号配对并保持在线，
-              密钥交付后几秒内会自动接管。
+              电脑端扩展还没有连上。请在主页用「电脑」账号配对并保持在线。
             </p>
           )}
-          <p className="panel-note">
-            解析端由主页统一管理，房间页不用再配对扩展。
-          </p>
         </>
       ) : (
-        <p className="panel-note">
-          这台设备不需要安装扩展。粘贴链接后，由房间里的电脑端解析，
-          {isSoloRoom ? '结果会加密传回本房间。' : '结果会加密同步给所有人。'}
-        </p>
+        <p className="panel-note">这台设备不用装扩展，粘贴链接由电脑端解析。</p>
       )}
 
       {!user.isComputer && ownerToken && computerDelivery && computerDelivery !== 'ready' ? (

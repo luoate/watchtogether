@@ -74,11 +74,11 @@ function RecommendationPanelView({
 
 
       <div className="recommend-status" role="status">
-        {state.status === 'loading' ? '正在通过电脑端随机找一批…' : null}
+        {state.status === 'loading' ? '正在随机找一批…' : null}
         {state.status === 'error' ? (state.message || '推荐请求失败') : null}
         {state.status === 'empty' ? (state.message || '这批没有新的可播放视频，换一批试试') : null}
-        {state.status === 'ready' ? `${items.length} 条候选 · 不会自动播放，点卡片才加入` : null}
-        {state.status === 'idle' ? '点“换一批”随机发现；候选先放这里，不打断当前播放。' : null}
+        {state.status === 'ready' ? `${items.length} 条候选 · 点卡片加入` : null}
+        {state.status === 'idle' ? '点「换一批」随机发现。' : null}
       </div>
 
       {items.length ? (

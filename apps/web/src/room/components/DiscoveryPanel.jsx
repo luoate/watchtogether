@@ -138,9 +138,7 @@ function DiscoveryPanel({
             ))}
           </div>
         ) : (
-          <p className="panel-note">
-            还没有关键词按钮。点“编辑”添加，之后点一下就会自动搜索并把结果加到队列。
-          </p>
+          <p className="panel-note">还没有关键词。点「编辑」添加，点一下就会搜索并入队。</p>
         )}
         {topicsEditing ? (
           <form
@@ -179,9 +177,7 @@ function DiscoveryPanel({
         onToggleFollow={onToggleFollow}
       />
       <p className="panel-note">
-        搜索和随机推荐都在电脑端已登录的 x.com 里完成，服务器只转发加密结果。
-        结果优先排到当前视频后面，不打断播放；没有当前视频时从第一条开始。
-        关键词按钮属于当前账号，点一下就把结果加到队列；所有房间通用。
+        结果插到当前视频后面，不打断播放。关键词按钮属于当前账号。
       </p>
     </section>
   );

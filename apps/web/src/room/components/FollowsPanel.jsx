@@ -122,10 +122,10 @@ function FollowsPanel({
       {!connected ? (
         <p className="panel-note">
           {agentOnline
-            ? '这台设备不直接读取 X。点某位作者的“刷新”后，请求会经房间加密发给在线的电脑，由它读取该作者的视频再加密送回；最新十条同时写进账号加密库。'
+            ? '刷新会经房间加密请在线的电脑代读。'
             : bridgeAvailable
-              ? '填写扩展 ID 后，关注更新会直接从本机扩展读取，不经过房间。'
-              : '手机也能刷新：请求会经房间加密发给在线的电脑，由它读取 X 后加密送回。电脑不在线时，这里显示账号加密库里上一次刷新的最新十条。'}
+              ? '填写扩展 ID 后由本机扩展直接读取。'
+              : '电脑不在线时显示上次刷新的缓存。'}
         </p>
       ) : null}
 
@@ -270,9 +270,7 @@ function FollowsPanel({
         </ul>
       ) : (
         <div className="panel-empty">
-          <p className="panel-note">
-            关注 X 作者后，这里会列出他们最近发布的视频，可以一键加进房间队列。
-          </p>
+          <p className="panel-note">关注 X 作者后，这里会列出他们的视频。</p>
           <button type="button" className="btn secondary" onClick={onOpenDiscover}>
             去发现视频
           </button>
@@ -280,8 +278,8 @@ function FollowsPanel({
       )}
 
       <p className="panel-note">
-        关注列表只保存在你的账号，不会同步给房间成员；只有入队动作会作为房间消息发送。
-        只有每位作者最新的一批十条会写进账号加密库，再刷出的更早视频只留在本机本次房间会话。
+        关注列表只保存在你的账号，不会同步给房间成员；只有入队动作会广播给房间。
+        只有最新一批十条会写进加密库。
       </p>
     </section>
   );
