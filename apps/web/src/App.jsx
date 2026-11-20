@@ -2520,20 +2520,21 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const stageTrackRef = useRef(null);
   const stageHudRef = useRef(null);
   const stageScrubStartRef = useRef(0);
-  // Swipes walk the room queue: up goes back to the video before the cursor,
-  // down goes forward. Played items stay in the list, so the walk back is the
-  // same order the room played in.
+  // Swipes walk the room queue the way a feed does: swiping up pulls the next
+  // video in from below, swiping down pulls the previous one back from above.
+  // Played items stay in the list, so the walk back is the order the room
+  // played in.
   const stageQueuePrev = stage && queueCursor > 0 ? queue[queueCursor - 1] : null;
   const stageQueueNext = stage && queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
   const stageGesture = useStageGesture({
     enabled: stage && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
     videoRef,
     trackRef: stageTrackRef,
-    canPrev: Boolean(stageQueueNext),
-    canNext: Boolean(stageQueuePrev),
+    canPrev: Boolean(stageQueuePrev),
+    canNext: Boolean(stageQueueNext),
     onGestureStart: wakeControls,
-    onPrev: queueNext,
-    onNext: queuePrev,
+    onPrev: queuePrev,
+    onNext: queueNext,
     onScrubStart: () => {
       stageScrubStartRef.current = videoRef.current?.currentTime || 0;
       beginSeek();
@@ -2553,7 +2554,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       stageHudRef.current?.hide();
       endSeek(value);
     },
-    onBlocked: (direction) => setStatus(direction === 'prev' ? '已经是队列最后一条' : '已经是队列第一条'),
+    onBlocked: (direction) => setStatus(direction === 'next' ? '已经是队列最后一条' : '已经是队列第一条'),
   });
 
   function onLoadedMetadata(event) {

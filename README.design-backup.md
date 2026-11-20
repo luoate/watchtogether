@@ -470,7 +470,7 @@ npm run sites:check
 ## 本轮改动（2026-11-20）
 
 - 队列从“播过即删的待播列表”改成“只追加 + 游标”：`showItem` 只移动 `queueCursor`，已播条目留在数组里，`trimPlayed` 保留最近 20 条（`MAX_QUEUE_ITEMS = 100` 仍是总数上限）。`selectQueueItem` 删除。
-- 舞台上下滑改成沿队列游标走：上滑 = 上一条（已播或待播），下滑 = 下一条；预览卡按 `stagePrevItem` / `stageNextItem` 修正为同方向。原先的会话轨迹与观看记录浏览（`stageTrailRef` / `browseHistory`）删除，观看记录只用于去重和“看过”列表。
+- 舞台上下滑改成沿队列游标走，方向与短视频一致：上滑（手指由下往上）= 下一条，下滑 = 上一条；两侧预览卡与手势同向，拖到一半露出的就是松手后切到的那条。原先的会话轨迹与观看记录浏览（`stageTrailRef` / `browseHistory`）删除，观看记录只用于去重和“看过”列表。
 - `queue:jump` 不再带 `moveToFront`，点队列任意一条只移动游标；旧端的 `moveToFront` 分支保留兼容。
 - `queue:next` / `queue:prev` 改为按 `fromItemId` / `toItemId` 定位并支持追平，漏收一条事件不再永久错位。
 - 单人房间播完最后一条不再自动删除当前条（此前会清空队列并把时间码重置成 `0:00 / 0:00`）。
