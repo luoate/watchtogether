@@ -3,7 +3,7 @@
 // App.jsx owns all React state; handlers never hold useState setters.
 
 import { editQueue, insertNext, insertQueue, moveToFront } from '../queue.js';
-import { sanitizeItem, sanitizeItems, mergeQueue } from './sanitize.js';
+import { sanitizeItem, sanitizeItems, mergeQueue, replaceQueueItems } from './sanitize.js';
 import { MAX_SEARCH_QUERY } from './constants.js';
 
 // ─── Per-type handlers ─────────────────────────────────────────────────────────
@@ -19,19 +19,32 @@ function handleChat(event, envelope, { dedupeKey, setChat, seenRef }) {
 }
 
 function handleItem(event, envelope, ctx) {
-  const { queueRef, queueCursorRef, showItem, commitQueue, setStatus } = ctx;
+  const { queueRef, queueCursorRef, showItem, commitQueue, setStatus, onReresolvedItem } = ctx;
   const item = sanitizeItem(event.item);
   if (!item) return () => setStatus('电脑端返回了无效的视频源');
+  // A re-resolved item (mode: 'replace') carries fresh CDN URLs that must
+  // overwrite the dead ones already in the queue; mergeQueue would drop it.
   const mode = event.mode === 'append' ? 'append' : 'play';
-  const items = mergeQueue(queueRef.current, [item]);
+  const items = event.mode === 'replace'
+    ? replaceQueueItems(queueRef.current, [item])
+    : mergeQueue(queueRef.current, [item]);
   const index = items.findIndex(entry => entry.id === item.id);
-  const shouldSelect = mode === 'play' || queueCursorRef.current < 0;
+  const shouldSelect = event.mode === 'replace' || mode === 'play' || queueCursorRef.current < 0;
   if (shouldSelect) {
     showItem(items, index, { paused: true, anchorServerMs: envelope.serverTime, updatedBy: envelope.senderId });
+    if (event.mode === 'replace' && typeof onReresolvedItem === 'function') {
+      return () => {
+        onReresolvedItem(item);
+        setStatus(`直链已刷新：@${item.handle || 'unknown'}`);
+      };
+    }
     return () => setStatus(`已载入 @${item.handle || 'unknown'} 的视频`);
   }
   return () => {
     commitQueue(items);
+    if (event.mode === 'replace' && typeof onReresolvedItem === 'function') {
+      onReresolvedItem(item);
+    }
     setStatus(`已加入队列：@${item.handle || 'unknown'}（共 ${items.length} 条）`);
   };
 }

@@ -107,3 +107,28 @@ export function mergeQueue(current, incoming) {
   }
   return next;
 }
+
+/** Replace entries by ID instead of dropping the incoming copy — a re-resolved
+ *  item carries fresh CDN URLs that must win over the dead ones already in the
+ *  queue. Order and selection index are preserved; unknown items append. */
+export function replaceQueueItems(current, incoming) {
+  const byId = new Map();
+  for (const raw of Array.isArray(incoming) ? incoming : []) {
+    const item = sanitizeItem(raw);
+    if (item) byId.set(item.id, item);
+  }
+  if (!byId.size) return current;
+  let appended = [];
+  const next = current.map((entry) => {
+    const fresh = byId.get(entry.id);
+    if (!fresh) return entry;
+    byId.delete(entry.id);
+    return fresh;
+  });
+  if (byId.size) {
+    appended = [...byId.values()];
+    if (next.length + appended.length > MAX_QUEUE_ITEMS) appended = [];
+    else next.push(...appended);
+  }
+  return next;
+}

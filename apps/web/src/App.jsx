@@ -709,6 +709,10 @@ function Room({ roomId, account, onLogout }) {
   const librarySyncedRef = useRef({ favorites: '', topics: '', seen: '', follows: '', followfeed: '' });
   const libraryRunRef = useRef(0);
   const libraryBootRef = useRef('');
+  // Item IDs the current session already auto-re-resolved once. A fresh AGENT_FETCH
+  // for the same id would return the same dead post again, so the error panel must
+  // win on the second failure.
+  const reresolveRef = useRef(new Set());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [theater, setTheater] = useState(false);
   const isPublicRoom = roomInfo?.visibility === 'public';
@@ -1500,6 +1504,33 @@ function Room({ roomId, account, onLogout }) {
     setStatus('已清空看过记录');
   }
 
+  // A re-resolved item arrived with fresh CDN URLs: patch the same id in the
+  // queue (handleItem did that), favorites and watched history, so a favorite
+  // kept too long also gets its links renewed for free.
+  function onReresolvedItem(item) {
+    if (!item?.id) return;
+    if (favoritesRef.current.some((entry) => entry.id === item.id)) {
+      variantsPatch(favoritesRef.current, user.id, persistFavorites, setFavorites, item);
+    }
+    if (seenHistoryRef.current.some((entry) => entry.id === item.id)) {
+      variantsPatch(seenHistoryRef.current, user.id, persistSeenHistory, setSeenHistory, item);
+    }
+  }
+
+  // Shared patch helper: swap variants/poster for the matching entry, keep position.
+  function variantsPatch(list, userId, persist, setList, item) {
+    const index = list.findIndex((entry) => entry.id === item.id);
+    if (index < 0) return;
+    const next = [...list];
+    next[index] = {
+      ...next[index],
+      variants: item.variants,
+      poster: item.poster || next[index].poster,
+    };
+    persist(userId, next);
+    setList(next);
+  }
+
   // ---------------------------------------------------------------------------
   // Followed X authors. The list is private to the account: it mirrors to this
   // browser and rides the encrypted library, never a room event. Only queueing
@@ -1997,6 +2028,7 @@ function Room({ roomId, account, onLogout }) {
       handleFollowErrorEvent: (errorEvent) => followsFeed.handleRoomError(errorEvent),
       eventFields, acceptIntent,
       isSoloRoom,
+      onReresolvedItem,
     });
   }
   // Socket.IO reconnects transient failures itself. Nudge it on browser wake
@@ -2342,6 +2374,7 @@ function Room({ roomId, account, onLogout }) {
     }[code] || '未知媒体错误';
     setMediaError(`${reason}（MediaError ${code || '—'}）`);
     setStatus('所有清晰度都播放失败：直链可能过期，或手机网络无法访问 video.twimg.com');
+    requestReresolve();
   }
 
   function retryVideo() {
@@ -2351,7 +2384,32 @@ function Room({ roomId, account, onLogout }) {
     bufferingRef.current = true;
     setVariantIndex(preferredVariantIndex(currentItemRef.current));
     setMediaRetry((count) => count + 1);
+    // The user forcing a retry clears the auto re-resolve guard: maybe the
+    // extension was offline during the last attempt, or the link works now.
+    reresolveRef.current.delete(currentItemRef.current?.id || '');
     setStatus('正在重新加载视频');
+  }
+
+  // Auto re-resolve: after every variant of the current item failed, ask the
+  // computer's extension for fresh CDN URLs via the normal AGENT_FETCH path.
+  // At most ONE automatic attempt per item per room session — a second failure
+  // means the post itself is really gone (deleted, sensitive, account gone),
+  // and no amount of resolving brings it back, so the error panel stays up.
+  function requestReresolve() {
+    const item = currentItemRef.current;
+    if (!item?.id || reresolveRef.current.has(item.id)) return;
+    if (!agentConnectedRef.current) {
+      setStatus('直链可能已过期：电脑端在线时点重试会自动重新解析');
+      return;
+    }
+    reresolveRef.current.add(item.id);
+    sendEvent({
+      type: MSG.AGENT_FETCH,
+      requestId: randomId('r-'),
+      tweetId: item.id,
+      mode: 'replace',
+    });
+    setStatus('所有清晰度都失败，正在请电脑端重新解析新直链…');
   }
 
   function resolveTweet(event) {
