@@ -143,6 +143,10 @@ function stageIdFromPath() {
   return match ? match[1] : null;
 }
 
+// How many videos the session trail keeps. Browsing older history appends to
+// it too, so it is capped like the watch history rather than growing forever.
+const STAGE_TRAIL_LIMIT = 60;
+
 // One of three stage skins per room, so the same room looks the same on every
 // device without storing anything.
 function stageAccent(roomId) {
@@ -746,6 +750,11 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const seenHistoryRef = useRef(seenHistory);
   seenHistoryRef.current = seenHistory;
   const historyFeedRef = useRef(null);
+  // Viewing order of this session, oldest first. A stage swipe-up must reach
+  // the video just left even when it never played long enough to enter the
+  // watch history (a paused room, a quick hop), so the walk back follows this
+  // trail and only continues into the history once the trail runs out.
+  const stageTrailRef = useRef([]);
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [follows, setFollows] = useState(() => loadFollows(user.id));
   // Last follow refresh fetched by any device that runs the extension. Phones
@@ -1415,6 +1424,10 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     setQueueCursor(index);
     currentItemRef.current = item;
     setCurrentItem(item);
+    stageTrailRef.current = [
+      ...stageTrailRef.current.filter((entry) => entry.id !== item.id),
+      item,
+    ].slice(-STAGE_TRAIL_LIMIT);
     setVariantIndex(preferredVariantIndex(item));
     setPositionMs(0);
     setDuration(0);
@@ -2059,15 +2072,43 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     });
   }
 
-  // Upward stage swipes browse older entries from this device's watched list.
-  // Keep a snapshot while browsing because replaying an entry moves it to the
-  // front of seenHistory and must not reorder the active swipe sequence.
+  // Upward stage swipes walk back through the videos this session showed, then
+  // through older entries of this device's watched list. The snapshot keeps
+  // that order fixed while browsing: a replay re-records an entry at the top
+  // of the history, which would otherwise send the next swipe backwards again.
   function historyFeedList() {
+    const current = currentItemRef.current;
+    if (!current) return { list: [], index: -1 };
     const feed = historyFeedRef.current;
-    if (feed && feed.list[feed.index]?.id === currentItemRef.current?.id) return feed;
-    const list = seenHistoryRef.current;
-    const index = list.findIndex(entry => entry.id === currentItemRef.current?.id);
-    const next = { list, index };
+    if (feed && feed.list[feed.index]?.id === current.id) return feed;
+    const history = seenHistoryRef.current;
+    const trail = stageTrailRef.current;
+    // Everything the current video was shown after, newest first. The trail
+    // holds the real viewing order, including videos that never played long
+    // enough to enter the history.
+    let at = trail.length - 1;
+    while (at >= 0 && trail[at].id !== current.id) at -= 1;
+    const walk = at >= 0 ? trail.slice(0, at + 1) : [...trail, current];
+    const back = [];
+    const seen = new Set();
+    for (let i = walk.length - 1; i >= 0; i -= 1) {
+      const entry = walk[i];
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      back.push(entry);
+    }
+    // The history resumes after the oldest trail video it still holds; a video
+    // it never recorded (a paused hop, a room item) leaves no anchor, so the
+    // whole list follows.
+    let anchor = -1;
+    for (let i = back.length - 1; i >= 0 && anchor < 0; i -= 1) {
+      anchor = history.findIndex((entry) => entry.id === back[i].id);
+    }
+    const list = [
+      ...back,
+      ...history.filter((entry, at) => !seen.has(entry.id) && at > anchor),
+    ];
+    const next = { list, index: 0 };
     historyFeedRef.current = next;
     return next;
   }
