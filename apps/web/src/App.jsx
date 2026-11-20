@@ -745,6 +745,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const [seenHistory, setSeenHistory] = useState(() => loadSeenHistory(user.id));
   const seenHistoryRef = useRef(seenHistory);
   seenHistoryRef.current = seenHistory;
+  const historyFeedRef = useRef(null);
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [follows, setFollows] = useState(() => loadFollows(user.id));
   // Last follow refresh fetched by any device that runs the extension. Phones
@@ -2058,6 +2059,52 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     });
   }
 
+  // Upward stage swipes browse older entries from this device's watched list.
+  // Keep a snapshot while browsing because replaying an entry moves it to the
+  // front of seenHistory and must not reorder the active swipe sequence.
+  function historyFeedList() {
+    const feed = historyFeedRef.current;
+    if (feed && feed.list[feed.index]?.id === currentItemRef.current?.id) return feed;
+    const list = seenHistoryRef.current;
+    const index = list.findIndex(entry => entry.id === currentItemRef.current?.id);
+    const next = { list, index };
+    historyFeedRef.current = next;
+    return next;
+  }
+
+  function historyNeighbour(direction) {
+    if (!currentItemRef.current) return null;
+    const feed = historyFeedList();
+    return feed.list[feed.index + direction] || null;
+  }
+
+  function browseHistory(direction) {
+    const target = historyNeighbour(direction);
+    if (!target) {
+      setStatus(direction > 0 ? '没有更早的观看记录' : '没有更新的观看记录');
+      return;
+    }
+    const items = queueRef.current.some(entry => entry.id === target.id)
+      ? queueRef.current : [...queueRef.current, target];
+    const index = items.findIndex(entry => entry.id === target.id);
+    if (historyFeedRef.current) historyFeedRef.current.index += direction;
+    showItem(items, index, {
+      paused: Boolean(playbackRef.current?.paused ?? true),
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    });
+    sendEvent({ type: MSG.QUEUE_ADD, items: [target], selectItemId: target.id });
+  }
+
+  function historyFeedPreview() {
+    if (!currentItem) return { prev: null, next: null };
+    const feed = historyFeedList();
+    return {
+      prev: feed.list[feed.index - 1] || null,
+      next: feed.list[feed.index + 1] || null,
+    };
+  }
+
   function queueJump(index) {
     const items = queueRef.current;
     const target = items[index];
@@ -2514,19 +2561,19 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const stageTrackRef = useRef(null);
   const stageHudRef = useRef(null);
   const stageScrubStartRef = useRef(0);
-  // The stage is a queue feed: a downward swipe reveals the queued next item
-  // from the card above, while an upward swipe returns to the previous item.
+  // Downward swipes advance the queue; upward swipes browse older watch history.
   const stageQueuePrev = stage && queueCursor > 0 ? queue[queueCursor - 1] : null;
   const stageQueueNext = stage && queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
+  const stageHistoryPreview = stage ? historyFeedPreview() : { prev: null, next: null };
   const stageGesture = useStageGesture({
     enabled: stage && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
     videoRef,
     trackRef: stageTrackRef,
     canPrev: Boolean(stageQueueNext),
-    canNext: Boolean(stageQueuePrev),
+    canNext: Boolean(stageHistoryPreview.next),
     onGestureStart: wakeControls,
     onPrev: queueNext,
-    onNext: queuePrev,
+    onNext: () => browseHistory(1),
     onScrubStart: () => {
       stageScrubStartRef.current = videoRef.current?.currentTime || 0;
       beginSeek();
@@ -2546,7 +2593,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       stageHudRef.current?.hide();
       endSeek(value);
     },
-    onBlocked: (direction) => setStatus(direction === 'prev' ? '已经是队列最后一条' : '已经是队列第一条'),
+    onBlocked: (direction) => setStatus(direction === 'prev' ? '已经是队列最后一条' : '没有更早的观看记录'),
   });
 
   function onLoadedMetadata(event) {
@@ -3358,7 +3405,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 stageImmersive={stageImmersive}
                 stageTrackRef={stageTrackRef}
                 stagePrevItem={stageQueueNext}
-                stageNextItem={stageQueuePrev}
+                stageNextItem={stageHistoryPreview.next}
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
                 generation={roomSyncRef.current.generation}
