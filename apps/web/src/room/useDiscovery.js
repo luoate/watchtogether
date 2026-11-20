@@ -112,9 +112,11 @@ export function useDiscovery(deps) {
     state.lastPosition = position;
     if (state.ms < 1000) return;
     state.done = true;
-    if (rememberItems(userSeenRef.current, [item])) {
-      saveSeenHistory(item);
-    }
+    // Discovery de-duplication and watch history serve different purposes:
+    // a queued item may already be marked seen before it is actually played.
+    // Always record the first second of real playback in history.
+    rememberItems(userSeenRef.current, [item]);
+    saveSeenHistory(item);
   }
 
   function canRequestDiscovery() {
