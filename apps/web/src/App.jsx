@@ -20,6 +20,12 @@ import {
 } from './room/sanitize.js';
 import { usePrefetch } from './room/usePrefetch.js';
 import { useSeek, createSeekRefs } from './room/useSeek.js';
+import { useStageGesture } from './stage/useStageGesture.js';
+import { useStageLayout } from './stage/useStageLayout.js';
+import { useStageIdle } from './stage/useStageIdle.js';
+import { useStageViewport } from './stage/useStageViewport.js';
+import { useMediaQuery } from './stage/useMediaQuery.js';
+import StageHud from './stage/StageHud.jsx';
 import { useQueue } from './room/useQueue.js';
 import { usePlaybackEngine } from './room/usePlaybackEngine.js';
 import { useRecommendation } from './room/useRecommendation.js';
@@ -129,6 +135,41 @@ function getOrCreate(storageKey, factory) {
 function roomIdFromPath() {
   const match = location.pathname.match(/^\/r\/([A-Z0-9]{6})\/?$/);
   return match ? match[1] : null;
+}
+
+// Experimental shell: same room, same key, different presentation.
+function stageIdFromPath() {
+  const match = location.pathname.match(/^\/s\/([A-Z0-9]{6})\/?$/);
+  return match ? match[1] : null;
+}
+
+// One of three stage skins per room, so the same room looks the same on every
+// device without storing anything.
+function stageAccent(roomId) {
+  const names = ['ember', 'shore', 'canopy'];
+  let hash = 0;
+  for (let i = 0; i < roomId.length; i += 1) hash = (hash * 31 + roomId.charCodeAt(i)) | 0;
+  return names[Math.abs(hash) % names.length];
+}
+
+// Cropping 16:9 to a phone screen throws away most of the frame, so the stage
+// letterboxes by default and leaves cropping to a per-device switch.
+function readStageFill() {
+  try {
+    return localStorage.getItem('wt:stage:fill') === 'cover' ? 'cover' : 'contain';
+  } catch {
+    return 'contain';
+  }
+}
+
+// Desktop immersion hides the top bar and the panel column; the preference is
+// per device and survives a reload.
+function readStageImmersive() {
+  try {
+    return localStorage.getItem('wt:stage:immersive') === '1';
+  } catch {
+    return false;
+  }
 }
 
 function keyFromHash() {
@@ -458,6 +499,25 @@ function Home({ account, onLogout }) {
             {busy ? null : <Icon name="arrow-right" size={17} />}
           </button>
 
+          <div className="stage-entry">
+            <div className="stage-entry-head">
+              <strong>手机剧场</strong>
+              <span className="stage-entry-badge">实验</span>
+            </div>
+            <p className="entry-note">
+              竖屏滑动的单人房间，只有你能进入。会新建一个私人房间，不影响上面选择的房间类型。
+            </p>
+            <button
+              type="button"
+              className="btn secondary block"
+              onClick={() => createRoom({ stage: true })}
+              disabled={busy}
+            >
+              {busy ? '正在创建' : '创建并进入手机剧场'}
+              {busy ? null : <Icon name="arrow-right" size={17} />}
+            </button>
+          </div>
+
           <p className="entry-note">
             <Icon name="lock" size={14} />
             私人房间的密钥只留在链接的 # 片段里；给电脑端的只有包装后的密文
@@ -590,8 +650,10 @@ function Home({ account, onLogout }) {
   );
 }
 
-function Room({ roomId, account, onLogout }) {
+function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const user = account.user;
+  const stage = shell === 'stage';
+  const accent = stage ? stageAccent(roomId) : undefined;
   // The preset computer account is the resolver; every other account watches.
   const role = user.isComputer ? 'host' : 'viewer';
   const name = user.displayName;
@@ -662,6 +724,9 @@ function Room({ roomId, account, onLogout }) {
     return [0.75, 1.25, 1.5, 2].includes(saved) ? saved : 1;
   });
   const [moreOpen, setMoreOpen] = useState(false);
+  // Narrow stage screens fold the account, theme and logout buttons into one
+  // menu so the floating top capsule fits.
+  const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [dialogError, setDialogError] = useState('');
@@ -680,6 +745,12 @@ function Room({ roomId, account, onLogout }) {
   const [seenHistory, setSeenHistory] = useState(() => loadSeenHistory(user.id));
   const seenHistoryRef = useRef(seenHistory);
   seenHistoryRef.current = seenHistory;
+  // Swiping the stage browses the watched history like a feed. The list is
+  // captured when browsing starts: replaying an entry records it again and
+  // moves it to the top, which would otherwise make the next swipe bounce
+  // between the same two videos. { list, index } where index is the entry
+  // currently on screen.
+  const historyFeedRef = useRef(null);
   const [topics, setTopics] = useState(() => loadTopics(user.id));
   const [follows, setFollows] = useState(() => loadFollows(user.id));
   // Last follow refresh fetched by any device that runs the extension. Phones
@@ -715,6 +786,11 @@ function Room({ roomId, account, onLogout }) {
   const reresolveRef = useRef(new Set());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [theater, setTheater] = useState(false);
+  const [stageFill, setStageFill] = useState(readStageFill);
+  const [stageImmersive, setStageImmersive] = useState(readStageImmersive);
+  // Immersive hides the panel column; this brings it back as an overlay.
+  const [stagePanelsOpen, setStagePanelsOpen] = useState(false);
+  const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const isPublicRoom = roomInfo?.visibility === 'public';
   const isSoloRoom = roomInfo?.mode === 'solo';
   const soloRoomRef = useRef(true);
@@ -768,6 +844,7 @@ function Room({ roomId, account, onLogout }) {
   const debugVisibleRef = useRef(debugVisible);
   debugVisibleRef.current = debugVisible;
   const moreMenuRef = useRef(null);
+  const stageMenuRef = useRef(null);
   const seenRef = useRef(new Set());
   const seekRefs = useMemo(createSeekRefs, []);
   const { seekValueRef, seekCommittedRef, pointerActiveRef,
@@ -915,6 +992,7 @@ function Room({ roomId, account, onLogout }) {
     sampleMedia,
     playVideo,
     wakeControls,
+    sleepControls,
     toggleControls,
     prepareShowItem,
     setupRetry,
@@ -1268,6 +1346,22 @@ function Room({ roomId, account, onLogout }) {
       document.removeEventListener('keydown', closeOnEscape);
     };
   }, [moreOpen]);
+
+  useEffect(() => {
+    if (!stageMenuOpen) return undefined;
+    function closeOnOutside(event) {
+      if (!stageMenuRef.current?.contains(event.target)) setStageMenuOpen(false);
+    }
+    function closeOnEscape(event) {
+      if (event.key === 'Escape') setStageMenuOpen(false);
+    }
+    document.addEventListener('pointerdown', closeOnOutside);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutside);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [stageMenuOpen]);
 
   useEffect(() => {
     if (!bulkOpen && !drawerOpen) return undefined;
@@ -1951,11 +2045,22 @@ function Room({ roomId, account, onLogout }) {
     if (!current || index <= 0) return;
     const target = items[index - 1];
     if (!target) return;
+    const paused = Boolean(playbackRef.current?.paused ?? true);
+    // The stage is a swipe surface: waiting for the encrypted round trip makes
+    // the gesture look like it overshot and snapped back. Move locally first,
+    // exactly like queueNext, and let the echoed QUEUE_PREV be ignored.
+    if (stage) {
+      showItem(items, index - 1, {
+        paused,
+        anchorServerMs: serverNow(),
+        updatedBy: clientIdRef.current,
+      });
+    }
     sendEvent({
       type: MSG.QUEUE_PREV,
       fromItemId: current.id,
       toItemId: target.id,
-      paused: Boolean(playbackRef.current?.paused ?? true),
+      paused,
     });
   }
 
@@ -1981,6 +2086,56 @@ function Room({ roomId, account, onLogout }) {
       updatedBy: clientIdRef.current,
     });
     sendEvent(intent);
+  }
+
+  // ── Watched-history feed (stage swipes) ──────────────────────────────────
+  // A swipe moves through the same list the 看过 panel shows: +1 is one step
+  // further back in time, -1 back towards the newest. The feed snapshot keeps
+  // its own order even as each replay re-records the entry at the top.
+
+  function historyFeedList() {
+    const feed = historyFeedRef.current;
+    if (feed && feed.list[feed.index]?.id === currentItemRef.current?.id) return feed;
+    const list = seenHistoryRef.current;
+    const index = list.findIndex(entry => entry.id === currentItemRef.current?.id);
+    const next = { list, index };
+    historyFeedRef.current = next;
+    return next;
+  }
+
+  function historyNeighbour(direction) {
+    if (!currentItemRef.current) return null;
+    const feed = historyFeedList();
+    return feed.list[feed.index + direction] || null;
+  }
+
+  function browseHistory(direction) {
+    const target = historyNeighbour(direction);
+    if (!target) {
+      setStatus(direction > 0 ? '没有更早的观看记录' : '没有更新的观看记录');
+      return;
+    }
+    const queued = queueRef.current.some(entry => entry.id === target.id);
+    const items = queued ? queueRef.current : [...queueRef.current, target];
+    const index = items.findIndex(entry => entry.id === target.id);
+    // Same local-first stride as queueNext: the swipe must not wait for the
+    // encrypted round trip, and the echoed QUEUE_ADD only reconciles the queue.
+    if (historyFeedRef.current) historyFeedRef.current.index += direction;
+    showItem(items, index, {
+      paused: Boolean(playbackRef.current?.paused ?? true),
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    });
+    sendEvent({ type: MSG.QUEUE_ADD, items: [target], selectItemId: target.id });
+  }
+
+  function historyFeedPreview() {
+    if (!currentItem) return { prev: null, next: null };
+    const feed = historyFeedList();
+    return {
+      prev: feed.list[feed.index - 1] || null,
+      next: feed.list[feed.index + 1] || null,
+    };
   }
 
   async function handleEnvelope(envelope) {
@@ -2283,7 +2438,19 @@ function Room({ roomId, account, onLogout }) {
   }
 
   function onVideoClick(event) {
-    if (event?.target?.closest?.('button, a, input, label, [role="button"]')) return;
+    if (stageGesture.consumeClickSuppression()) return;
+    if (event?.target?.closest?.('button, a, input, label, [role="button"], .media-error')) return;
+    if (stage) {
+      // Two-stage, like MikMok: a hidden control layer only comes back on the
+      // first tap; once it is up, tapping the picture plays or pauses.
+      if (!controlsAwake) {
+        wakeControls();
+        return;
+      }
+      void togglePlay();
+      wakeControls();
+      return;
+    }
     // Clicking the picture is the show/hide gesture for the transport bar.
     // The bar is otherwise always up, so a viewer who wants an unobstructed
     // frame can get one and bring the controls back with the same click.
@@ -2309,18 +2476,133 @@ function Room({ roomId, account, onLogout }) {
     // last committed position (i.e. when the user is actively dragging the bar).
     if (!before) seekingRef.current = true;
   }
-  function endSeek() {
+  function endSeek(value) {
     if (!seekingRef.current) return;
-    hookEndSeek();
+    hookEndSeek({ value });
     seekingRef.current = false;
     correctionRef.current = { lastSeekAt: serverNow() };
     sendSeek(seekRefs.seekValueRef.current);
   }
 
   // Hook instance — owns all seek refs, timers, and global pointer listeners.
-  const { beginSeek: hookBeginSeek, onSeek: hookOnSeek, endSeek: hookEndSeek,
-    commitSeekDebounced, clearSeekTimers, seekInputRef } =
+  const { beginSeek: hookBeginSeek, onSeek: hookOnSeek, applySeekValue: hookApplySeekValue,
+    endSeek: hookEndSeek, commitSeekDebounced, clearSeekTimers, seekInputRef } =
     useSeek({ videoRef, seekRef: seekRefs });
+
+  // Stage layout: the picture fills the stage, so the bottom stack has to be
+  // measured to keep the video out from under it.
+  const [stageEl, setStageEl] = useState(null);
+  useStageLayout({ enabled: stage && Boolean(currentItem), stage: stageEl });
+
+  // iOS Safari reports the pre-collapse height for a frame while the address
+  // bar shrinks; correct --stage-h from visualViewport instead of trusting it.
+  const appRef = useRef(null);
+  useStageViewport({ enabled: stage, ref: appRef });
+  const stageNarrow = useMediaQuery('(max-width: 1020px)');
+
+  // Stage controls fade while the picture plays; a paused picture, an open
+  // panel or an error keeps them up (see stage/useStageIdle.js). Read the
+  // media element's own paused flag, not the room payload: a clip that ends or
+  // a media key pauses the picture without the room state moving.
+  const stagePaused = mediaSample?.paused !== false;
+  // Anything that opens a panel or asks the viewer to act keeps the controls
+  // up, and hides the centred badge so it never sits on top of that panel.
+  const stagePanelOpen = Boolean(
+    drawerOpen || moreOpen || stageMenuOpen || membersOpen || bulkOpen
+    || confirmation || queueManaging || queueSheetOpen || stagePanelsOpen
+    || autoplayBlocked || mediaError
+  );
+  useStageIdle({
+    enabled: stage,
+    paused: stagePaused,
+    awake: controlsAwake,
+    blocked: stagePanelOpen,
+    sleep: sleepControls,
+  });
+
+  // A paused picture keeps its controls: wake them if playback pauses while
+  // they were already hidden (end of a clip, media key, buffering failure).
+  // Tapping the picture never hides them while paused — that tap plays.
+  useEffect(() => {
+    if (stage && stagePaused && !controlsAwake) wakeControls();
+  }, [stage, stagePaused, controlsAwake, wakeControls]);
+
+  function toggleStageFill() {
+    setStageFill((value) => {
+      const next = value === 'cover' ? 'contain' : 'cover';
+      try { localStorage.setItem('wt:stage:fill', next); } catch { /* Storage may be blocked. */ }
+      return next;
+    });
+  }
+
+  function toggleStageImmersive() {
+    setStageImmersive((value) => {
+      const next = !value;
+      try { localStorage.setItem('wt:stage:immersive', next ? '1' : '0'); } catch { /* Storage may be blocked. */ }
+      if (!next) setStagePanelsOpen(false);
+      return next;
+    });
+  }
+
+  // Esc backs out of the stage's own layers before anything else: the queue
+  // sheet, then the immersive panel overlay, then immersive itself.
+  useEffect(() => {
+    if (!stage) return undefined;
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return;
+      if (queueSheetOpen) { setQueueSheetOpen(false); return; }
+      if (stagePanelsOpen) { setStagePanelsOpen(false); return; }
+      if (stageImmersive) toggleStageImmersive();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [stage, queueSheetOpen, stagePanelsOpen, stageImmersive]);
+
+  // The sheet and the panel drawer are two different surfaces over the same
+  // picture; opening one always closes the other.
+  useEffect(() => {
+    if (drawerOpen && queueSheetOpen) setQueueSheetOpen(false);
+  }, [drawerOpen, queueSheetOpen]);
+
+  // Stage gestures call the same queue/seek functions the buttons do, so the
+  // room sync, drift correction and status messages behave identically. The
+  // rail element is owned by Player and dragged directly by the hook.
+  const stageTrackRef = useRef(null);
+  const stageHudRef = useRef(null);
+  const stageScrubStartRef = useRef(0);
+  // Vertical swipes browse the watched history, not the queue: the transport's
+  // ‹ › buttons still walk the queue, so both remain reachable.
+  const stageHistoryPreview = stage ? historyFeedPreview() : { prev: null, next: null };
+  const stageGesture = useStageGesture({
+    enabled: stage && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
+    videoRef,
+    trackRef: stageTrackRef,
+    canPrev: Boolean(stageHistoryPreview.prev),
+    canNext: Boolean(stageHistoryPreview.next),
+    onGestureStart: wakeControls,
+    onPrev: () => browseHistory(-1),
+    onNext: () => browseHistory(1),
+    onScrubStart: () => {
+      stageScrubStartRef.current = videoRef.current?.currentTime || 0;
+      beginSeek();
+    },
+    onScrubMove: (value) => {
+      seekingRef.current = true;
+      hookApplySeekValue(value);
+      // The HUD is written straight to the DOM: a scrub fires dozens of moves
+      // and none of them may re-render the room.
+      stageHudRef.current?.show({
+        time: value,
+        duration: videoRef.current?.duration || 0,
+        delta: value - stageScrubStartRef.current,
+      });
+    },
+    onScrubEnd: (value) => {
+      stageHudRef.current?.hide();
+      endSeek(value);
+    },
+    onBlocked: (direction) => setStatus(direction === 'next' ? '没有更早的观看记录' : '没有更新的观看记录'),
+  });
 
   function onLoadedMetadata(event) {
     const video = videoRef.current;
@@ -2666,6 +2948,38 @@ function Room({ roomId, account, onLogout }) {
     );
   }
 
+  if (stage && roomInfoState === 'ready' && !isSoloRoom) {
+    return (
+      <div className="gate">
+        <header className="entry-top">
+          <Brand />
+          <ThemeToggle theme={theme} onToggle={toggleTheme} />
+        </header>
+        <main className="gate-main">
+          <section className="gate-card" aria-labelledby="stage-blocked-title">
+            <p className="eyebrow">房间 {roomId}</p>
+            <h1 id="stage-blocked-title">手机剧场只支持单人房间</h1>
+            <p className="panel-note">
+              这是一个{isPublicRoom ? '公开房间' : '多人房间'}。手机剧场还在实验阶段，暂时只对只有你能进入的私人房间开放。
+            </p>
+            <div className="gate-actions">
+              <button
+                type="button"
+                className="btn primary block"
+                onClick={() => { location.href = `/r/${roomId}${location.hash}`; }}
+              >用经典界面打开</button>
+              <button
+                type="button"
+                className="btn secondary block"
+                onClick={() => { location.href = '/'; }}
+              >返回主页</button>
+            </div>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
   if (!roomKey) {
     return (
       <div className="gate">
@@ -2865,6 +3179,10 @@ function Room({ roomId, account, onLogout }) {
     onLoadedMetadata,
     onVideoError,
     onVideoClick,
+    stagePointerDown: stageGesture.onPointerDown,
+    toggleStageImmersive,
+    stageWasGestureFlip: stageGesture.wasGestureFlip,
+    toggleStageFill,
     queueNext,
     queuePrev,
     broadcastPlayback,
@@ -2890,8 +3208,46 @@ function Room({ roomId, account, onLogout }) {
     wakeControls,
   };
 
+  // One queue surface, two homes: the dock on desktop, the bottom sheet on
+  // phones. Same element, so the queue's behaviour and state are identical.
+  const queuePanelNode = (
+    <QueuePanel
+      queue={queue}
+      queueCursor={queueCursor}
+      isSoloRoom={isSoloRoom}
+      managing={queueManaging}
+      favoriteIds={favoriteIds}
+      followHandles={followHandles}
+      onToggleFollowAuthor={onToggleFollowAuthor}
+      onToggleManaging={onToggleManaging}
+      onBulkOpen={onOpenBulk}
+      onJump={(index) => {
+        onJumpToItem(index);
+        // Picking a video is done with the queue: get the sheet out of the way.
+        setQueueSheetOpen(false);
+      }}
+      onManage={onManageQueue}
+      onToggleFavorite={onToggleFavoriteItem}
+    />
+  );
+  const topicStripNode = (
+    <TopicStrip
+      topics={topics}
+      agentConnected={agentConnected}
+      searchBusy={searchBusy}
+      onSearchTopic={onSearchTopic}
+    />
+  );
+  const stageQueueBar = stage && stageNarrow;
+
   return (
-    <div className="app">
+    <div
+      className={`app${stage ? ' stage-shell' : ''}${stage && !controlsAwake ? ' stage-controls-idle' : ''}${stage && stagePanelOpen ? ' stage-panel-open' : ''}${stage && stageImmersive ? ' stage-immersive' : ''}${stage && stageImmersive && stagePanelsOpen ? ' stage-panels-open' : ''}${stage && (isFullscreen || theater) ? ' stage-fullscreen' : ''}`}
+      data-accent={accent}
+      data-fill={stage ? stageFill : undefined}
+      ref={appRef}
+    >
+      {stage ? <div className="stage-ambient" aria-hidden="true" /> : null}
       <header className="topbar">
         <div className="topbar-left">
           <Brand compact onNavigate={() => socketRef.current?.disconnect()} />
@@ -2903,6 +3259,9 @@ function Room({ roomId, account, onLogout }) {
           ) : null}
           {isSoloRoom ? (
             <span className="room-badge" title="单人房间，只有创建者能进入">单人</span>
+          ) : null}
+          {stage ? (
+            <span className="room-badge stage-badge" title="实验中的手机剧场界面">实验</span>
           ) : null}
           <MembersMenu
             menuRef={membersMenuRef}
@@ -2950,7 +3309,7 @@ function Room({ roomId, account, onLogout }) {
           </span>
           <button
             type="button"
-            className="icon-button"
+            className="icon-button topbar-logout"
             onClick={onLogout}
             title="退出登录"
             aria-label="退出登录"
@@ -2958,11 +3317,72 @@ function Room({ roomId, account, onLogout }) {
             <Icon name="x" size={16} />
           </button>
           <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          {stage ? (
+            // Narrow stage screens hide the account, theme and logout controls
+            // above; this menu keeps them reachable inside the top capsule.
+            <div className="menu-anchor stage-topbar-menu" ref={stageMenuRef}>
+              <button
+                type="button"
+                className={`icon-button${stageMenuOpen ? ' active' : ''}`}
+                onClick={() => setStageMenuOpen(open => !open)}
+                title="账户与设置"
+                aria-label="账户与设置"
+                aria-haspopup="menu"
+                aria-expanded={stageMenuOpen}
+              >
+                <Icon name="chevron-down" size={16} />
+              </button>
+              {stageMenuOpen ? (
+                <div className="menu-popover" role="menu" aria-label="账户与设置">
+                  <div className="menu-group">
+                    <span className="menu-label">账户</span>
+                    <span className="menu-item menu-item-static">
+                      <Icon name="users" size={15} />
+                      <span>{user.displayName}{user.isComputer ? ' · 电脑端' : ''}</span>
+                    </span>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="menu-item"
+                      onClick={() => { setStageMenuOpen(false); onLogout(); }}
+                    >
+                      <Icon name="x" size={15} />
+                      <span>退出登录</span>
+                    </button>
+                  </div>
+                  <div className="menu-group">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="menu-item"
+                      onClick={() => { setStageMenuOpen(false); toggleTheme(); }}
+                    >
+                      <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
+                      <span>{theme === 'dark' ? '切换到浅色' : '切换到深色'}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </header>
 
       <main className="workspace">
-        <section className="stage" aria-label="播放器">
+        <section className="stage" aria-label="播放器" ref={setStageEl}>
+          {stage ? <StageHud ref={stageHudRef} /> : null}
+          {stage && stageImmersive ? (
+            <button
+              type="button"
+              className={`stage-panels-toggle${stagePanelsOpen ? ' active' : ''}`}
+              onClick={() => setStagePanelsOpen(open => !open)}
+              aria-expanded={stagePanelsOpen}
+              title={stagePanelsOpen ? '收起面板' : '打开面板'}
+            >
+              <Icon name="panel" size={16} />
+              <span>面板</span>
+            </button>
+          ) : null}
           {currentItem ? (
             <>
               <Player
@@ -2988,6 +3408,12 @@ function Room({ roomId, account, onLogout }) {
                 api={playerApiRef}
                 currentItem={currentItem}
                 variant={variant}
+                stageMode={stage}
+                stageFill={stageFill}
+                stageImmersive={stageImmersive}
+                stageTrackRef={stageTrackRef}
+                stagePrevItem={stageHistoryPreview.prev}
+                stageNextItem={stageHistoryPreview.next}
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
                 generation={roomSyncRef.current.generation}
@@ -3024,27 +3450,29 @@ function Room({ roomId, account, onLogout }) {
                 syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}
               />
 
-              <QueuePanel
-                queue={queue}
-                queueCursor={queueCursor}
-                isSoloRoom={isSoloRoom}
-                managing={queueManaging}
-                favoriteIds={favoriteIds}
-                followHandles={followHandles}
-                onToggleFollowAuthor={onToggleFollowAuthor}
-                onToggleManaging={onToggleManaging}
-                onBulkOpen={onOpenBulk}
-                onJump={onJumpToItem}
-                onManage={onManageQueue}
-                onToggleFavorite={onToggleFavoriteItem}
-              />
+              {/* display: contents in the classic shell, so the wrapper is
+                  layout-neutral there and only becomes the dock in stage mode. */}
+              <div className="stage-dock">
+              {stageQueueBar ? (
+                // Phones keep the dock to a single row: the full queue lives
+                // in the sheet this pill opens.
+                <button
+                  type="button"
+                  className="stage-queue-pill"
+                  onClick={() => setQueueSheetOpen(true)}
+                  aria-expanded={queueSheetOpen}
+                  title="展开队列"
+                >
+                  <Icon name="film" size={15} />
+                  <span className="stage-queue-pill-label">{queueManaging ? '正在管理队列' : '队列'}</span>
+                  <span className="stage-queue-pill-count mono">
+                    {queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}
+                  </span>
+                  <Icon name="chevron-up" size={15} />
+                </button>
+              ) : queuePanelNode}
 
-              <TopicStrip
-                topics={topics}
-                agentConnected={agentConnected}
-                searchBusy={searchBusy}
-                onSearchTopic={onSearchTopic}
-              />
+              {stageQueueBar ? null : topicStripNode}
 
               {prefetchUrl ? (
                 <div className="prefetch" aria-hidden="true">
@@ -3083,6 +3511,7 @@ function Room({ roomId, account, onLogout }) {
                   <p className="muted">这条视频没有文字内容</p>
                 )}
               </article>
+              </div>
             </>
           ) : (
             <div className="screen-empty">
@@ -3266,6 +3695,54 @@ function Room({ roomId, account, onLogout }) {
         ) : null}
       </main>
 
+      {/* Phone queue sheet: the dock's pill expands the full queue here, with
+          the same QueuePanel every other surface uses. Kept mounted so the
+          slide-down has something to animate, and hidden with visibility so
+          its buttons leave the tab order while closed. */}
+      {stage && stageNarrow ? (
+        <>
+          <button
+            type="button"
+            className={`stage-sheet-scrim${queueSheetOpen ? ' is-on' : ''}`}
+            aria-label="收起队列"
+            tabIndex={queueSheetOpen ? 0 : -1}
+            onClick={() => setQueueSheetOpen(false)}
+          />
+          <section
+            className={`stage-sheet${queueSheetOpen ? ' is-on' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label="队列"
+            aria-hidden={!queueSheetOpen}
+          >
+            <header className="stage-sheet-head">
+              <span className="stage-sheet-title">队列</span>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setQueueSheetOpen(false)}
+                aria-label="收起队列"
+              >
+                <Icon name="chevron-down" size={16} />
+              </button>
+            </header>
+            <div className="stage-sheet-body">
+              {queuePanelNode}
+              {topicStripNode}
+            </div>
+          </section>
+        </>
+      ) : null}
+
+      {stage && stageImmersive && stagePanelsOpen ? (
+        <button
+          type="button"
+          className="stage-panels-scrim"
+          aria-label="收起面板"
+          onClick={() => setStagePanelsOpen(false)}
+        />
+      ) : null}
+
       {!isFullscreen && !theater ? (
         <MobileTabs
           active={sideTab}
@@ -3399,6 +3876,8 @@ export default function App() {
   }
   if (!account) return <LoginScreen onLogin={handleLogin} />;
 
+  const stageId = stageIdFromPath();
+  if (stageId) return <Room roomId={stageId} account={account} onLogout={logout} shell="stage" />;
   const roomId = roomIdFromPath();
   if (!roomId) return <Home account={account} onLogout={logout} />;
   return <Room roomId={roomId} account={account} onLogout={logout} />;

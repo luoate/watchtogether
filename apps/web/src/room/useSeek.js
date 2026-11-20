@@ -56,9 +56,11 @@ export function useSeek({ videoRef, seekRef }) {
     bufferedEndAt(seekValueRef.current);
   }, [pointerActiveRef, seekValueRef, videoRef, bufferedEndAt]);
 
-  // Called on every <input type="range"> change while the user drags the seek bar.
-  const onSeek = useCallback((event) => {
-    const value = Number(event.target.value);
+  // Apply a target position from any input source — the range slider or the
+  // stage gesture. Keeps the DOM slider in step so the thumb follows a gesture
+  // drag exactly like it follows a pointer drag.
+  const applySeekValue = useCallback((rawValue) => {
+    const value = Number(rawValue);
     if (!Number.isFinite(value)) return;
     if (value === seekValueRef.current) return;
     if (value === seekCommittedRef.current.value && Date.now() - seekCommittedRef.current.at < 100) return;
@@ -70,6 +72,7 @@ export function useSeek({ videoRef, seekRef }) {
     const input = seekInputRef.current;
     const max = Number(input?.max);
     if (input && Number.isFinite(max) && max > 0) {
+      input.value = String(value);
       input.style.setProperty('--progress', `${Math.min(100, Math.max(0, (value / max) * 100))}%`);
     }
 
@@ -91,7 +94,12 @@ export function useSeek({ videoRef, seekRef }) {
       seekFallbackTimerRef.current = null;
       if (!pointerActiveRef.current) endSeek();
     }, SEEK_FALLBACK_MS);
-  }, [seekValueRef, seekCommittedRef, pointerActiveRef, seekLiveRef, seekFallbackTimerRef, videoRef, bufferedEndAt]);
+  }, [seekValueRef, seekCommittedRef, pointerActiveRef, seekLiveRef, seekFallbackTimerRef, seekInputRef, videoRef, bufferedEndAt]);
+
+  // Called on every <input type="range"> change while the user drags the seek bar.
+  const onSeek = useCallback((event) => {
+    applySeekValue(event.target.value);
+  }, [applySeekValue]);
 
   // Debounce keyboard commits so a held arrow key lands a single seek.
   const commitSeekDebounced = useCallback(() => {
@@ -104,13 +112,27 @@ export function useSeek({ videoRef, seekRef }) {
 
   // Commit the drag to the video element. The caller is responsible for any
   // post-commit side-effects — typically serverNow() correction and sendSeek().
-  const endSeek = useCallback(() => {
+  // `options.value` is used by gesture scrubs, which never touch the <input>'s
+  // own event stream; without it the committed position is read back from the
+  // slider as before.
+  const endSeek = useCallback((options = {}) => {
     if (seekFallbackTimerRef.current) { clearTimeout(seekFallbackTimerRef.current); seekFallbackTimerRef.current = null; }
     clearSeekTimers();
 
-    // Read back from DOM so the position cannot fall back to the pre-drag value.
-    const inputValue = Number(seekInputRef.current?.value);
-    if (Number.isFinite(inputValue)) seekValueRef.current = inputValue;
+    const explicit = Number(options.value);
+    if (Number.isFinite(explicit)) {
+      seekValueRef.current = explicit;
+      const input = seekInputRef.current;
+      const max = Number(input?.max);
+      if (input) input.value = String(explicit);
+      if (input && Number.isFinite(max) && max > 0) {
+        input.style.setProperty('--progress', `${Math.min(100, Math.max(0, (explicit / max) * 100))}%`);
+      }
+    } else {
+      // Read back from DOM so the position cannot fall back to the pre-drag value.
+      const inputValue = Number(seekInputRef.current?.value);
+      if (Number.isFinite(inputValue)) seekValueRef.current = inputValue;
+    }
     const value = seekValueRef.current;
 
     seekCommittedRef.current = { value, at: Date.now() };
@@ -144,7 +166,7 @@ export function useSeek({ videoRef, seekRef }) {
     };
   }, [clearSeekTimers, pointerActiveRef]);
 
-  return { beginSeek, onSeek, endSeek, commitSeekDebounced, clearSeekTimers, bufferedEndAt, seekInputRef };
+  return { beginSeek, onSeek, applySeekValue, endSeek, commitSeekDebounced, clearSeekTimers, bufferedEndAt, seekInputRef };
 }
 
 // Factory: create a stable flat object of plain refs once before the render,

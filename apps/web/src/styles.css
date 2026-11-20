@@ -667,6 +667,44 @@ textarea.input {
   margin-top: 1px;
 }
 
+/* ---------- stage experiment entry ---------- */
+
+.stage-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-lg);
+}
+
+.stage-entry-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.stage-entry-badge {
+  padding: 1px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+}
+
+.stage-entry .entry-note {
+  margin: 0;
+}
+
+.gate-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .computer-rooms {
   display: flex;
   flex-direction: column;
@@ -4063,4 +4101,1196 @@ dialog.confirm-dialog::backdrop {
   .queue-manager-title:active {
     transform: none;
   }
+}
+
+/* ---------- stage experiment (P1) ----------
+   Everything here is scoped to .stage-shell, the wrapper only /s/ rooms use.
+   The classic room never matches these selectors, so its look stays as it was. */
+
+.stage-shell {
+  --stage-glass: rgba(14, 12, 10, 0.62);
+  --stage-glass-soft: rgba(14, 12, 10, 0.34);
+  --stage-hairline: rgba(255, 255, 255, 0.13);
+  --stage-blur: 22px;
+  --stage-glow-a: rgba(241, 184, 104, 0.3);
+  --stage-glow-b: rgba(239, 125, 107, 0.18);
+  --stage-progress-a: #f1b868;
+  --stage-progress-b: #ef7d6b;
+  --stage-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+  --max-video-h: min(76vh, 840px);
+  /* Viewport model (P4a): the shell owns the window, so the picture can be
+     full-bleed while the document itself never scrolls. */
+  --stage-h: 100dvh;
+  --stage-dock-bottom: 0px;
+  position: relative;
+  isolation: isolate;
+  height: var(--stage-h);
+  max-height: var(--stage-h);
+  overflow: hidden;
+}
+
+@supports not (height: 100dvh) {
+  .stage-shell {
+    --stage-h: 100vh;
+  }
+}
+
+.stage-shell > .workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* Classic shell: the wrapper must not exist as far as layout is concerned.
+   Only the stage rules below turn it into the bottom dock. */
+.stage-dock {
+  display: contents;
+}
+
+.stage-shell[data-accent="shore"] {
+  --stage-glow-a: rgba(126, 192, 214, 0.26);
+  --stage-glow-b: rgba(104, 138, 226, 0.16);
+  --stage-progress-a: #9fd3dd;
+  --stage-progress-b: #7fa3ee;
+}
+
+.stage-shell[data-accent="canopy"] {
+  --stage-glow-a: rgba(130, 216, 196, 0.24);
+  --stage-glow-b: rgba(150, 198, 116, 0.16);
+  --stage-progress-a: #a9dcc6;
+  --stage-progress-b: #8fc47a;
+}
+
+html[data-theme="light"] .stage-shell {
+  --stage-glass: rgba(255, 253, 248, 0.74);
+  --stage-glass-soft: rgba(255, 253, 248, 0.52);
+  --stage-hairline: rgba(30, 26, 21, 0.1);
+  --stage-shadow: 0 24px 60px rgba(62, 46, 28, 0.14);
+}
+
+.stage-ambient {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(120% 88% at 10% -12%, var(--stage-glow-a), transparent 62%),
+    radial-gradient(92% 72% at 92% 4%, var(--stage-glow-b), transparent 60%);
+  opacity: 0.9;
+}
+
+html[data-theme="light"] .stage-ambient {
+  opacity: 0.6;
+}
+
+.stage-shell > .topbar,
+.stage-shell > .workspace {
+  position: relative;
+  z-index: 1;
+}
+
+.stage-shell .topbar {
+  border-bottom-color: var(--stage-hairline);
+  background: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
+  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
+}
+
+.stage-shell .stage-badge {
+  border-color: var(--stage-hairline);
+  background: var(--stage-glass-soft);
+  color: var(--text-2);
+  letter-spacing: 0.06em;
+}
+
+/* Frame and surfaces: thin glass edges instead of the classic flat card. */
+
+.stage-shell .player {
+  border: 1px solid var(--stage-hairline);
+  border-radius: var(--r-2xl);
+  box-shadow: var(--stage-shadow);
+}
+
+.stage-shell .transport {
+  border-top-color: var(--stage-hairline);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+}
+
+.stage-shell .seek {
+  height: 28px;
+}
+
+/* The play button carries the room's accent, so the controls read as one
+   piece with the progress bar instead of the classic amber. */
+
+.stage-shell .play-button {
+  background: linear-gradient(135deg, var(--stage-progress-a), var(--stage-progress-b));
+  color: #1b140c;
+}
+
+.stage-shell .seek::-webkit-slider-runnable-track {
+  height: 5px;
+  background: linear-gradient(
+    to right,
+    var(--stage-progress-a) 0,
+    var(--stage-progress-b) var(--progress),
+    var(--seek-rest) var(--progress) 100%
+  );
+}
+
+.stage-shell .seek::-webkit-slider-thumb {
+  width: 15px;
+  height: 15px;
+  margin-top: -5px;
+  background: var(--stage-progress-b);
+}
+
+.stage-shell .seek::-moz-range-track {
+  height: 5px;
+  background: linear-gradient(
+    to right,
+    var(--stage-progress-a) 0,
+    var(--stage-progress-b) var(--progress),
+    var(--seek-rest) var(--progress) 100%
+  );
+}
+
+.stage-shell .seek::-moz-range-thumb {
+  background: var(--stage-progress-b);
+}
+
+.stage-shell .queue-block,
+.stage-shell .now-playing {
+  padding: 12px 14px;
+  border: 1px solid var(--stage-hairline);
+  border-radius: var(--r-xl);
+  background: var(--stage-glass-soft);
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+}
+
+.stage-shell .queue-chip {
+  border-radius: 999px;
+  border-color: var(--stage-hairline);
+  background: var(--stage-glass-soft);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.stage-shell .queue-chip.active {
+  border-color: color-mix(in srgb, var(--stage-progress-b) 55%, transparent);
+  background: color-mix(in srgb, var(--stage-progress-b) 16%, var(--stage-glass-soft));
+}
+
+.stage-shell .queue-chip.active .queue-index {
+  color: var(--stage-progress-b);
+}
+
+.stage-shell .queue-topics .topic-chip {
+  border-radius: 999px;
+}
+
+/* ---------- stage P4a: full-bleed picture ----------
+   The picture layer fills the stage and the controls float over its bottom, so
+   nothing is taken away from the video. A contained video keeps its whole
+   frame, and the card's blurred poster fills what is left instead of flat
+   black bars. The transport's measured top edge is written to
+   --stage-dock-bottom (see useStageLayout) to stack the dock on top of it. */
+
+.stage-shell .workspace {
+  position: relative;
+  align-items: stretch;
+  gap: 0;
+  max-width: none;
+  padding: 0;
+}
+
+.stage-shell .stage {
+  position: absolute;
+  inset: 0;
+  display: block;
+  gap: 0;
+  min-width: 0;
+}
+
+.stage-shell .player {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.stage-shell .video-frame {
+  position: absolute;
+  inset: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  aspect-ratio: auto;
+  margin: 0;
+  border-radius: 0;
+  background: transparent;
+  transition: none;
+  /* The picture is the swipe surface: vertical swipes flip the queue and
+     horizontal ones scrub, so the browser must not claim them as scrolls. */
+  touch-action: none;
+}
+
+/* The current card's poster is the backdrop: blurred so a contained 16:9
+   video on a portrait phone sits in a soft wash of its own frame, and so the
+   frame is never pure black. */
+.stage-shell .stage-card[data-role='current'] .stage-card-poster {
+  filter: blur(26px) saturate(1.08) brightness(0.5);
+  transform: scale(1.14);
+}
+
+.stage-shell .stage-card[data-role='current']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: 42%;
+  z-index: 2;
+  background: linear-gradient(180deg, transparent, rgba(8, 7, 6, 0.55));
+  pointer-events: none;
+}
+
+.stage-shell[data-fill='cover'] .stage-card[data-role='current'] video {
+  object-fit: cover;
+}
+
+.stage-shell .transport {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  border: 1px solid var(--stage-hairline);
+  border-radius: 20px;
+  background: var(--stage-glass);
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+  box-shadow: var(--stage-shadow);
+}
+
+.stage-shell .stage-dock {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: var(--stage-dock-bottom, 96px);
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46dvh;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.stage-shell .stage-dock::-webkit-scrollbar {
+  display: none;
+}
+
+.stage-shell .stage-dock > * {
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+.stage-shell .now-playing p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.stage-shell .stage > .screen-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
+
+/* Desktop: the stage column keeps the full window height and the panels stay
+   docked on the right, so nothing is lost from the classic workspace. */
+
+@media (min-width: 1021px) {
+  .stage-shell .workspace {
+    grid-template-columns: minmax(0, 1fr) 340px;
+  }
+
+  .stage-shell .stage {
+    position: relative;
+    height: 100%;
+  }
+
+  .stage-shell .side {
+    position: relative;
+    top: 0;
+    height: 100%;
+    max-height: 100%;
+    padding: 16px 18px 28px;
+    overflow-y: auto;
+    border-left: 1px solid var(--stage-hairline);
+  }
+
+  .stage-shell .transport {
+    left: 18px;
+    right: 18px;
+    bottom: 16px;
+  }
+
+  .stage-shell .stage-dock {
+    left: 22px;
+    right: 22px;
+    max-width: 580px;
+  }
+}
+
+/* Narrow screens: the stage is the page. Panels stay behind the same drawer
+   and bottom tab bar as the classic shell; the transport floats above the
+   tab bar and the dock stacks on top of it. */
+
+@media (max-width: 1020px) {
+  .stage-shell .transport {
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .stage-shell .more-popover {
+    /* The mobile popover is a bottom sheet; open it above the floating
+       transport instead of over it. */
+    bottom: calc(var(--stage-dock-bottom, 96px) + 4px);
+  }
+
+  .stage-shell .side {
+    border-top: 1px solid var(--stage-hairline);
+    border-radius: 24px 24px 0 0;
+    background: var(--bg-elevated);
+    box-shadow: 0 -24px 60px rgba(0, 0, 0, 0.5);
+  }
+
+  .stage-shell .side-tabs {
+    border-radius: 24px 24px 0 0;
+    background: transparent;
+  }
+
+  .stage-shell .side .panel {
+    background: transparent;
+  }
+
+  .stage-shell .drawer-scrim {
+    background: rgba(6, 5, 4, 0.62);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+  }
+
+  .stage-shell .mobile-tabbar {
+    border-top-color: var(--stage-hairline);
+    background: color-mix(in srgb, var(--bg-elevated) 80%, transparent);
+    backdrop-filter: blur(18px) saturate(1.15);
+    -webkit-backdrop-filter: blur(18px) saturate(1.15);
+  }
+}
+
+/* ---------- stage P3: three-card rail ----------
+   The rail holds one card per queue slot (prev / current / next) and sits one
+   card above the picture; the swipe drags its transform. Only the current
+   card mounts a <video>; the neighbours are posters, which is all a peek
+   needs and keeps a single decoder and a single prefetch. */
+
+.stage-shell .stage-track {
+  position: absolute;
+  top: -100%;
+  bottom: -100%;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  z-index: 0;
+  will-change: transform;
+}
+
+.stage-shell .stage-card {
+  position: relative;
+  flex: 0 0 33.3333%;
+  overflow: hidden;
+  background:
+    radial-gradient(120% 90% at 18% 0%, var(--stage-glow-a), transparent 62%),
+    linear-gradient(180deg, #16110c, #0b0907);
+}
+
+.stage-shell .stage-card.is-empty {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), transparent 42%), #0b0907;
+}
+
+.stage-shell .stage-card[data-role='prev'],
+.stage-shell .stage-card[data-role='next'] {
+  pointer-events: none;
+}
+
+.stage-shell .stage-card-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.stage-shell .stage-card[data-role='prev'] .stage-card-poster,
+.stage-shell .stage-card[data-role='next'] .stage-card-poster {
+  filter: brightness(0.55) saturate(0.9);
+}
+
+.stage-shell .stage-card-handle {
+  position: absolute;
+  left: 16px;
+  bottom: 14px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+/* The poster under the video is the no-black-frame guarantee: until the new
+   source has decoded its first frame the element stays transparent. */
+.stage-shell .stage-card[data-role='current'] video {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+}
+
+.stage-shell .stage-card[data-role='current'] video.is-ready {
+  opacity: 1;
+}
+
+.stage-shell .stage-card[data-role='current'] .local-playback-off {
+  position: relative;
+  z-index: 1;
+}
+
+/* Switches that did not come from a swipe (buttons, arrow keys, the queue
+   advancing on its own, a remote echo) slide in from the side they came from. */
+.stage-shell .stage-track.is-enter-next {
+  animation: stage-enter-next 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+.stage-shell .stage-track.is-enter-prev {
+  animation: stage-enter-prev 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+@keyframes stage-enter-next {
+  from { transform: translate3d(0, 6%, 0); opacity: 0.35; }
+  to { transform: translate3d(0, 0, 0); opacity: 1; }
+}
+
+@keyframes stage-enter-prev {
+  from { transform: translate3d(0, -6%, 0); opacity: 0.35; }
+  to { transform: translate3d(0, 0, 0); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-shell .stage-track,
+  .stage-shell .stage-card[data-role='current'] video {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ---------- stage P4b: floating controls ----------
+   The picture owns the whole stage and every control floats over it in glass.
+   The transport keeps the full-width progress bar and a compact
+   previous / rewind / time / forward / next row; play moves to a centred badge
+   on the picture, and the rest of the actions become a vertical rail on the
+   right. The queue and info cards sit to the left of that rail. While the
+   picture plays the whole control layer fades after five idle seconds
+   (stage/useStageIdle.js); a paused picture keeps it up. */
+
+.stage-shell .transport,
+.stage-shell .stage-dock,
+.stage-shell .topbar,
+.stage-shell .mobile-tabbar {
+  transition: opacity 220ms ease, transform 220ms ease;
+}
+
+/* The classic shell hides the idle transport by taking it out of the flow;
+   here it is already an overlay, so it must stay flex so the fade can run. */
+.stage-shell .player.controls-idle:not(.is-fullscreen):not(.theater) .transport {
+  display: flex;
+}
+
+.stage-shell.stage-controls-idle .transport,
+.stage-shell.stage-controls-idle .stage-dock,
+.stage-shell.stage-controls-idle .mobile-tabbar {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+}
+
+.stage-shell .transport {
+  gap: 0;
+  padding: 6px 8px 4px;
+}
+
+/* Compact row: ‹ ‹‹ at the left, ›› › at the right, time centred between
+   them. The action group spans the whole row and the timecode sits in the
+   middle track on top of the empty space the spacer leaves. */
+.stage-shell .transport-row {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 4px;
+}
+
+.stage-shell .transport-group {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-self: stretch;
+  gap: 0;
+  min-width: 0;
+}
+
+.stage-shell .transport-group > .seek-forward-button {
+  margin-left: auto;
+}
+
+.stage-shell .transport-group > .icon-button {
+  width: 38px;
+  height: 38px;
+}
+
+/* Play lives on the picture in this shell. */
+.stage-shell .transport .play-button {
+  display: none;
+}
+
+/* Classic narrow screens float the timecode above the bar; the stage keeps it
+   in the middle of the compact row instead. */
+.stage-shell .timecode {
+  grid-row: 1;
+  grid-column: 2;
+  justify-self: center;
+  position: static;
+  top: auto;
+  right: auto;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text-2);
+  font-size: 11.5px;
+  pointer-events: none;
+}
+
+/* The action buttons leave the row and stack above the transport's right
+   edge. The dock keeps clear of that column. */
+
+.stage-shell .transport-group.end {
+  position: absolute;
+  right: -2px;
+  bottom: calc(100% + 10px);
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: auto;
+}
+
+.stage-shell .transport-group.end .icon-button {
+  width: 42px;
+  height: 42px;
+  border: 1px solid var(--stage-hairline);
+  border-radius: 999px;
+  background: var(--stage-glass);
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.3);
+}
+
+/* Connection and parser state are repeated in the top capsule. */
+.stage-shell .transport-group.end .sync-state {
+  display: none;
+}
+
+.stage-shell .transport-group.end .follow-author-icon { order: 1; }
+.stage-shell .transport-group.end .favorite-icon { order: 2; }
+.stage-shell .transport-group.end .explore-next-button { order: 3; }
+.stage-shell .transport-group.end .mute-button { order: 4; }
+.stage-shell .transport-group.end .menu-anchor { order: 5; }
+.stage-shell .transport-group.end .fullscreen-button { order: 6; }
+.stage-shell .transport-group.end .follow-button { order: 7; }
+
+.stage-shell .stage-dock {
+  right: 74px;
+}
+
+.stage-shell .queue-title,
+.stage-shell .queue-title .mono {
+  font-size: 11.5px;
+}
+
+/* Centred play badge: only drawn while paused, but always in the DOM so a
+   keyboard can reach it. */
+.stage-shell .stage-play-badge {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+  padding: 0 0 0 4px;
+  border: 1px solid var(--stage-hairline);
+  border-radius: 50%;
+  /* Dark glass in both themes: the badge sits over the picture, where a
+     light pill would wash out a near-white icon. */
+  background: rgba(14, 12, 10, 0.58);
+  color: #f4efe6;
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(0.92);
+  transition: opacity 180ms ease, transform 180ms ease;
+}
+
+.stage-shell .stage-play-badge.is-on,
+.stage-shell .stage-play-badge:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.stage-shell .stage-play-badge.is-on:active {
+  transform: translate(-50%, -50%) scale(0.96);
+}
+
+/* Any open panel grows over the middle of the picture, right under the badge;
+   hide the badge rather than let it sit on the panel's controls. */
+.stage-shell.stage-panel-open .stage-play-badge {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Toast keeps its distance from the top capsule but turns into a pill. */
+.stage-shell .floating-toast {
+  top: calc(64px + env(safe-area-inset-top, 0px));
+  border-radius: 999px;
+  background: var(--stage-glass);
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+}
+
+.stage-shell .stage-topbar-menu {
+  display: none;
+}
+
+.menu-item-static {
+  cursor: default;
+  color: var(--text-3);
+}
+
+/* Narrow screens: the top bar becomes a floating capsule and folds the
+   account controls into one menu; the bottom tab bar becomes a glass pill. */
+
+@media (max-width: 1020px) {
+  .stage-shell .topbar {
+    position: absolute;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    right: 8px;
+    bottom: auto;
+    left: 8px;
+    z-index: 40;
+    height: 48px;
+    padding: 0 6px 0 12px;
+    border: 1px solid var(--stage-hairline);
+    border-radius: 999px;
+    background: var(--stage-glass);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+  }
+
+  .stage-shell.stage-controls-idle .topbar {
+    opacity: 0;
+    transform: translateY(-8px);
+    pointer-events: none;
+  }
+
+  .stage-shell .topbar .brand,
+  .stage-shell .topbar .topbar-account,
+  .stage-shell .topbar .topbar-logout,
+  .stage-shell .topbar .theme-toggle {
+    display: none;
+  }
+
+  .stage-shell .stage-topbar-menu {
+    display: inline-flex;
+  }
+
+  .stage-shell .topbar-left {
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .stage-shell .topbar-right {
+    flex: 0 0 auto;
+    gap: 4px;
+  }
+
+  .stage-shell .topbar .room-code,
+  .stage-shell .topbar .room-badge {
+    padding: 1px 6px;
+    font-size: 10.5px;
+  }
+
+  .stage-shell .topbar .room-state,
+  .stage-shell .topbar .agent-state {
+    font-size: 10.5px;
+    gap: 4px;
+  }
+
+  .stage-shell .topbar .agent-prefix {
+    display: none;
+  }
+
+  .stage-shell .topbar .invite-button {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 999px;
+  }
+
+  .stage-shell .topbar .invite-button span {
+    display: none;
+  }
+
+  .stage-shell .topbar .icon-button {
+    width: 32px;
+    height: 32px;
+  }
+
+  .stage-shell .mobile-tabbar {
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    left: 8px;
+    height: 52px;
+    padding-bottom: 0;
+    border: 1px solid var(--stage-hairline);
+    border-top: 1px solid var(--stage-hairline);
+    border-radius: 22px;
+    background: var(--stage-glass);
+    backdrop-filter: blur(var(--stage-blur));
+    -webkit-backdrop-filter: blur(var(--stage-blur));
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-shell .transport,
+  .stage-shell .stage-dock,
+  .stage-shell .topbar,
+  .stage-shell .mobile-tabbar,
+  .stage-shell .stage-play-badge {
+    transition: none;
+  }
+}
+
+/* ---------- stage P4c: sheet, immersion, landscape, HUD ---------- */
+
+/* The dock must never grow past the space between the top capsule and the
+   transport, or the top of the queue card gets clipped by the stage edge. */
+.stage-shell .stage-dock {
+  max-height: calc(var(--stage-h) - var(--stage-dock-bottom, 96px) - 76px);
+}
+
+/* Scrub HUD: a pill near the top with the target time, the distance dragged
+   and a thin progress bar. Driven imperatively — the gesture writes its text
+   and --hud-progress straight to the DOM, so dragging never re-renders. */
+.stage-hud {
+  position: absolute;
+  top: calc(72px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  z-index: 6;
+  width: min(calc(100% - 32px), 340px);
+  padding: 12px 16px 10px;
+  border: 1px solid var(--stage-hairline);
+  border-radius: 24px;
+  background: var(--stage-glass);
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+  box-shadow: var(--stage-shadow);
+  opacity: 0;
+  transform: translate(-50%, -8px);
+  transition: opacity 400ms ease, transform 400ms ease;
+  pointer-events: none;
+}
+
+.stage-hud.is-on {
+  opacity: 1;
+  transform: translate(-50%, 0);
+  transition-duration: 140ms;
+}
+
+.stage-hud-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.stage-hud-time {
+  font-size: 1.35rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+}
+
+.stage-hud-delta {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
+.stage-hud-delta[data-tone='ahead'],
+.stage-hud-delta[data-tone='behind'] {
+  color: var(--text-1);
+}
+
+.stage-hud-bar {
+  margin-top: 8px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.stage-hud-bar i {
+  display: block;
+  width: var(--hud-progress, 0%);
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--stage-progress-a), var(--stage-progress-b));
+}
+
+/* The dock's single pill on phones: opens the queue sheet. */
+.stage-shell .stage-queue-pill {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 0 16px;
+  border: 1px solid var(--stage-hairline);
+  border-radius: 999px;
+  background: var(--stage-glass);
+  backdrop-filter: blur(var(--stage-blur));
+  -webkit-backdrop-filter: blur(var(--stage-blur));
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+  color: var(--text-1);
+  font-size: 13px;
+}
+
+.stage-shell .stage-queue-pill-count {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.stage-shell .stage-queue-pill-label {
+  color: var(--text-2);
+}
+
+/* Queue sheet (phones). Kept mounted and hidden with visibility so its
+   controls leave the tab order while closed and the slide can animate. */
+.stage-sheet-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  padding: 0;
+  border: 0;
+  background: rgba(6, 5, 4, 0.55);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 220ms ease, visibility 0s linear 220ms;
+}
+
+.stage-sheet-scrim.is-on {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 220ms ease;
+}
+
+.stage-sheet {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 160;
+  display: flex;
+  flex-direction: column;
+  max-height: min(72vh, 560px);
+  padding: 6px 0 calc(14px + env(safe-area-inset-bottom, 0px));
+  border: 1px solid var(--stage-hairline);
+  border-bottom: 0;
+  border-radius: 26px 26px 0 0;
+  background: var(--stage-glass);
+  backdrop-filter: blur(26px) saturate(1.2);
+  -webkit-backdrop-filter: blur(26px) saturate(1.2);
+  box-shadow: 0 -24px 60px rgba(0, 0, 0, 0.5);
+  transform: translateY(102%);
+  visibility: hidden;
+  transition: transform 260ms cubic-bezier(0.22, 0.61, 0.36, 1), visibility 0s linear 260ms;
+}
+
+.stage-sheet.is-on {
+  transform: none;
+  visibility: visible;
+  transition: transform 260ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.stage-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 14px 6px 18px;
+}
+
+.stage-sheet-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.stage-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* The sheet is already glass; its cards drop their own surface. The sheet's
+   own header carries the title, so the panel starts straight at its actions. */
+.stage-sheet .queue-block,
+.stage-sheet .queue-topics {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.stage-sheet .queue-block .queue-title {
+  display: none;
+}
+
+.stage-sheet .queue-head {
+  justify-content: flex-end;
+}
+
+/* Landscape phones: the dock keeps one row and one line of text so the
+   picture owns the short axis instead of the controls. */
+@media (orientation: landscape) and (max-height: 560px) {
+  .stage-shell .stage-dock {
+    gap: 6px;
+  }
+
+  .stage-shell .stage-dock .now-playing {
+    display: none;
+  }
+
+  .stage-shell .stage-dock .queue-topics {
+    display: none;
+  }
+
+  /* Seven stacked buttons are taller than a landscape phone; lay the rail out
+     as one row above the transport, right-aligned, where the pill leaves room. */
+  .stage-shell .transport-group.end {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .stage-shell .transport-group.end .icon-button {
+    width: 38px;
+    height: 38px;
+  }
+
+  .stage-shell .stage-hud {
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    padding: 8px 14px 8px;
+  }
+}
+
+/* Desktop immersion. The class is set from React, but every rule lives in the
+   desktop query: a phone that inherits the saved preference ignores it. */
+.stage-panels-toggle,
+.stage-immersive-button {
+  display: none;
+}
+
+@media (min-width: 1021px) {
+  .stage-shell.stage-immersive > .topbar {
+    display: none;
+  }
+
+  .stage-shell.stage-immersive .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    height: var(--stage-h);
+  }
+
+  .stage-shell.stage-immersive .side {
+    display: none;
+  }
+
+  .stage-shell.stage-immersive.stage-panels-open .side {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    display: block;
+    width: 340px;
+    background: var(--bg-elevated);
+    box-shadow: -24px 0 60px rgba(0, 0, 0, 0.5);
+  }
+
+  .stage-panels-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 44;
+    padding: 0;
+    border: 0;
+    background: rgba(6, 5, 4, 0.5);
+  }
+
+  .stage-shell .stage-panels-toggle {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    z-index: 8;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 38px;
+    padding: 0 14px;
+    border: 1px solid var(--stage-hairline);
+    border-radius: 999px;
+    background: var(--stage-glass);
+    backdrop-filter: blur(var(--stage-blur));
+    -webkit-backdrop-filter: blur(var(--stage-blur));
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28);
+    color: var(--text-1);
+    font-size: 13px;
+  }
+
+  .stage-shell .stage-panels-toggle.active {
+    color: var(--text-2);
+  }
+
+  /* Only the rail has the room for it: on phones the shell already is the
+     page, so there is nothing to hide. */
+  .stage-shell .stage-immersive-button {
+    display: grid;
+    place-items: center;
+  }
+}
+
+.stage-shell .transport-group.end .stage-immersive-button { order: 8; }
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-hud,
+  .stage-sheet,
+  .stage-sheet-scrim {
+    transition: none;
+  }
+}
+
+/* ---------- stage fullscreen ----------
+   Entering fullscreen is a viewing mode, not a bigger version of the room:
+   the top capsule and the dock go away and the transport narrows to just the
+   progress bar, sitting on the bottom edge. The action rail and the play badge
+   on the picture stay, so every control is still one tap away. */
+
+.stage-shell.stage-fullscreen .topbar,
+.stage-shell.stage-fullscreen .stage-dock,
+.stage-shell.stage-fullscreen .mobile-tabbar {
+  opacity: 0;
+  transform: translateY(-8px);
+  pointer-events: none;
+}
+
+.stage-shell.stage-fullscreen .transport {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 0 10px env(safe-area-inset-bottom, 0px);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.stage-shell.stage-fullscreen .transport-group:not(.end),
+.stage-shell.stage-fullscreen .timecode {
+  display: none;
+}
+
+.stage-shell.stage-fullscreen .transport-row {
+  display: block;
+  height: 0;
+}
+
+/* A slim bar so it reads as a playback line over the picture rather than a
+   panel. The rail above it keeps its 42px targets; the bar itself gives up the
+   44px phone touch target so the line sits on the bottom edge. */
+.stage-shell.stage-fullscreen .seek {
+  height: 18px;
+  min-height: 0;
+  /* Over the picture the default 16% track disappears on bright frames. */
+  --seek-rest: rgba(255, 255, 255, 0.32);
+}
+
+.stage-shell.stage-fullscreen .seek::-webkit-slider-runnable-track {
+  height: 3px;
+}
+
+.stage-shell.stage-fullscreen .seek::-webkit-slider-thumb {
+  width: 12px;
+  height: 12px;
+  margin-top: -4.5px;
+}
+
+.stage-shell.stage-fullscreen .seek::-moz-range-track {
+  height: 3px;
+}
+
+.stage-shell.stage-fullscreen .seek::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+}
+
+.stage-shell.stage-fullscreen .transport-group.end {
+  bottom: calc(100% + 14px);
+}
+
+/* The stage normally positions .player against .stage; the iOS overlay
+   fallback has to escape that box and cover the screen instead. */
+.stage-shell .player.theater {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  height: 100dvh;
 }

@@ -8,6 +8,7 @@ import { MAX_QUEUE_ITEMS, MSG, RECOMMEND_EXPLORE_NEXT_LIMIT } from '@wt/shared';
 import { START_GRACE_MS } from '../../playback-sync.js';
 import { eligiblePeers } from '../../room-sync.js';
 import { Icon } from '../../icons.jsx';
+import { StageTrack } from '../../stage/StageTrack.jsx';
 import { formatTime } from '../../utils/time.js';
 
 function Player({
@@ -20,6 +21,8 @@ function Player({
   positionStore, api,
   // Item
   currentItem, variant, isSoloRoom, localPlaybackEnabled, generation, preloadAuto,
+  // Stage rail
+  stageMode, stageFill, stageImmersive, stageTrackRef, stagePrevItem, stageNextItem,
   // Playback state
   playbackPaused, loading, buffering, mediaError, videoAspect,
   soundPrompt, autoplayBlocked, controlsAwake, isMuted, following,
@@ -46,6 +49,153 @@ function Player({
     if (input.value !== next) input.value = next;
   }, [positionMs, duration, seekInputRef, seekingRef]);
 
+  // The picture itself. In stage mode it is slotted into the middle card of
+  // the rail, so only the current item ever owns a decoder.
+  const media = localPlaybackEnabled ? (
+    <video
+      key={isSoloRoom ? undefined : generation}
+      ref={videoRef}
+      data-item-id={currentItem.id}
+      src={variant?.url || ''}
+      poster={currentItem.poster || undefined}
+      playsInline
+      preload={preloadAuto ? 'auto' : 'metadata'}
+      referrerPolicy="no-referrer"
+      onLoadStart={(event) => {
+        event.currentTarget.classList.remove('is-ready');
+        api.current.setLoading(true);
+      }}
+      onCanPlay={(event) => {
+        // The card behind holds the poster until the first real frame is
+        // decoded, so the fade never exposes an empty (black) picture.
+        event.currentTarget.classList.add('is-ready');
+        api.current.setMediaError('');
+        api.current.setLoading(false);
+        bufferingRef.current = false;
+        api.current.setBuffering(false);
+        api.current.applyPlayback(playbackRef.current);
+      }}
+      onPlaying={(event) => {
+        if (event.currentTarget.dataset.itemId !== currentItemRef.current?.id) return;
+        // Restarting (or resuming) is not a sync problem; give the opening
+        // frames the same quiet window as a fresh item.
+        startGraceUntilRef.current = Math.max(startGraceUntilRef.current, api.current.serverNow() + START_GRACE_MS);
+        api.current.setLoading(false);
+        bufferingRef.current = false;
+        api.current.setBuffering(false);
+        api.current.applyPlayback(playbackRef.current);
+      }}
+      onWaiting={() => {
+        bufferingRef.current = true;
+        api.current.setBuffering(true);
+      }}
+      onSeeking={() => {
+        bufferingRef.current = true;
+        api.current.setBuffering(true);
+        watchProgressRef.current.lastAt = 0;
+      }}
+      onSeeked={() => {
+        bufferingRef.current = false;
+        api.current.setBuffering(false);
+        api.current.applyPlayback(playbackRef.current);
+      }}
+      onPause={() => {
+        // mediaSample feeds the idle timer and the stage badge; without this
+        // the last timeupdate would keep reporting "playing" after a pause.
+        api.current.sampleMedia();
+      }}
+      onPlay={() => {
+        const video = videoRef.current;
+        if (!video) return;
+        api.current.setIsMuted(video.muted);
+        if (!video.muted) {
+          api.current.setAutoplayBlocked(false);
+          api.current.setSoundPrompt(false);
+        }
+      }}
+      onVolumeChange={() => {
+        const video = videoRef.current;
+        if (!video) return;
+        api.current.setIsMuted(video.muted);
+        if (!video.muted) {
+          api.current.setAutoplayBlocked(false);
+          api.current.setSoundPrompt(false);
+        }
+      }}
+      onLoadedMetadata={(event) => { api.current.onLoadedMetadata(event); }}
+      onEnded={(event) => {
+        if (!localPlaybackEnabledRef.current) return;
+        if (seekingRef.current) return;
+        const video = event.currentTarget;
+        const current = playbackRef.current;
+        if (!current || current.paused || !video) return;
+        if (video.dataset.itemId !== currentItemRef.current?.id) return;
+        // One elected viewer advances the room (or pauses it at the end of
+        // the queue). The others hold the last frame and follow that
+        // broadcast; racing everyone here is what made the ending jump back
+        // to the start.
+        const eligible = socketRef.current?.signalSupported
+          ? eligiblePeers(participantsRef.current, peerStatusRef.current, api.current.serverNow()) : null;
+        const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+        if (eligible && eligible.length > 1 && eligible[0] !== self) return;
+        if (queueCursorRef.current + 1 < queueRef.current.length) {
+          api.current.queueNext(true);
+          return;
+        }
+        api.current.broadcastPlayback({
+          paused: true,
+          positionMs: Math.round((video.duration || 0) * 1000),
+        });
+        if (isSoloRoom) {
+          api.current.sendEvent({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: currentItemRef.current?.id || '' });
+        } else {
+          api.current.setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
+        }
+      }}
+      onTimeUpdate={(event) => {
+        if (seekingRef.current) return;
+        const video = event.currentTarget;
+        api.current.sampleMedia();
+        api.current.notePlaybackProgress(video);
+
+        const ms = video.currentTime * 1000;
+        const whole = Math.floor(ms / 1000);
+        // Publish the position once per whole second; the slider head and
+        // buffer bar still track in real time through the CSS custom prop
+        // written directly to the DOM below.
+        if (whole !== lastWholeSecondRef.current) {
+          lastWholeSecondRef.current = whole;
+          positionStore.set(ms);
+        }
+        try {
+          const positionSeconds = video.currentTime;
+          const dur = duration || 0;
+          const pct = dur > 0 ? Math.min(100, Math.max(0, (positionSeconds / dur) * 100)) : 0;
+          seekInputRef.current?.style.setProperty('--progress', `${pct}%`);
+        } catch { /* Ref may have been cleared. */ }
+
+        // A timeupdate proves that playback is progressing. A prior waiting
+        // event can outlive its matching playing event on some streamed
+        // sources, so clear stale UI then.
+        if (!video.paused && !video.seeking && video.readyState >= 3 && bufferingRef.current) {
+          bufferingRef.current = false;
+          api.current.setBuffering(false);
+          api.current.setLoading(false);
+        }
+      }}
+      onError={() => api.current.onVideoError()}
+    />
+  ) : (
+    <div className="local-playback-off" role="status">
+      <Icon name="monitor" size={32} />
+      <strong>本机不播放视频</strong>
+      <span>{isSoloRoom ? '解析服务保持在线' : '解析与同步保持在线，其他设备继续播放'}</span>
+      <button type="button" className="btn secondary" onClick={() => api.current.changeHostPlayback(true)}>
+        开启本机播放
+      </button>
+    </div>
+  );
+
   return (
     <div
       className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${!controlsAwake ? ' controls-idle' : ''}`}
@@ -54,139 +204,38 @@ function Player({
       <div
         className="video-frame"
         style={{ '--aspect': videoAspect || 16 / 9 }}
+        onPointerDown={stageMode ? (event) => api.current.stagePointerDown(event) : undefined}
         onClick={(event) => api.current.onVideoClick(event)}
       >
-        {localPlaybackEnabled ? <video
-          key={isSoloRoom ? undefined : generation}
-          ref={videoRef}
-          data-item-id={currentItem.id}
-          src={variant?.url || ''}
-          poster={currentItem.poster || undefined}
-          playsInline
-          preload={preloadAuto ? 'auto' : 'metadata'}
-          referrerPolicy="no-referrer"
-          onLoadStart={() => api.current.setLoading(true)}
-          onCanPlay={() => {
-            api.current.setMediaError('');
-            api.current.setLoading(false);
-            bufferingRef.current = false;
-            api.current.setBuffering(false);
-            api.current.applyPlayback(playbackRef.current);
-          }}
-          onPlaying={(event) => {
-            if (event.currentTarget.dataset.itemId !== currentItemRef.current?.id) return;
-            // Restarting (or resuming) is not a sync problem; give the opening
-            // frames the same quiet window as a fresh item.
-            startGraceUntilRef.current = Math.max(startGraceUntilRef.current, api.current.serverNow() + START_GRACE_MS);
-            api.current.setLoading(false);
-            bufferingRef.current = false;
-            api.current.setBuffering(false);
-            api.current.applyPlayback(playbackRef.current);
-          }}
-          onWaiting={() => {
-            bufferingRef.current = true;
-            api.current.setBuffering(true);
-          }}
-          onSeeking={() => {
-            bufferingRef.current = true;
-            api.current.setBuffering(true);
-            watchProgressRef.current.lastAt = 0;
-          }}
-          onSeeked={() => {
-            bufferingRef.current = false;
-            api.current.setBuffering(false);
-            api.current.applyPlayback(playbackRef.current);
-          }}
-          onPlay={() => {
-            const video = videoRef.current;
-            if (!video) return;
-            api.current.setIsMuted(video.muted);
-            if (!video.muted) {
-              api.current.setAutoplayBlocked(false);
-              api.current.setSoundPrompt(false);
-            }
-          }}
-          onVolumeChange={() => {
-            const video = videoRef.current;
-            if (!video) return;
-            api.current.setIsMuted(video.muted);
-            if (!video.muted) {
-              api.current.setAutoplayBlocked(false);
-              api.current.setSoundPrompt(false);
-            }
-          }}
-          onLoadedMetadata={(event) => { api.current.onLoadedMetadata(event); }}
-          onEnded={(event) => {
-            if (!localPlaybackEnabledRef.current) return;
-            if (seekingRef.current) return;
-            const video = event.currentTarget;
-            const current = playbackRef.current;
-            if (!current || current.paused || !video) return;
-            if (video.dataset.itemId !== currentItemRef.current?.id) return;
-            // One elected viewer advances the room (or pauses it at the end of
-            // the queue). The others hold the last frame and follow that
-            // broadcast; racing everyone here is what made the ending jump back
-            // to the start.
-            const eligible = socketRef.current?.signalSupported
-              ? eligiblePeers(participantsRef.current, peerStatusRef.current, api.current.serverNow()) : null;
-            const self = `${clientIdRef.current}/${sessionIdRef.current}`;
-            if (eligible && eligible.length > 1 && eligible[0] !== self) return;
-            if (queueCursorRef.current + 1 < queueRef.current.length) {
-              api.current.queueNext(true);
-              return;
-            }
-            api.current.broadcastPlayback({
-              paused: true,
-              positionMs: Math.round((video.duration || 0) * 1000),
-            });
-            if (isSoloRoom) {
-              api.current.sendEvent({ type: MSG.QUEUE_EDIT, action: 'remove', itemId: currentItemRef.current?.id || '' });
-            } else {
-              api.current.setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
-            }
-          }}
-          onTimeUpdate={(event) => {
-            if (seekingRef.current) return;
-            const video = event.currentTarget;
-            api.current.sampleMedia();
-            api.current.notePlaybackProgress(video);
+        {stageMode ? (
+          <StageTrack
+            trackRef={stageTrackRef}
+            currentItem={currentItem}
+            prevItem={stagePrevItem}
+            nextItem={stageNextItem}
+            api={api}
+          >
+            {media}
+          </StageTrack>
+        ) : media}
 
-            const ms = video.currentTime * 1000;
-            const whole = Math.floor(ms / 1000);
-            // Publish the position once per whole second; the slider head and
-            // buffer bar still track in real time through the CSS custom prop
-            // written directly to the DOM below.
-            if (whole !== lastWholeSecondRef.current) {
-              lastWholeSecondRef.current = whole;
-              positionStore.set(ms);
-            }
-            try {
-              const positionSeconds = video.currentTime;
-              const dur = duration || 0;
-              const pct = dur > 0 ? Math.min(100, Math.max(0, (positionSeconds / dur) * 100)) : 0;
-              seekInputRef.current?.style.setProperty('--progress', `${pct}%`);
-            } catch { /* Ref may have been cleared. */ }
-
-            // A timeupdate proves that playback is progressing. A prior waiting
-            // event can outlive its matching playing event on some streamed
-            // sources, so clear stale UI then.
-            if (!video.paused && !video.seeking && video.readyState >= 3 && bufferingRef.current) {
-              bufferingRef.current = false;
-              api.current.setBuffering(false);
-              api.current.setLoading(false);
-            }
-          }}
-          onError={() => api.current.onVideoError()}
-        /> : (
-          <div className="local-playback-off" role="status">
-            <Icon name="monitor" size={32} />
-            <strong>本机不播放视频</strong>
-            <span>{isSoloRoom ? '解析服务保持在线' : '解析与同步保持在线，其他设备继续播放'}</span>
-            <button type="button" className="btn secondary" onClick={() => api.current.changeHostPlayback(true)}>
-              开启本机播放
-            </button>
-          </div>
-        )}
+        {stageMode ? (
+          // The transport's own play button is hidden in stage mode; this is
+          // the only play control there. It stays in the DOM while playing so
+          // a keyboard can still reach it, and only draws while paused.
+          <button
+            type="button"
+            className={`stage-play-badge${playbackPaused && !autoplayBlocked && !mediaError ? ' is-on' : ''}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              api.current.togglePlay();
+            }}
+            title={playbackPaused ? '播放' : '暂停'}
+            aria-label={playbackPaused ? '播放' : '暂停'}
+          >
+            <Icon name={playbackPaused ? 'play' : 'pause'} size={30} />
+          </button>
+        ) : null}
 
         {soundPrompt && !autoplayBlocked && !mediaError ? (
           <button
@@ -324,7 +373,7 @@ function Player({
             </button>
             <button
               type="button"
-              className="icon-button skip-button"
+              className="icon-button skip-button seek-forward-button"
               onClick={() => api.current.seekBy(10)}
               title="快进 10 秒"
               aria-label="快进 10 秒"
@@ -401,7 +450,7 @@ function Player({
             </button>
             <button
               type="button"
-              className="icon-button"
+              className="icon-button mute-button"
               onClick={() => api.current.toggleMute()}
               disabled={!localPlaybackEnabled}
               title={isMuted ? '开启声音' : '静音'}
@@ -464,6 +513,21 @@ function Player({
                       ))}
                     </div>
                   ) : null}
+                  {stageMode ? (
+                    <div className="menu-group">
+                      <span className="menu-label">画面</span>
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={stageFill === 'cover'}
+                        className={`menu-item${stageFill === 'cover' ? ' active' : ''}`}
+                        onClick={() => api.current.toggleStageFill()}
+                      >
+                        <span>裁剪铺满</span>
+                        {stageFill === 'cover' ? <Icon name="check" size={15} /> : null}
+                      </button>
+                    </div>
+                  ) : null}
                   <div className="menu-group">
                     <button
                       type="button"
@@ -494,13 +558,27 @@ function Player({
             </div>
             <button
               type="button"
-              className="icon-button"
+              className="icon-button fullscreen-button"
               onClick={() => api.current.toggleFullscreen()}
               title={isFullscreen || theater ? '退出全屏（Esc）' : '全屏播放'}
               aria-label={isFullscreen || theater ? '退出全屏' : '全屏播放'}
             >
               <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
             </button>
+            {stageMode ? (
+              // Desktop only (hidden by CSS on phones, where the shell already
+              // is the page): hides the top bar and panel column.
+              <button
+                type="button"
+                className={`icon-button stage-immersive-button${stageImmersive ? ' active' : ''}`}
+                onClick={() => api.current.toggleStageImmersive()}
+                title={stageImmersive ? '退出沉浸模式' : '沉浸模式：隐藏顶栏和面板'}
+                aria-label={stageImmersive ? '退出沉浸模式' : '进入沉浸模式'}
+                aria-pressed={stageImmersive}
+              >
+                <Icon name={stageImmersive ? 'minimize' : 'panel'} size={17} />
+              </button>
+            ) : null}
           </div>
         </div>
       </div>

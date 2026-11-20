@@ -194,7 +194,11 @@ export function useAdminRoom({ account }) {
 
   // ── Room entry actions ───────────────────────────────────────────────────
 
-  async function createRoom() {
+  async function createRoom(options) {
+    // The stage entry forces a solo room regardless of the picker above it.
+    const stage = options?.stage === true;
+    const roomMode = stage ? 'solo' : mode;
+    const roomIsPublic = roomMode === 'public';
     setBusy(true);
     setError('');
     try {
@@ -205,8 +209,8 @@ export function useAdminRoom({ account }) {
           Authorization: `Bearer ${account.token}`,
         },
         body: JSON.stringify({
-          mode,
-          ...(isPublic ? { name: publicName.trim() } : {}),
+          mode: roomMode,
+          ...(roomIsPublic ? { name: publicName.trim() } : {}),
         }),
       });
       if (!response.ok) {
@@ -218,7 +222,7 @@ export function useAdminRoom({ account }) {
       if (data.ownerToken) {
         localStorage.setItem(`wt:owner:${data.roomId}`, data.ownerToken);
       }
-      const key = isPublic ? publicRoomKey(data.roomId) : generateRoomKey();
+      const key = roomIsPublic ? publicRoomKey(data.roomId) : generateRoomKey();
       // Room keys live only in this tab (sessionStorage) and, for private
       // rooms, in the invite-link fragment. They are never written to
       // localStorage: a long-lived cache would let a reused room id decrypt
@@ -241,9 +245,13 @@ export function useAdminRoom({ account }) {
           );
         }
       }
-      location.href = isPublic
-        ? `/r/${data.roomId}`
-        : `/r/${data.roomId}#k=${key}`;
+      if (stage) {
+        location.href = `/s/${data.roomId}#k=${key}`;
+      } else {
+        location.href = roomIsPublic
+          ? `/r/${data.roomId}`
+          : `/r/${data.roomId}#k=${key}`;
+      }
     } catch (err) {
       setError(`创建失败：${err.message}`);
       setBusy(false);

@@ -31,7 +31,7 @@ await build({
       const url = new URL(request.url);
       if (url.pathname.startsWith('/api/')) return api.fetch(request, env, ctx);
       if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method not allowed', {status:405});
-      const asset = assets[url.pathname] || ((url.pathname === '/' || /^\\/r\\/[A-Z0-9]{6}\\/?$/.test(url.pathname)) ? assets['/index.html'] : null);
+      const asset = assets[url.pathname] || ((url.pathname === '/' || /^\\/(?:r|s)\\/[A-Z0-9]{6}\\/?$/.test(url.pathname)) ? assets['/index.html'] : null);
       if (!asset) return new Response('Not found', {status:404});
       return new Response(request.method === 'HEAD' ? null : Uint8Array.from(atob(asset[1]), c => c.charCodeAt(0)), { headers: {
         'Content-Type': asset[0], 'X-Content-Type-Options': 'nosniff',

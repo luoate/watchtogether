@@ -143,6 +143,12 @@ const paths = {
     <path d="M8 3v3a2 2 0 0 1-2 2H3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M16 21v-3a2 2 0 0 1 2-2h3" />
   ),
   activity: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
+  panel: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M15 4v16" />
+    </>
+  ),
   'more-horizontal': (
     <>
       <circle cx="12" cy="12" r="1" />

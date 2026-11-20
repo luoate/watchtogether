@@ -223,10 +223,14 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
   // ── Controls: wake / toggle ───────────────────────────────────────────────
 
   // The transport stays up until the viewer hides it by tapping the picture.
-  // No idle timer: losing the bar while watching is exactly the surprise this
-  // is meant to avoid.
+  // No idle timer here: the stage shell owns its own idle timer
+  // (stage/useStageIdle.js) and calls sleepControls when it fires.
   const wakeControls = useCallback(() => {
     setControlsAwake(true);
+  }, []);
+
+  const sleepControls = useCallback(() => {
+    setControlsAwake(false);
   }, []);
 
   const toggleControls = useCallback(() => {
@@ -282,6 +286,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
 
     // Controls
     wakeControls,
+    sleepControls,
     toggleControls,
   };
 }
