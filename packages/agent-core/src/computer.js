@@ -355,6 +355,22 @@ export function createComputerController({
     return startComputer(stored[CONFIG_KEY]);
   }
 
+  // Sleep/wake or a network change leaves every socket stale. Drop the room
+  // agents, re-register the key and poll immediately instead of waiting out
+  // the retry backoff.
+  async function reconnect() {
+    if (!running) return restoreComputer();
+    for (const roomId of [...agents.keys()]) dropRoom(roomId, 'reconnect');
+    registered = false;
+    online = false;
+    lastError = '';
+    clearTimeoutImpl(timer);
+    timer = null;
+    await publish({ online: false });
+    tick();
+    return keyId;
+  }
+
   async function shutdown({ graceMs = 0 } = {}) {
     running = false;
     clearTimeoutImpl(timer);
@@ -414,6 +430,7 @@ export function createComputerController({
   return {
     startComputer,
     restoreComputer,
+    reconnect,
     stopComputer,
     forgetComputer,
     computerState,

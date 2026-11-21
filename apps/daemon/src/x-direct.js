@@ -158,6 +158,18 @@ export class XDirectProvider {
     };
   }
 
+  // Called after sleep/wake: the cached app shell and signer belong to the
+  // previous network session and may have expired.
+  invalidateShell() {
+    this.shell = null;
+    this.shellAt = 0;
+    this.shellPromise = null;
+    this.signer = null;
+    this.signerAt = 0;
+    this.signerPromise = null;
+    this.chunkCache.clear();
+  }
+
   proxyFor(url) {
     const { url: proxyUrl, scope } = this.config.proxy;
     if (!proxyUrl) return '';

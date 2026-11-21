@@ -290,8 +290,9 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 | `wt-daemon login-x` | 临时弹出本地 Chrome（缺省时 Edge）登录 X，自动抓取保存 Cookie 后立即关闭窗口 |
 | `wt-daemon set-cookie` | 手动导入/更新 X Cookie（支持键值对、Header 字符串、JSON、`cookies.txt`） |
 | `wt-daemon test-x [tweetId]` | 独立测试 X 连通性：分别验证直连与兜底引擎的签名、单条解析、搜索与相关推荐 |
-| `wt-daemon service install` | 注册 Windows 后台开机自启（无黑框窗口、崩溃自动拉起） |
-| `wt-daemon service uninstall` | 卸载 Windows 后台自启任务 |
+| `wt-daemon service install [--task\|--startup]` | 注册 Windows 后台开机自启（无黑框窗口、崩溃自动拉起）；无计划任务权限时自动降级到启动文件夹 |
+| `wt-daemon service uninstall` | 卸载 Windows 后台自启（两种方式都会清理） |
+| `wt-daemon service status` | 查看自启方式与运行状态 |
 
 ### 6.3 可选本地管理页（`http://127.0.0.1:4319`）
 
@@ -313,10 +314,11 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 ### 7.1 Windows（主力桌面场景）
 
 推荐 **Windows 任务计划程序（Task Scheduler）+ 静默启动包装**：
-- 运行在当前用户会话内，无需管理员权限，天然支持读取 `%LOCALAPPDATA%`、用户级本地代理，并且可以在点击「登录 X」或触发无头兜底时正常拉起系统 Edge；
+- 运行在当前用户会话内，天然支持读取 `%LOCALAPPDATA%`、用户级本地代理，并且可以在点击「登录 X」或触发无头兜底时正常拉起系统 Edge；
 - 触发器 `AtLogOn`，通过无窗口脚本静默运行 `node bin/wt-daemon.js start`，任务栏无黑框占位；
 - 开启 `RestartOnFailure` 自动拉起，取消交流电源与运行时长限制；
 - 内置时钟跳跃检测（休眠唤醒后主动重连服务端与各房间，并刷新已过期的 Shell 缓存）。
+- 创建计划任务在部分机器上要求管理员权限；`service install` 检测到拒绝访问时会自动改用当前用户的「启动」文件夹（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`），同样能做到登录后零操作自动上线，但没有崩溃自动拉起。需要崩溃拉起时，用管理员身份运行 `wt-daemon service install --task`。
 
 ### 7.2 Linux / NAS / Docker（7×24 挂机场景）
 
@@ -356,3 +358,5 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 ### 阶段 3：CLI、本地管理页与 Windows 自启
 - 完成 `init` / `status` / `set-cookie` / `service install`、`127.0.0.1:4319` 本地控制台、休眠唤醒重连与脱敏滚动日志。
 - **验收标准**：安装后台自启后重启电脑或注销重登，零手动操作自动上线；平时任务管理器中无 Edge/Chrome 残留进程，仅单 Node 进程常驻。
+
+**阶段 3 实施状态（2026-11-21）**：`wt-daemon init`（交互式补全站点/账号/代理，验证电脑账号并保存 token）、`status`（含控制台实时状态与自启情况）、`service install / uninstall / status` 与 `127.0.0.1:4319` 本地控制台已完成，离线检查 `npm run daemon-admin:check` 101 项断言通过。控制台只监听回环地址，校验 `Host`（防 DNS rebinding）与写请求的 `Origin`，写接口强制 JSON（阻断跨站表单），并提供运行总览、X 登录态管理（弹出登录 / 粘贴 Cookie / 连通性测试 / 切回直连）、活跃房间、推荐设置与最近 100 行脱敏日志。`start` 内置休眠检测（30 秒心跳，超过 2 分钟的空档视为唤醒），唤醒后清空 Shell 缓存、回收无头浏览器并让控制器立即重连。控制台在电脑端登记公钥之前绑定端口，因此第二个实例会直接以退出码 1 结束并提示端口占用，不会顶掉已在线实例的 `keyId`。自启在任务计划程序可用时注册 `WatchTogetherDaemon`（登录触发、隐藏窗口、崩溃后 1 分钟重试、不因电池停止）；本机当前账号不是管理员、`schtasks` 返回拒绝访问，已验证会自动降级为「启动文件夹」方式（无需管理员权限，但没有崩溃拉起）。真机验证：本地控制台可读到电脑端在线、keyId、引擎与房间列表，`/api/reconnect` 可让控制器重新登记；两种自启方式的安装/卸载均在本机走通。计划任务方式本身因需要管理员权限，尚未在本机实际注册。

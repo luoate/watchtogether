@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 // wt-daemon command line.
 //
-// Phase 1 commands exercise the X engines without the room service:
+//   init        write config.json, verify the computer account, optionally log
+//               in to X and register the Windows autostart task
 //   login-x     capture an X session from a temporary Edge/Chrome window
 //   set-cookie  import cookies from a file, an argument or stdin
 //   test-x      check the direct engine and the headless fallback separately
-//   status      show local configuration and engine state
-//   start       foreground process that keeps the engines warm
+//   status      show local configuration, engine state and the live console
+//   start       foreground room service plus the loopback control console
+//   service     install / uninstall / status of the Windows logon task
 
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 import { CookieJar } from '../src/cookie-jar.js';
 import { createTransport } from '../src/http-transport.js';
@@ -20,18 +24,33 @@ import { XBrowserProvider } from '../src/x-browser.js';
 import { HybridXProvider } from '../src/x-hybrid.js';
 import { runLoginHelper } from '../src/x-login.js';
 import { findBrowserPath } from '../src/cdp-client.js';
-import { loadConfig, resolveDataDir } from '../src/config.js';
+import { loadConfig, resolveDataDir, saveConfig } from '../src/config.js';
 import { errorCode, errorMessage, XError } from '../src/x-errors.js';
+import { startAdminServer } from '../src/admin-http.js';
+import { createClockWatch } from '../src/clock-watch.js';
+import { createMemoryProbe } from '../src/process-info.js';
+import {
+  installService,
+  serviceStatus,
+  uninstallService,
+  TASK_NAME,
+} from '../src/service.js';
+
+const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 const USAGE = `wt-daemon — WatchTogether 电脑端后台服务
 
 用法:
+  wt-daemon init [--server-url <地址>] [--username <账号>] [--password <密码>]
+                 [--proxy <地址>] [--login-x] [--install-service]
+                                              初始化配置、验证电脑账号（交互式补全缺失项）
   wt-daemon login-x [--timeout 300]           弹出 Chrome/Edge 登录 X，保存 Cookie 后关闭
   wt-daemon set-cookie [file] [--text <cookies>]  导入 X Cookie（键值对 / Header / JSON / cookies.txt）
   wt-daemon test-x [tweetId] [--query <词>] [--handle <名>]
                                               分别测试直连与浏览器兜底引擎
-  wt-daemon status [--check]                  查看配置、Cookie 与引擎状态
-  wt-daemon start [--once]                    启动房间服务（电脑端上线并保持在线）
+  wt-daemon status [--check]                  查看配置、Cookie、引擎与控制台状态
+  wt-daemon start [--once] [--no-admin]       启动房间服务与本地控制台（127.0.0.1:4319）
+  wt-daemon service install|uninstall|status  注册/卸载 Windows 登录自启任务（${TASK_NAME}）
 
 通用参数:
   --data-dir <dir>   数据目录（默认 %LOCALAPPDATA%\\WatchTogether\\daemon）
@@ -43,13 +62,17 @@ const USAGE = `wt-daemon — WatchTogether 电脑端后台服务
   --verbose          输出调试日志
   --skip-direct      跳过直连引擎测试
   --skip-browser     跳过浏览器兜底测试
+  --no-admin         本次启动不开启本地控制台
+  --no-login         初始化时不询问登录 X
+  --no-service       初始化时不询问安装开机自启
 `;
 
 function parseArgs(argv) {
   const flags = { positional: [] };
   const withValue = new Set([
     '--data-dir', '--mode', '--query', '--handle', '--tweet', '--timeout', '--text',
-    '--username', '--password', '--computer-token',
+    '--username', '--password', '--computer-token', '--server-url', '--proxy',
+    '--proxy-scope', '--admin-port',
   ]);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -59,6 +82,13 @@ function parseArgs(argv) {
     else if (arg === '--skip-browser') flags.skipBrowser = true;
     else if (arg === '--check') flags.check = true;
     else if (arg === '--once') flags.once = true;
+    else if (arg === '--no-admin') flags.noAdmin = true;
+    else if (arg === '--no-login') flags.noLogin = true;
+    else if (arg === '--no-service') flags.noService = true;
+    else if (arg === '--login-x') flags.loginX = true;
+    else if (arg === '--install-service') flags.installService = true;
+    else if (arg === '--startup') flags.startup = true;
+    else if (arg === '--task') flags.task = true;
     else if (arg === '--help' || arg === '-h') flags.help = true;
     else if (withValue.has(arg)) {
       const value = argv[i + 1];
@@ -148,6 +178,66 @@ function proxyLabel(config) {
 
 function print(flags, text) {
   if (!flags.json) process.stdout.write(`${text}\n`);
+}
+
+function createPrompter() {
+  const output = process.stdout;
+  const rl = readline.createInterface({ input: process.stdin, output });
+  let closed = false;
+  const close = () => {
+    if (!closed) {
+      closed = true;
+      rl.close();
+    }
+  };
+  const ask = (text) => new Promise((resolve) => {
+    rl.question(text, (answer) => resolve(String(answer || '').trim()));
+  });
+  const hidden = (text) => new Promise((resolve) => {
+    // readline echoes every character; mute its writer while the password is
+    // typed and restore it before printing the next line.
+    const original = rl._writeToOutput;
+    rl._writeToOutput = () => {};
+    output.write(text);
+    rl.question('', (answer) => {
+      rl._writeToOutput = original;
+      output.write('\n');
+      resolve(String(answer || ''));
+    });
+  });
+  const confirm = async (text, fallback = true) => {
+    const answer = (await ask(text)).toLowerCase();
+    if (!answer) return fallback;
+    return ['y', 'yes', '是'].includes(answer);
+  };
+  return { ask, hidden, confirm, close };
+}
+
+async function pingServer(serverUrl) {
+  try {
+    const response = await fetch(new URL('/api/health', serverUrl), {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return { ok: false, reason: `HTTP ${response.status}` };
+    const data = await response.json().catch(() => ({}));
+    return { ok: data?.ok !== false, reason: data?.error || '', data };
+  } catch (error) {
+    return { ok: false, reason: String(error?.message || error) };
+  }
+}
+
+async function fetchAdminState(config) {
+  if (!config.adminHttp.enabled) return null;
+  const host = config.adminHttp.host === 'localhost' ? '127.0.0.1' : config.adminHttp.host;
+  try {
+    const response = await fetch(`http://${host}:${config.adminHttp.port}/api/state`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  }
 }
 
 function summarizeValue(value) {
@@ -341,8 +431,183 @@ async function commandSetCookie(flags, runtime) {
   return result.accepted > 0 ? 0 : 1;
 }
 
+async function commandInit(flags, runtime) {
+  const { config, dataDir, storage } = runtime;
+  const interactive = Boolean(process.stdin.isTTY) && !flags.json;
+  const prompter = interactive ? createPrompter() : null;
+  const ask = async (label, current = '') => {
+    const answer = await prompter.ask(`${label}${current ? ` [${current}]` : ''}：`);
+    return answer || current;
+  };
+
+  const report = {
+    serverUrl: '',
+    account: '',
+    tokenStored: false,
+    health: null,
+    xLogin: null,
+    service: null,
+    ok: false,
+  };
+
+  try {
+    let serverUrl = flags.serverUrl !== undefined ? String(flags.serverUrl) : config.serverUrl;
+    if (!serverUrl) {
+      if (!interactive) throw new Error('缺少站点地址：请传 --server-url <https://…>');
+      serverUrl = await ask('站点地址（例如 https://watchtogether.example.com）');
+    }
+    serverUrl = serverUrl.trim().replace(/\/+$/, '');
+    let parsed = null;
+    try {
+      parsed = new URL(serverUrl);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) {
+      throw new Error(`站点地址无效：${serverUrl || '(空)'}`);
+    }
+
+    let username = flags.username !== undefined ? String(flags.username).trim() : config.account.username;
+    if (!username) {
+      if (!interactive) throw new Error('缺少电脑账号用户名：请传 --username');
+      username = await ask('电脑账号用户名');
+    }
+    let password = flags.password !== undefined ? String(flags.password) : config.account.password;
+    if (!password) {
+      if (!interactive) throw new Error('缺少电脑账号密码：请传 --password');
+      password = process.stdin.isTTY ? await prompter.hidden('电脑账号密码：') : await prompter.ask('电脑账号密码：');
+    }
+
+    let proxyUrl = flags.proxy !== undefined ? String(flags.proxy).trim() : config.proxy.url;
+    if (interactive && flags.proxy === undefined) {
+      proxyUrl = await ask('本地代理地址（留空表示直连 X）', config.proxy.url);
+    }
+    if (proxyUrl) {
+      try {
+        new URL(proxyUrl);
+      } catch {
+        throw new Error(`代理地址无效：${proxyUrl}`);
+      }
+    }
+
+    const saved = saveConfig(dataDir, {
+      ...config,
+      serverUrl,
+      account: { username, password },
+      proxy: { url: proxyUrl, scope: config.proxy.scope },
+    });
+    report.serverUrl = saved.serverUrl;
+    report.account = saved.account.username;
+    print(flags, `配置已写入 ${path.join(dataDir, 'config.json')}`);
+
+    const health = await pingServer(saved.serverUrl);
+    report.health = health;
+    print(flags, health.ok
+      ? `站点可访问：${saved.serverUrl}`
+      : `站点暂时无法访问：${health.reason}（配置已保存，可稍后重试）`);
+
+    let token = '';
+    try {
+      const { ensureComputerToken } = await import('../src/index.js');
+      // Validate the credentials even if a token is already in config.json.
+      token = await ensureComputerToken({
+        config: { ...saved, computerToken: '' },
+        storage,
+        logger: runtime.logger,
+      });
+    } catch (error) {
+      print(flags, `电脑账号验证失败：${errorMessage(error)}`);
+    }
+    if (token) {
+      saveConfig(dataDir, { ...saved, computerToken: token });
+      report.tokenStored = true;
+      print(flags, `电脑账号验证成功（${saved.account.username}），token 已保存`);
+    }
+
+    const shouldLogin = flags.loginX
+      || (interactive && !flags.noLogin && !runtime.cookies.hasLogin()
+        && await prompter.confirm('现在弹出浏览器登录 X？（[y/N]）：', false));
+    if (shouldLogin) {
+      report.xLogin = { attempted: true };
+      await commandLoginX(flags, runtime);
+    } else if (runtime.cookies.hasLogin()) {
+      print(flags, `X 登录态已存在（${runtime.cookies.count()} 个 Cookie）`);
+    } else {
+      print(flags, '尚未登录 X：稍后可运行 wt-daemon login-x，或在本地控制台点「登录 X」');
+    }
+
+    const shouldInstall = flags.installService
+      || (interactive && !flags.noService
+        && await prompter.confirm('安装开机自启（登录 Windows 后自动运行）？（[y/N]）：', false));
+    if (shouldInstall) {
+      const result = await installService({ dataDir, scriptPath: SCRIPT_PATH });
+      report.service = { ok: true, task: result.task, mode: result.mode };
+      print(flags, result.mode === 'task'
+        ? `已安装自启任务 ${result.task}`
+        : `已安装启动文件夹自启 ${result.vbsPath}（${result.fallbackReason || '无需管理员权限'}）`);
+    }
+
+    report.ok = Boolean(health.ok && token);
+    const host = saved.adminHttp.host === 'localhost' ? '127.0.0.1' : saved.adminHttp.host;
+    print(flags, '');
+    print(flags, '初始化完成。下一步：');
+    print(flags, `  wt-daemon start        启动服务；本地控制台 http://${host}:${saved.adminHttp.port}`);
+    if (!report.tokenStored) print(flags, '  注意：电脑账号尚未验证成功，start 时可能无法上线');
+  } finally {
+    prompter?.close();
+  }
+
+  if (flags.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  return report.ok ? 0 : 1;
+}
+
+async function commandService(flags, runtime) {
+  const action = flags.positional[1] || 'status';
+  if (!['install', 'uninstall', 'status'].includes(action)) {
+    throw new Error(`未知 service 子命令：${action}（可用 install / uninstall / status）`);
+  }
+  if (action === 'install') {
+    const mode = flags.startup ? 'startup' : flags.task ? 'task' : 'auto';
+    print(flags, mode === 'startup' ? '正在安装启动文件夹自启…' : '正在注册 Windows 登录自启任务…');
+    const result = await installService({
+      dataDir: runtime.dataDir,
+      scriptPath: SCRIPT_PATH,
+      mode,
+    });
+    if (result.mode === 'task') {
+      print(flags, `已安装自启任务 ${result.task}（登录后 20 秒启动，隐藏窗口，崩溃后 1 分钟重试）`);
+    } else {
+      print(flags, `已安装启动文件夹自启 ${result.vbsPath}`);
+      print(flags, `  ${result.fallbackReason || '当前用户无计划任务权限，使用启动文件夹'}`);
+      print(flags, '  注意：启动文件夹方式不具备崩溃自动拉起；需要该能力请用管理员身份运行 service install --task');
+    }
+    if (flags.json) process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
+    return 0;
+  }
+  if (action === 'uninstall') {
+    const result = await uninstallService({ dataDir: runtime.dataDir });
+    print(flags, result.removed ? `已删除自启任务 ${result.task}` : `自启任务 ${result.task} 本来就不存在`);
+    if (flags.json) process.stdout.write(`${JSON.stringify({ ok: true, ...result }, null, 2)}\n`);
+    return 0;
+  }
+  const status = await serviceStatus();
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
+    return 0;
+  }
+  const label = status.mode === 'task'
+    ? `计划任务${status.state ? `（${status.state}）` : ''}`
+    : status.mode === 'startup' ? `启动文件夹 ${status.startupPath}` : '';
+  print(flags, status.supported
+    ? `自启 ${status.task}：${status.installed ? `已安装 · ${label}` : '未安装'}`
+    : '当前平台不支持 service install（仅 Windows）');
+  return 0;
+}
+
 async function commandStatus(flags, runtime) {
   const { config, cookies, direct, hybrid } = runtime;
+  const live = await fetchAdminState(config);
+  const service = process.platform === 'win32' ? await serviceStatus().catch(() => null) : null;
   const status = {
     dataDir: runtime.dataDir,
     node: process.version,
@@ -357,6 +622,17 @@ async function commandStatus(flags, runtime) {
     cookies: cookies.snapshot(),
     direct: direct.engineState(),
     hybrid: hybrid.state(),
+    service,
+    live: live
+      ? {
+        online: Boolean(live.computer?.online),
+        keyId: live.computer?.keyId || '',
+        rooms: live.computer?.rooms?.length || 0,
+        engine: live.engine?.engine || '',
+        screenName: live.x?.screenName || '',
+        uptimeMs: live.uptimeMs || 0,
+      }
+      : null,
   };
 
   if (flags.check) status.health = await hybrid.healthCheck();
@@ -368,12 +644,29 @@ async function commandStatus(flags, runtime) {
 
   print(flags, `数据目录  ${status.dataDir}`);
   print(flags, `Node      ${status.node}`);
-  print(flags, `站点      ${config.serverUrl || '未配置（阶段 2 需要）'}`);
+  print(flags, `站点      ${config.serverUrl || '未配置（请运行 wt-daemon init）'}`);
   print(flags, `代理      ${status.config.proxy}`);
   print(flags, `引擎模式  ${config.x.mode}（当前 ${hybrid.state().engine}）`);
   print(flags, `浏览器    ${status.config.browser}`);
   print(flags, `Cookie    ${cookies.count()} 个，登录态${cookies.hasLogin() ? '完整' : '不完整'}`);
   if (cookies.hasLogin()) print(flags, `  Cookie 名 ${cookies.names().join(', ')}`);
+  if (status.service) {
+    const label = status.service.mode === 'task'
+      ? `计划任务（${status.service.state || '就绪'}）`
+      : status.service.mode === 'startup' ? '启动文件夹' : '';
+    print(flags, `开机自启  ${status.service.installed ? `已安装 · ${label}` : '未安装'}`
+      + (status.service.installed ? '' : '（wt-daemon service install）'));
+  }
+  if (config.adminHttp.enabled) {
+    print(flags, `控制台    http://${config.adminHttp.host === 'localhost' ? '127.0.0.1' : config.adminHttp.host}:${config.adminHttp.port}`
+      + (live ? '（运行中）' : '（未运行）'));
+  }
+  if (live) {
+    print(flags, `电脑端    ${live.computer?.online ? '在线' : '离线'}`
+      + `${live.computer?.keyId ? `，keyId ${live.computer.keyId}` : ''}`
+      + `，房间 ${live.computer?.rooms?.length || 0} 个`
+      + `${live.x?.screenName ? `，X @${live.x.screenName}` : ''}`);
+  }
   if (status.health) {
     print(flags, `健康检查  ${status.health.ok ? '通过' : '失败'}`
       + `（${status.health.engine || '?'}${status.health.code ? `, ${status.health.code}` : ''}`
@@ -383,7 +676,7 @@ async function commandStatus(flags, runtime) {
 }
 
 async function commandStart(flags, runtime) {
-  const { config, cookies, hybrid, storage } = runtime;
+  const { config, cookies, hybrid, storage, direct, browser } = runtime;
   runtime.logger.info('wt-daemon 启动', {
     dataDir: runtime.dataDir,
     serverUrl: config.serverUrl,
@@ -409,20 +702,39 @@ async function commandStart(flags, runtime) {
   // Loaded on demand: only `start` needs the room service, and keeping it out
   // of the top-level imports keeps the engine-only commands independent.
   const { startRoomService } = await import('../src/index.js');
-  const service = await startRoomService({
+  const startService = () => startRoomService({
     config,
     storage,
     xProvider: hybrid,
     logger: runtime.logger,
   });
 
+  const session = {
+    screenName: health.screenName || '',
+    loginBusy: false,
+    startedAt: Date.now(),
+  };
+  const memoryProbe = createMemoryProbe();
+
+  let service = null;
+  let admin = null;
+  let clock = null;
   const finish = async () => {
-    runtime.logger.info('正在退出：先离开所有房间');
-    await service.stop();
+    clock?.stop();
+    if (admin) await admin.close().catch(() => {});
+    if (service) {
+      runtime.logger.info('正在退出：先离开所有房间');
+      await service.stop();
+    }
     runtime.logger.info('wt-daemon 已退出');
+  };
+  const controller = () => {
+    if (!service) throw new Error('电脑端服务尚未就绪');
+    return service.controller;
   };
 
   if (flags.once) {
+    service = await startService();
     const online = await service.controller.waitForOnline(12_000);
     const state = await service.controller.computerState();
     runtime.logger.info(online ? '电脑端在线' : '电脑端未上线', {
@@ -442,8 +754,158 @@ async function commandStart(flags, runtime) {
     return online ? 0 : 1;
   }
 
+  const adminActions = {
+    async reconnect() {
+      direct.invalidateShell();
+      await browser.reset();
+      await controller().reconnect();
+      return {};
+    },
+    async loginX() {
+      if (session.loginBusy) throw new Error('登录窗口已经打开，请先完成上一次登录');
+      session.loginBusy = true;
+      try {
+        const result = await runLoginHelper({
+          config,
+          cookies,
+          dataDir: runtime.dataDir,
+          logger: runtime.logger,
+        });
+        let account = null;
+        if (cookies.hasLogin()) {
+          try {
+            account = await direct.accountCheck();
+          } catch {
+            account = null;
+          }
+        }
+        if (account?.screenName) session.screenName = account.screenName;
+        return {
+          ok: true,
+          verified: Boolean(result.verified && account),
+          cookies: result.cookies,
+          login: result.login,
+          screenName: session.screenName,
+        };
+      } finally {
+        session.loginBusy = false;
+      }
+    },
+    importCookies(text) {
+      const result = cookies.import(text);
+      cookies.flushSync();
+      return {
+        format: result.format,
+        accepted: result.accepted,
+        total: result.total,
+        login: result.login,
+      };
+    },
+    async testX() {
+      const result = await hybrid.healthCheck();
+      if (!result.ok) {
+        return { ok: false, engine: result.engine, reason: result.reason || result.code || '不可用' };
+      }
+      if (cookies.hasLogin()) {
+        try {
+          const account = await direct.accountCheck();
+          if (account?.screenName) session.screenName = account.screenName;
+        } catch {
+          // The health check already proved X is reachable.
+        }
+      }
+      return { ok: true, engine: result.engine, screenName: session.screenName };
+    },
+    async switchDirect() {
+      const result = await hybrid.probe();
+      return {
+        ok: Boolean(result?.ok),
+        engine: hybrid.state().engine,
+        reason: result?.reason || result?.code || '',
+      };
+    },
+    getSettings: () => controller().computerSettings(),
+    saveSettings: input => controller().saveComputerSettings(input),
+  };
+
+  async function adminState() {
+    const computer = service
+      ? await service.controller.computerState()
+      : { configured: false, running: false, online: false, keyId: '', rooms: [], error: '服务启动中' };
+    const engine = hybrid.state();
+    const browserState = browser.engineState();
+    const memoryMb = engine.engine === 'browser' && browserState.pid
+      ? await memoryProbe(browserState.pid)
+      : 0;
+    return {
+      now: Date.now(),
+      node: process.version,
+      dataDir: runtime.dataDir,
+      uptimeMs: Date.now() - session.startedAt,
+      serverUrl: config.serverUrl,
+      proxy: proxyLabel(config),
+      computer,
+      engine: {
+        mode: engine.mode,
+        engine: engine.engine,
+        degradeReason: engine.degradeReason,
+        degradedAt: engine.degradedAt,
+        direct: direct.engineState(),
+        browser: { ...browserState, memoryMb },
+      },
+      x: {
+        cookies: cookies.count(),
+        login: cookies.hasLogin(),
+        names: cookies.names(),
+        screenName: session.screenName,
+      },
+      admin: { host: config.adminHttp.host, port: config.adminHttp.port },
+    };
+  }
+
+  if (!flags.noAdmin && config.adminHttp.enabled) {
+    try {
+      admin = await startAdminServer({
+        config,
+        logger: runtime.logger,
+        dataDir: runtime.dataDir,
+        state: adminState,
+        actions: adminActions,
+      });
+    } catch (error) {
+      // The console binds before the controller registers a key: a held port
+      // means another instance is already running, and registering a second
+      // key would knock the first one offline.
+      const hint = /占用/.test(String(error?.message || ''))
+        ? '；同一个电脑账号只能运行一个 wt-daemon，或用 --no-admin 关闭控制台'
+        : '';
+      throw new Error(`${error?.message || error}${hint}`);
+    }
+  }
+
+  try {
+    service = await startService();
+  } catch (error) {
+    if (admin) await admin.close().catch(() => {});
+    throw error;
+  }
+
+  // A laptop that slept or a wall-clock jump leaves every socket stale. Drop
+  // the shell cache and the browser, then reconcile with the server at once.
+  clock = createClockWatch({
+    logger: runtime.logger,
+    onJump: async () => {
+      browser.reset();
+      direct.invalidateShell();
+      if (service) await service.controller.reconnect();
+      runtime.logger.info('唤醒后已重连');
+    },
+  });
+  clock.start();
+
   if (!flags.json) {
     print(flags, `电脑端已登记（keyId ${service.keyId}），正在服务站点 ${config.serverUrl}`);
+    if (admin) print(flags, `本地控制台 ${admin.url}`);
     print(flags, '按 Ctrl+C 退出');
   }
 
@@ -483,15 +945,7 @@ async function main() {
     process.stdout.write(USAGE);
     return command === 'help' ? 0 : 2;
   }
-  if (command === 'service') {
-    process.stderr.write('service install/uninstall 将在阶段 3 提供\n');
-    return 2;
-  }
-  if (command === 'init') {
-    process.stderr.write('init 将在阶段 2（接入站点与电脑账号）后提供；当前请用 set-cookie 或 login-x\n');
-    return 2;
-  }
-  if (!['login-x', 'set-cookie', 'test-x', 'status', 'start'].includes(command)) {
+  if (!['init', 'login-x', 'set-cookie', 'test-x', 'status', 'start', 'service'].includes(command)) {
     process.stderr.write(`未知命令：${command}\n\n${USAGE}`);
     return 2;
   }
@@ -506,11 +960,13 @@ async function main() {
 
   let code = 1;
   try {
-    if (command === 'login-x') code = await commandLoginX(flags, runtime);
+    if (command === 'init') code = await commandInit(flags, runtime);
+    else if (command === 'login-x') code = await commandLoginX(flags, runtime);
     else if (command === 'set-cookie') code = await commandSetCookie(flags, runtime);
     else if (command === 'test-x') code = await commandTestX(flags, runtime);
     else if (command === 'status') code = await commandStatus(flags, runtime);
     else if (command === 'start') code = await commandStart(flags, runtime);
+    else if (command === 'service') code = await commandService(flags, runtime);
   } catch (error) {
     runtime.logger.error(`${command} 失败`, { code: errorCode(error), message: errorMessage(error) });
     if (!flags.json) process.stderr.write(`${errorCode(error)}: ${errorMessage(error)}\n`);

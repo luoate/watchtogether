@@ -279,6 +279,7 @@ export class XBrowserProvider {
     return {
       engine: 'browser',
       running: Boolean(this.browser && this.page),
+      pid: this.browser?.child?.pid || 0,
       lastError: this.engineLastError,
     };
   }
