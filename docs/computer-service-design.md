@@ -360,3 +360,17 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 - **验收标准**：安装后台自启后重启电脑或注销重登，零手动操作自动上线；平时任务管理器中无 Edge/Chrome 残留进程，仅单 Node 进程常驻。
 
 **阶段 3 实施状态（2026-11-21）**：`wt-daemon init`（交互式补全站点/账号/代理，验证电脑账号并保存 token）、`status`（含控制台实时状态与自启情况）、`service install / uninstall / status` 与 `127.0.0.1:4319` 本地控制台已完成，离线检查 `npm run daemon-admin:check` 101 项断言通过。控制台只监听回环地址，校验 `Host`（防 DNS rebinding）与写请求的 `Origin`，写接口强制 JSON（阻断跨站表单），并提供运行总览、X 登录态管理（弹出登录 / 粘贴 Cookie / 连通性测试 / 切回直连）、活跃房间、推荐设置与最近 100 行脱敏日志。`start` 内置休眠检测（30 秒心跳，超过 2 分钟的空档视为唤醒），唤醒后清空 Shell 缓存、回收无头浏览器并让控制器立即重连。控制台在电脑端登记公钥之前绑定端口，因此第二个实例会直接以退出码 1 结束并提示端口占用，不会顶掉已在线实例的 `keyId`。自启在任务计划程序可用时注册 `WatchTogetherDaemon`（登录触发、隐藏窗口、崩溃后 1 分钟重试、不因电池停止）；本机当前账号不是管理员、`schtasks` 返回拒绝访问，已验证会自动降级为「启动文件夹」方式（无需管理员权限，但没有崩溃拉起）。真机验证：本地控制台可读到电脑端在线、keyId、引擎与房间列表，`/api/reconnect` 可让控制器重新登记；两种自启方式的安装/卸载均在本机走通。计划任务方式本身因需要管理员权限，尚未在本机实际注册。
+
+### 阶段 3 附加：绿色发布包（`dist/daemon`）
+
+`npm run daemon:build` 用 esbuild 把 `apps/daemon/bin/wt-daemon.js` 连同 `@wt/shared`、`@wt/agent-core` 打成一个 `wt-daemon.mjs`，输出到 `dist/daemon/`：
+
+| 文件 | 说明 |
+| :--- | :--- |
+| `wt-daemon.mjs` | 单文件 Bundle（约 280 KB），无 `node_modules` 依赖 |
+| `xapi.js` | 无头兜底引擎注入页面的脚本；`x-browser.js` 会优先读取与 Bundle 同目录的副本 |
+| `node.exe` | 从构建机当前 Node 复制的运行时（`--system-node` 可跳过，改用系统 Node） |
+| `wt-daemon.cmd` | 启动包装脚本，优先用同目录 `node.exe`，并把控制台切到 UTF-8 |
+| `README.txt` | 中文使用说明 |
+
+整个文件夹可以直接复制到任意机器运行，不需要源码仓库或安装 Node.js。配置与数据仍然保存在 `%LOCALAPPDATA%\WatchTogether\daemon`，与发布包位置无关；但自启脚本记录的是发布包里 `node.exe` 与 `wt-daemon.mjs` 的绝对路径，移动文件夹后需要重新执行 `service install`。已验证：Bundle 的 `help / status / start` 与本地控制台正常，`service install --startup` 生成的 VBS 指向发布包内的可执行文件，由 `wscript` 拉起后电脑端自动上线。

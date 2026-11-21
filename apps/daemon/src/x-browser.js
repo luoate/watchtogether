@@ -18,6 +18,11 @@ const PAGE_READY_TIMEOUT_MS = 35_000;
 const COOKIE_SYNC_MIN_MS = 60_000;
 
 function defaultXapiPath() {
+  // A packaged build ships xapi.js beside the bundle; the repository layout
+  // keeps it in the extension. Check the sibling first so a copied dist folder
+  // works without the rest of the checkout.
+  const sibling = fileURLToPath(new URL('./xapi.js', import.meta.url));
+  if (fs.existsSync(sibling)) return sibling;
   return fileURLToPath(new URL('../../extension/content/xapi.js', import.meta.url));
 }
 

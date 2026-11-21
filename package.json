@@ -27,6 +27,7 @@
     "bridge:check": "node scripts/bridge-check.js",
     "xapi:check": "node scripts/xapi-check.js",
     "daemon:check": "node scripts/daemon-x-check.js",
+    "daemon:build": "node scripts/build-daemon.js",
     "daemon-admin:check": "node scripts/daemon-admin-check.js",
     "agent-core:check": "node scripts/agent-core-check.js",
     "queue:check": "node scripts/queue-check.js",
