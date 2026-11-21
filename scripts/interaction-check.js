@@ -60,19 +60,18 @@ assert.equal(shouldSkipPrefetch({ saveData: false, effectiveType: '3g' }), true)
 assert.equal(shouldSkipPrefetch({ saveData: false, effectiveType: 'slow-2g' }), true);
 assert.equal(shouldSkipPrefetch({ saveData: false, effectiveType: '4g' }), false);
 
-const solo = { headSeconds: 2, minStart: 1.5 };
-const shared = { headSeconds: 8, minStart: 4 };
+const thresholds = { headSeconds: 4, minStart: 3 };
 // Paused main video still allows prefetch once buffered enough.
-assert.equal(mainVideoReady({ paused: true, ended: false, seeking: false, readyState: 4, currentTime: 0, duration: 20, buffered: ranges([[0, 3]]) }, solo), true);
-assert.equal(mainVideoReady({ paused: true, ended: false, seeking: false, readyState: 2, currentTime: 0, duration: 20, buffered: ranges([[0, 3]]) }, solo), false);
-// Short video fully buffered never starves prefetch, even in shared rooms.
-assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 4, currentTime: 1, duration: 6, buffered: ranges([[0, 6]]) }, shared), true);
+assert.equal(mainVideoReady({ paused: true, ended: false, seeking: false, readyState: 4, currentTime: 0, duration: 20, buffered: ranges([[0, 4.5]]) }, thresholds), true);
+assert.equal(mainVideoReady({ paused: true, ended: false, seeking: false, readyState: 2, currentTime: 0, duration: 20, buffered: ranges([[0, 4.5]]) }, thresholds), false);
+// Short video fully buffered never starves prefetch.
+assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 4, currentTime: 1, duration: 6, buffered: ranges([[0, 6]]) }, thresholds), true);
 // Tail of a fully buffered video does not downgrade prefetch right before the end.
-assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 4, currentTime: 13.5, duration: 14, buffered: ranges([[0, 14]]) }, solo), true);
-// Actively playing video that has not met minStart or headSeconds still backs off.
-assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 3, currentTime: 0.5, duration: 30, buffered: ranges([[0, 5]]) }, solo), false);
-assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 3, currentTime: 2, duration: 30, buffered: ranges([[0, 3]]) }, solo), false);
-assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 3, currentTime: 2, duration: 30, buffered: ranges([[0, 5]]) }, solo), true);
+assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 4, currentTime: 13.5, duration: 14, buffered: ranges([[0, 14]]) }, thresholds), true);
+// Actively playing video that has not met minStart (3s) or headSeconds (4s) still backs off.
+assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 3, currentTime: 2.5, duration: 30, buffered: ranges([[0, 10]]) }, thresholds), false);
+assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 3, currentTime: 3, duration: 30, buffered: ranges([[0, 6.5]]) }, thresholds), false);
+assert.equal(mainVideoReady({ paused: false, ended: false, seeking: false, readyState: 3, currentTime: 3, duration: 30, buffered: ranges([[0, 7]]) }, thresholds), true);
 
 // Prefetch target stops early for short videos once fully buffered.
 assert.equal(prefetchTargetReached({ duration: 6, buffered: ranges([[0, 5.6]]) }, 10), true);

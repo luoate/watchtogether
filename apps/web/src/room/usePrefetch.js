@@ -6,9 +6,7 @@
 import { useEffect, useRef } from 'react';
 import { PREFETCH_TARGET_SECONDS, PREFETCH_MIN_START_SECONDS } from './constants.js';
 
-const PREFETCH_HEAD_SECONDS_SOLO = 2;
-const PREFETCH_HEAD_SECONDS_SHARED = 8;
-const PREFETCH_MIN_START_SOLO = 1.5;
+const PREFETCH_HEAD_SECONDS = 4;
 const PREFETCH_START_DELAY_SOLO_MS = 400;
 const PREFETCH_START_DELAY_SHARED_MS = 1000;
 const PREFETCH_POLL_MS = 800;
@@ -74,8 +72,8 @@ export function usePrefetch({ nextItem, qualityPref, joined, localEnabled, isSol
     const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
     if (shouldSkipPrefetch(connection)) return undefined;
 
-    const headSeconds = isSoloRoom ? PREFETCH_HEAD_SECONDS_SOLO : PREFETCH_HEAD_SECONDS_SHARED;
-    const minStart = isSoloRoom ? PREFETCH_MIN_START_SOLO : PREFETCH_MIN_START_SECONDS;
+    const headSeconds = PREFETCH_HEAD_SECONDS;
+    const minStart = PREFETCH_MIN_START_SECONDS;
     const startDelay = isSoloRoom ? PREFETCH_START_DELAY_SOLO_MS : PREFETCH_START_DELAY_SHARED_MS;
     const backoffMs = isSoloRoom ? PREFETCH_BACKOFF_SOLO_MS : PREFETCH_BACKOFF_SHARED_MS;
 

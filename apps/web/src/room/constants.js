@@ -7,10 +7,8 @@
 export const PREFETCH_TARGET_SECONDS = 10;
 
 /** Start prefetching the next item after this many seconds of the current one
- *  have played. Small values work for solo rooms (the bytes are only for one
- *  screen); shared rooms give the current item more head start so a faster
- *  local link does not starve remote viewers. */
-export const PREFETCH_MIN_START_SECONDS = 4;
+ *  have played. */
+export const PREFETCH_MIN_START_SECONDS = 3;
 
 /** Client-side cap for search queries before sending to the computer agent. */
 export const MAX_SEARCH_QUERY = 120;
