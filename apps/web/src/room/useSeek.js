@@ -2,13 +2,15 @@
 // never cause a re-render. The <input ref> is also held here so drag handlers
 // can read its committed DOM value on pointer-up without prop drilling.
 
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
 const SEEK_FALLBACK_MS = 420;
 const SEEK_KEY_DEBOUNCE_MS = 150;
 const SEEK_LIVE_THROTTLE_MS = 140;
 
-export function useSeek({ videoRef, seekRef }) {
+export function useSeek({ videoRef, seekRef, onCommit }) {
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
   const {
     seekValueRef,
     seekCommittedRef,
@@ -92,7 +94,7 @@ export function useSeek({ videoRef, seekRef }) {
     if (seekFallbackTimerRef.current) clearTimeout(seekFallbackTimerRef.current);
     seekFallbackTimerRef.current = setTimeout(() => {
       seekFallbackTimerRef.current = null;
-      if (!pointerActiveRef.current) endSeek();
+      if (!pointerActiveRef.current) (onCommitRef.current || endSeek)();
     }, SEEK_FALLBACK_MS);
   }, [seekValueRef, seekCommittedRef, pointerActiveRef, seekLiveRef, seekFallbackTimerRef, seekInputRef, videoRef, bufferedEndAt]);
 
@@ -106,7 +108,7 @@ export function useSeek({ videoRef, seekRef }) {
     clearTimeout(seekKeyDebounceRef.current);
     seekKeyDebounceRef.current = setTimeout(() => {
       seekKeyDebounceRef.current = null;
-      endSeek();
+      (onCommitRef.current || endSeek)();
     }, SEEK_KEY_DEBOUNCE_MS);
   }, [seekKeyDebounceRef]);
 
@@ -148,7 +150,9 @@ export function useSeek({ videoRef, seekRef }) {
   // changes and browser tab closes during an active drag.
   useEffect(() => {
     function finishAnywhere() {
+      if (!pointerActiveRef.current) return;
       pointerActiveRef.current = false;
+      (onCommitRef.current || endSeek)();
     }
     function releasePointer() {
       pointerActiveRef.current = false;

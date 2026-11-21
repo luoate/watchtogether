@@ -2437,7 +2437,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   // Hook instance — owns all seek refs, timers, and global pointer listeners.
   const { beginSeek: hookBeginSeek, onSeek: hookOnSeek, applySeekValue: hookApplySeekValue,
     endSeek: hookEndSeek, commitSeekDebounced, clearSeekTimers, seekInputRef } =
-    useSeek({ videoRef, seekRef: seekRefs });
+    useSeek({ videoRef, seekRef: seekRefs, onCommit: () => endSeek() });
 
   // Stage layout: the picture fills the stage, so the bottom stack has to be
   // measured to keep the video out from under it.
