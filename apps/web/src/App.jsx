@@ -3390,7 +3390,6 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 debugStore={debugStatsRef.current}
                 qualityPref={qualityPref}
                 localRate={isSoloRoom ? localRate : 1}
-                isSoloRoom={isSoloRoom}
                 favoriteActive={favoriteActive}
                 followAuthorActive={Boolean(currentItem?.handle)
                   && followHandles.has(String(currentItem.handle).toLowerCase())}
