@@ -371,46 +371,20 @@ state.onReload = (tabId) => {
 }
 
 // The follow fetcher prefers the author's media timeline and falls back to
-// search when X refuses it. Runs the real follow-feed.js against stub bridges.
+// search when X refuses it. Runs the real agent-core follow feed (the extension
+// adapter delegates to it) against a stub XProvider.
 {
-  const fetchSource = fs.readFileSync('apps/extension/src/follow-feed.js', 'utf8');
+  const { createFollowFeed } = await import('../packages/agent-core/src/follow-feed.js');
 
   function runFetch(timeline, search) {
     const calls = [];
-    const context = vm.createContext({});
-    const bindings = {
-      FOLLOW_EXCLUDE_MAX: 40,
-      FOLLOW_FETCH_MAX: 8,
-      FOLLOW_ITEMS_PER_HANDLE: 10,
-      FOLLOW_PAGE_MAX_PAGES: 4,
-      FOLLOW_PAGE_SIZE: 10,
-      compareIds: (a, b) => (String(a).length !== String(b).length
-        ? String(a).length - String(b).length
-        : (a < b ? -1 : a > b ? 1 : 0)),
-      followQuery: (handles) => handles.map((h) => `from:${h}`).join(' OR ') + ' filter:videos',
-      followQueryBatches: (handles) => [handles],
-      groupFollowItems: () => [],
-      normalizeHandle: (v) => String(v || '').trim().replace(/^@+/, ''),
-      pageFollowItems: (items, exclude, limit) => items
-        .filter((item) => !exclude.includes(item.id))
-        .slice(0, limit),
-      searchVideosFromTab: (options) => { calls.push(['search', options]); return search(options); },
-      userMediaFromTab: (options) => { calls.push(['timeline', options]); return timeline(options); },
-    };
-    for (const [key, value] of Object.entries(bindings)) {
-      if (typeof value === 'function') context[`__bind_${key}`] = value;
-    }
-    const install = Object.entries(bindings)
-      .map(([key, value]) => `globalThis.${key} = ${typeof value === 'function' ? `__bind_${key}` : JSON.stringify(value)};`)
-      .join('\n');
-    vm.runInContext(install, context);
-    // Rewrite the module's import statements into bindings on globalThis.
-    const body = fetchSource
-      .replace(/import\s*\{[\s\S]*?\}\s*from\s*'\.\/follows\.js';/, '')
-      .replace(/import\s*\{[\s\S]*?\}\s*from\s*'\.\/feed\.js';/, '')
-      .replace(/export\s+async\s+function/, 'async function');
-    vm.runInContext(body, context, { filename: 'follow-feed.js' });
-    return { fetchFollowFeed: context.fetchFollowFeed, calls };
+    const feed = createFollowFeed({
+      xProvider: {
+        userMedia: (options) => { calls.push(['timeline', options]); return timeline(options); },
+        searchVideos: (options) => { calls.push(['search', options]); return search(options); },
+      },
+    });
+    return { fetchFollowFeed: feed.fetchFollowFeed, calls };
   }
 
   const item = (id) => ({

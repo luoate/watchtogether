@@ -1,0 +1,418 @@
+// Offline checks for packages/agent-core.
+//
+// Runs the real RoomAgent against a fake polling socket, the real follow feed
+// against a stub XProvider, and the whole room service (login -> key -> room
+// join -> leave) against a local HTTP server. No X access and no browser.
+
+import assert from 'node:assert/strict';
+import http from 'node:http';
+
+import {
+  b64urlEncode,
+  computerKeyId,
+  createCipher,
+  generateComputerKeyPair,
+  generateRoomKey,
+  normalizeAgentSettings,
+  openFollowReply,
+  randomBytes,
+  sealFollowRequest,
+  wrapRoomKey,
+} from '@wt/shared';
+import {
+  RoomAgent,
+  createFollowFeed,
+  createMemoryStorage,
+  createSettingsStore,
+  resolveTweet,
+} from '../packages/agent-core/src/index.js';
+import { startRoomService } from '../apps/daemon/src/index.js';
+
+let passed = 0;
+function check(condition, message) {
+  assert.ok(condition, message);
+  passed += 1;
+}
+
+async function waitFor(predicate, message, timeoutMs = 4_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error(message);
+}
+
+function rawItem(id, handle = 'alice') {
+  return {
+    id,
+    screenName: handle,
+    name: handle,
+    text: `video ${id}`,
+    video: {
+      poster: 'https://pbs.twimg.com/p.jpg',
+      aspect: [16, 9],
+      variants: [{ url: `https://video.twimg.com/${id}.mp4`, bitrate: 1000 }],
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Settings store and pure discovery helpers
+// ---------------------------------------------------------------------------
+{
+  const storage = createMemoryStorage();
+  const store = createSettingsStore({ storage });
+  const initial = await store.load();
+  check(initial.relatedEnabled === true, 'settings store returns defaults');
+  await store.cache({ exploreTopics: ['cats'], relatedEnabled: false });
+  const loaded = await store.load();
+  check(loaded.relatedEnabled === false, 'settings cache round-trips');
+  check(loaded.exploreTopics.join(',') === 'cats', 'settings topics round-trip');
+}
+
+// ---------------------------------------------------------------------------
+// Follow feed: timeline first, search fallback, paging
+// ---------------------------------------------------------------------------
+{
+  const run = (timeline, search) => {
+    const calls = [];
+    const feed = createFollowFeed({
+      xProvider: {
+        userMedia: (input) => { calls.push(['timeline', input]); return timeline(input); },
+        searchVideos: (input) => { calls.push(['search', input]); return search(input); },
+      },
+    });
+    return { feed, calls };
+  };
+
+  {
+    const { feed, calls } = run(
+      async ({ cursor }) => ({
+        items: Array.from({ length: 10 }, (_, i) => rawItem(`1000${i}`)).reverse(),
+        cursor: cursor ? '' : 'T-CUR',
+      }),
+      async () => { throw new Error('search must not run'); },
+    );
+    const reply = await feed.fetchFollowFeed({ handles: ['alice'] });
+    check(calls.every(([kind]) => kind === 'timeline'), 'a working timeline excludes search');
+    check(reply.groups[0].items.length === 10, 'the timeline fills a full page');
+    check(reply.groups[0].cursor === 'T-CUR', 'the timeline cursor reaches the reply');
+  }
+
+  {
+    const { feed, calls } = run(
+      async () => { throw new Error('X refused'); },
+      async ({ cursor }) => ({
+        items: Array.from({ length: 10 }, (_, i) => rawItem(`2000${i}`)).reverse(),
+        cursor: cursor ? '' : 'S-CUR',
+      }),
+    );
+    const reply = await feed.fetchFollowFeed({ handles: ['alice'] });
+    check(calls[0][0] === 'timeline', 'the timeline is tried first');
+    check(calls.slice(1).every(([kind]) => kind === 'search'), 'search takes over after a refusal');
+    check(reply.groups[0].cursor === 'S-CUR', 'the fallback cursor reaches the reply');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RoomAgent over a fake polling socket
+// ---------------------------------------------------------------------------
+function fakeSocket() {
+  const sent = [];
+  return {
+    readyState: 0,
+    sent,
+    send(raw) {
+      const message = JSON.parse(raw);
+      if (message.type === 'agent:hello') return;
+      sent.push(message);
+    },
+    close() { this.readyState = 3; },
+    emit(envelope) {
+      this.onmessage?.({ data: JSON.stringify({ type: 'agent:msg', envelope }) });
+    },
+    open() {
+      this.readyState = 1;
+      this.onopen?.();
+    },
+  };
+}
+
+{
+  const roomId = 'ABC123';
+  const roomKey = generateRoomKey();
+  const peerCipher = await createCipher(roomKey, roomId);
+  const socket = fakeSocket();
+  const storage = createMemoryStorage();
+  const keyPair = await generateComputerKeyPair();
+
+  const provider = {
+    async fetchRelated() {
+      return {
+        items: [
+          rawItem('2120867174654918703'),
+          rawItem('2120867174654918711'),
+          rawItem('2120867174654918711'),
+          rawItem('2120867174654918755'),
+        ],
+        cursor: 'FEED-CURSOR',
+      };
+    },
+    async searchVideos() {
+      return { items: [rawItem('2120867174654918722', 'bob')], cursor: 'SEARCH-CURSOR' };
+    },
+    async userMedia() {
+      return { items: [rawItem('2120867174654918733', 'carol')], cursor: '' };
+    },
+    async fetchTweet() {
+      return rawItem('2120867174654918744', 'dave');
+    },
+  };
+
+  const agent = new RoomAgent({
+    serverUrl: 'http://127.0.0.1:9',
+    roomId,
+    roomToken: 'room-token-for-the-agent-123',
+    roomKey,
+  }, {
+    storage,
+    xProvider: provider,
+    computerPrivateKey: keyPair.privateKey,
+    createSocket: () => socket,
+    fetch: async () => { throw new Error('offline'); },
+  });
+
+  await agent.start();
+  socket.open();
+  await waitFor(() => agent.isConnected(), 'agent connects to the fake socket', 1_000);
+  check(agent.isConnected(), 'agent reports connected');
+
+  let clientSeq = 0;
+  const send = async (event) => {
+    clientSeq += 1;
+    socket.emit(await peerCipher.seal('web-client', clientSeq, event));
+  };
+  const replyFor = async (requestId) => {
+    let found = null;
+    await waitFor(() => {
+      for (const message of socket.sent) {
+        if (message.type !== 'agent:msg') continue;
+        found = message.envelope;
+        if (found) return true;
+      }
+      return false;
+    }, `reply for ${requestId}`, 2_000);
+    const event = await peerCipher.open(found);
+    socket.sent.length = 0;
+    return event;
+  };
+
+  await send({
+    type: 'feed:request',
+    requestId: 'feed-1',
+    seedId: '2120867174654918703',
+    seedHandle: 'alice',
+  });
+  const feedReply = await replyFor('feed-1');
+  check(feedReply.type === 'feed:items', 'feed request returns feed:items');
+  check(feedReply.items.length === 2, 'feed reply drops the seed and the duplicate');
+  check(feedReply.cursor === 'FEED-CURSOR', 'feed reply keeps the provider cursor');
+
+  await send({ type: 'search:request', requestId: 'search-1', query: 'cats' });
+  const searchReply = await replyFor('search-1');
+  check(searchReply.type === 'search:items', 'search request returns search:items');
+  check(searchReply.items.length === 1, 'search reply carries the video');
+
+  await send({ type: 'agent:fetch', requestId: 'fetch-1', tweetId: '2120867174654918744' });
+  const fetchReply = await replyFor('fetch-1');
+  check(fetchReply.type === 'item', 'agent:fetch falls back to the provider');
+  check(fetchReply.item.handle === 'dave', 'provider tweet is converted to a feed item');
+
+  const requestId = 'follow-1';
+  const replyKey = randomBytes(32);
+  const sealed = await sealFollowRequest(keyPair.publicKey, {
+    v: 1,
+    requestId,
+    handles: ['carol'],
+    cursor: '',
+    exclude: [],
+    limit: 10,
+    replyKey: b64urlEncode(replyKey),
+  }, requestId);
+  await send({ type: 'follow:request', requestId, sealed });
+  const followReply = await replyFor(requestId);
+  check(followReply.type === 'follow:items', 'follow request returns follow:items');
+  const opened = await openFollowReply(replyKey, requestId, followReply.sealed);
+  check(opened.groups[0].items.length === 1, 'the sealed follow reply opens to one video');
+
+  await send({
+    type: 'recommend:request',
+    requestId: 'recommend-1',
+    batchId: 'batch-1',
+    origin: 'manual',
+    sources: [{ kind: 'interest', queries: ['cats'], weight: 1 }],
+    shuffleSeed: 7,
+    expiresAt: Date.now() + 30_000,
+  });
+  const recommendReply = await replyFor('recommend-1');
+  check(recommendReply.type === 'recommend:items', 'recommend request returns recommend:items');
+
+  agent.stop('done');
+  check(!agent.isConnected(), 'stop closes the agent');
+}
+
+// ---------------------------------------------------------------------------
+// Syndication is injectable and offline-safe
+// ---------------------------------------------------------------------------
+{
+  let called = '';
+  try {
+    await resolveTweet('2120867174654918703', {
+      fetch: async (url) => {
+        called = url;
+        return { ok: false, status: 404 };
+      },
+    });
+  } catch (error) {
+    check(/HTTP 404/.test(error.message), 'syndication surfaces the injected fetch status');
+  }
+  check(called.includes('cdn.syndication.twimg.com'), 'syndication calls the public endpoint');
+}
+
+// ---------------------------------------------------------------------------
+// Whole room service against a local server: login -> key -> join -> leave
+// ---------------------------------------------------------------------------
+{
+  const ROOM_ID = 'ROOM01';
+  const roomKey = generateRoomKey();
+  const serverState = {
+    publicKey: null,
+    keyId: '',
+    wrapped: null,
+    joined: false,
+    left: 0,
+    logins: 0,
+    settings: normalizeAgentSettings(),
+    grant: 'agent-grant-token-1234567890',
+  };
+
+  const readBody = (request) => new Promise((resolve) => {
+    let body = '';
+    request.on('data', chunk => { body += chunk; });
+    request.on('end', () => {
+      try { resolve(JSON.parse(body || '{}')); } catch { resolve({}); }
+    });
+  });
+  const sendJson = (response, status, data) => {
+    response.writeHead(status, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(data));
+  };
+
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    const path = url.pathname;
+    if (path === '/api/auth/admin-login' && request.method === 'POST') {
+      const input = await readBody(request);
+      if (input.username !== 'admin' || input.password !== 'admin') return sendJson(response, 401, { error: 'bad_credentials' });
+      serverState.logins += 1;
+      return sendJson(response, 200, {
+        token: 'computer-token-1234567890',
+        user: { username: 'admin', isComputer: true },
+      });
+    }
+    if (path === '/api/computer/key' && request.method === 'POST') {
+      const input = await readBody(request);
+      serverState.publicKey = input.publicKey;
+      serverState.keyId = await computerKeyId(input.publicKey);
+      serverState.wrapped = await wrapRoomKey(input.publicKey, roomKey, ROOM_ID);
+      return sendJson(response, 200, { keyId: serverState.keyId, publicKey: input.publicKey });
+    }
+    if (path === '/api/computer/rooms' && request.method === 'GET') {
+      const rooms = serverState.keyId
+        ? [{
+          roomId: ROOM_ID,
+          mode: 'solo',
+          participants: 1,
+          agentConnected: serverState.joined,
+          wrappedKey: serverState.wrapped,
+        }]
+        : [];
+      return sendJson(response, 200, {
+        keyId: serverState.keyId,
+        settings: serverState.settings,
+        rooms,
+      });
+    }
+    if (path === '/api/computer/settings' && request.method === 'PUT') {
+      serverState.settings = normalizeAgentSettings(await readBody(request));
+      return sendJson(response, 200, { settings: serverState.settings });
+    }
+    if (path === `/api/rooms/${ROOM_ID}/computer-join` && request.method === 'POST') {
+      return sendJson(response, 200, { ok: true, token: serverState.grant, mode: 'solo' });
+    }
+    if (path === `/api/rooms/${ROOM_ID}/join` && request.method === 'POST') {
+      const input = await readBody(request);
+      if (input.roomToken !== serverState.grant) return sendJson(response, 403, { error: 'bad_token' });
+      serverState.joined = true;
+      return sendJson(response, 200, {
+        ok: true,
+        token: 'agent-session-token-123456',
+        serverTime: Date.now(),
+        participants: [{ clientId: 'web-client' }],
+        envelopes: [],
+      });
+    }
+    if (path === `/api/rooms/${ROOM_ID}/poll` && request.method === 'GET') {
+      return sendJson(response, 200, {
+        serverTime: Date.now(),
+        participants: [{ clientId: 'web-client' }],
+        envelopes: [],
+      });
+    }
+    if (path === `/api/rooms/${ROOM_ID}/messages` && request.method === 'POST') {
+      return sendJson(response, 200, { ok: true });
+    }
+    if (path === `/api/rooms/${ROOM_ID}/leave` && request.method === 'POST') {
+      serverState.left += 1;
+      return sendJson(response, 200, { ok: true });
+    }
+    return sendJson(response, 404, { error: 'not_found' });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const storage = createMemoryStorage();
+  const service = await startRoomService({
+    config: {
+      serverUrl: base,
+      account: { username: 'admin', password: 'admin' },
+      computerToken: '',
+    },
+    storage,
+    xProvider: { fetchRelated: async () => ({ items: [], cursor: '' }) },
+    pollMs: 100,
+    retryMs: 100,
+  });
+
+  await waitFor(() => serverState.keyId !== '', 'the daemon registers its public key');
+  check(service.keyId === serverState.keyId, 'the daemon registers the generated key');
+  check(serverState.logins === 1, 'the daemon logs in once with the computer account');
+
+  await waitFor(async () => (await service.controller.computerState()).online, 'the controller reports online');
+  await waitFor(async () => {
+    const state = await service.controller.computerState();
+    return state.rooms.length === 1 && state.rooms[0].connected;
+  }, 'the controller joins the room over HTTP');
+
+  const saved = await service.controller.saveComputerSettings({ exploreTopics: ['space'] });
+  check(saved.exploreTopics.join(',') === 'space', 'settings save returns the normalized value');
+  check(serverState.settings.exploreTopics.join(',') === 'space', 'settings save reaches the server');
+
+  await service.stop();
+  check(serverState.left >= 1, 'shutdown sends /leave for the joined room');
+
+  await new Promise(resolve => server.close(resolve));
+}
+
+console.log(`agent-core-check: ${passed} assertions passed`);

@@ -91,7 +91,7 @@ async function waitFor(check, message, timeoutMs = 6000, stepMs = 50) {
 try {
   const keyId = await startComputer({
     serverUrl: 'https://settings.test',
-    agentUrl: 'wss://settings.test/agent',
+    agentUrl: 'https://settings.test/api',
     computerToken: 'test-computer-token-123456',
   });
   assert.ok(keyId);

@@ -382,3 +382,14 @@ export async function fetchTweetFromTab({ tweetId }) {
   }
   return reply.tweet;
 }
+
+// The XProvider interface consumed by packages/agent-core, backed by the
+// logged-in x.com tab bridge above.
+export function createTabXProvider() {
+  return {
+    fetchRelated: input => fetchRelatedFromTab(input),
+    searchVideos: input => searchVideosFromTab(input),
+    userMedia: input => userMediaFromTab(input),
+    fetchTweet: input => fetchTweetFromTab(input),
+  };
+}
