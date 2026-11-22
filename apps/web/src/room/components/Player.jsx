@@ -4,7 +4,6 @@
 // can skip this subtree whenever none of the rendered values changed.
 
 import { memo, useEffect, useRef, useSyncExternalStore } from 'react';
-import { MAX_QUEUE_ITEMS, RECOMMEND_EXPLORE_NEXT_LIMIT } from '@wt/shared';
 import { START_GRACE_MS } from '../../playback-sync.js';
 import { eligiblePeers } from '../../room-sync.js';
 import { Icon } from '../../icons.jsx';
@@ -31,7 +30,8 @@ function Player({
   isFullscreen, theater, moreOpen, debugVisible, debugStore, qualityPref,
   localRate,
   favoriteActive, followAuthorActive, exploreNextBusy, agentConnected,
-  queueLength, queueCursor, syncLabel, syncTone, syncTitle,
+  queueLength, queueCursor, maxQueueItems, exploreNextLimit,
+  syncLabel, syncTone, syncTitle,
 }) {
   const positionMs = useSyncExternalStore(positionStore.subscribe, positionStore.get);
   const debugStats = useSyncExternalStore(debugStore.subscribe, debugStore.get);
@@ -437,11 +437,11 @@ function Player({
               type="button"
               className={`icon-button explore-next-button${exploreNextBusy ? ' active' : ''}`}
               onClick={() => api.current.requestExploreNext()}
-              disabled={!agentConnected || !currentItem || exploreNextBusy || queueLength >= MAX_QUEUE_ITEMS}
+              disabled={!agentConnected || !currentItem || exploreNextBusy || queueLength >= maxQueueItems}
               title={exploreNextBusy
                 ? '正在找探索内容…'
-                : `把 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索视频排到下一条，不打断当前播放`}
-              aria-label={`探索入列：把 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索视频排到下一条`}
+                : `把 ${exploreNextLimit} 条探索视频排到下一条，不打断当前播放`}
+              aria-label={`探索入列：把 ${exploreNextLimit} 条探索视频排到下一条`}
               aria-busy={exploreNextBusy}
             >
               <Icon name="sparkles" size={17} />

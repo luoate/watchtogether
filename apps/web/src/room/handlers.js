@@ -26,8 +26,8 @@ function handleItem(event, envelope, ctx) {
   // overwrite the dead ones already in the queue; mergeQueue would drop it.
   const mode = event.mode === 'append' ? 'append' : 'play';
   const items = event.mode === 'replace'
-    ? replaceQueueItems(queueRef.current, [item])
-    : mergeQueue(queueRef.current, [item]);
+    ? replaceQueueItems(queueRef.current, [item], ctx.maxQueueItems)
+    : mergeQueue(queueRef.current, [item], ctx.maxQueueItems);
   const index = items.findIndex(entry => entry.id === item.id);
   const shouldSelect = event.mode === 'replace' || mode === 'play' || queueCursorRef.current < 0;
   if (shouldSelect) {
@@ -55,8 +55,8 @@ function handleQueueAdd(event, envelope, ctx) {
   if (!incoming.length) return null;
   const afterItemId = typeof event.afterItemId === 'string' ? event.afterItemId : '';
   const items = afterItemId
-    ? insertQueue(queueRef.current, incoming, afterItemId).items
-    : mergeQueue(queueRef.current, incoming);
+    ? insertQueue(queueRef.current, incoming, afterItemId, ctx.maxQueueItems).items
+    : mergeQueue(queueRef.current, incoming, ctx.maxQueueItems);
   let index = queueCursorRef.current;
   if (index < 0) index = 0;
   if (typeof event.selectItemId === 'string') {
@@ -222,7 +222,7 @@ function handleSearchItems(event, envelope, ctx) {
     };
   }
   const currentId = currentItemRef.current?.id || '';
-  const result = insertNext(queueRef.current, incoming, currentId, ctx.queueCursorRef.current);
+  const result = insertNext(queueRef.current, incoming, currentId, ctx.queueCursorRef.current, ctx.maxQueueItems);
   const placed = result.placed;
   autoFeedSuppressedItemRef.current = '';
   const finalQuery = query;
@@ -392,6 +392,11 @@ export function dispatchRoomEvent(envelope, event, ctx) {
 
     case ctx.MSG.RECOMMEND_SETTINGS:
       ctx.handleRecommendSettingsEvent(event);
+      break;
+
+    // The room computer broadcasts the account's saved tunables. Pure state.
+    case ctx.MSG.AGENT_SETTINGS:
+      ctx.handleAgentSettingsEvent?.(event);
       break;
 
     // The always-online computer answers a follow refresh. The follows hook

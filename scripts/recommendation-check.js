@@ -75,6 +75,26 @@ assert(interest.queries.every(topic => topic.toLowerCase() !== 'cats' || topic =
 const explore = planA.find(source => source.kind === 'explore');
 assert(explore.queries.every(topic => !interest.queries.map(value => value.toLowerCase()).includes(topic.toLowerCase())));
 
+// The account's saved mixed weights replace the built-in 40:30:30 split; an
+// all-zero set falls back instead of starving the planner.
+const weighted = planRecommendationSources({
+  topics: ['cats'],
+  currentItem: { id: '123456', handle: 'seed_user' },
+  mode: 'mixed',
+  seed: 7,
+  weights: { interest: 60, related: 20, explore: 20 },
+});
+assert.deepEqual(weighted.map(source => [source.kind, source.weight]),
+  [['interest', 60], ['related', 20], ['explore', 20]]);
+const zeroWeights = planRecommendationSources({
+  topics: ['cats'],
+  currentItem: { id: '123456' },
+  mode: 'mixed',
+  seed: 7,
+  weights: { interest: 0, related: 0, explore: 0 },
+});
+assert.deepEqual(zeroWeights.map(source => source.weight), [40, 30, 30]);
+
 const cold = planRecommendationSources({ topics: [], currentItem: null, mode: 'mixed', seed: 3 });
 assert.deepEqual(cold.map(source => source.kind), ['explore']);
 assert.equal(cold[0].queries.length, 2);
@@ -129,6 +149,14 @@ assert.equal(selected.items.length, RECOMMEND_MANUAL_LIMIT);
 assert(selected.items.length <= RECOMMEND_MANUAL_LIMIT);
 assert.equal(new Set(selected.items.map(item => item.id)).size, selected.items.length);
 assert.equal(selected.items.filter(item => item.handle === 'same_author').length, RECOMMEND_MAX_PER_HANDLE);
+const wideCap = selectRecommendations([
+  { kind: 'interest', weight: 100, items: many('7', 8, 'one_author') },
+], { limit: 6, seed: 1, maxPerHandle: 5 });
+assert.equal(wideCap.items.length, 5);
+const narrowCap = selectRecommendations([
+  { kind: 'interest', weight: 100, items: many('8', 8, 'one_author') },
+], { limit: 6, seed: 1, maxPerHandle: 1 });
+assert.equal(narrowCap.items.length, 1);
 assert(selected.items.every(item => ['interest', 'related', 'explore'].includes(item.recommendSource.kind)));
 assert.equal(selected.items.filter(item => item.recommendSource.kind === 'interest').length <= 3, true);
 assert.equal(Object.values(selected.counts).reduce((sum, count) => sum + count, 0), selected.items.length);

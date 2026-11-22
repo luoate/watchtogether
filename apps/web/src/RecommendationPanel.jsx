@@ -18,6 +18,9 @@ function RecommendationPanelView({
   onToggleFollow,
 }) {
   const busy = state.status === 'loading';
+  const defaultMode = ['mixed', 'similar', 'explore'].includes(state.settings?.defaultRecommendMode)
+    ? state.settings.defaultRecommendMode
+    : 'mixed';
   const items = Array.isArray(state.items) ? state.items : [];
   const pending = items.filter(item => !queueIds.has(item.id));
   const failureNote = state.failures?.length
@@ -32,9 +35,9 @@ function RecommendationPanelView({
           <button
             type="button"
             className="text-button"
-            onClick={() => onRefresh('mixed')}
+            onClick={() => onRefresh(defaultMode)}
             disabled={!agentConnected || busy}
-            title="从兴趣、相似和探索里抽一批新的候选"
+            title="按账号默认偏好抽一批新的候选"
           >
             <Icon name="shuffle" size={13} />
             {busy ? '正在找' : '换一批'}

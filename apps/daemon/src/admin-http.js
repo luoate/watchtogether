@@ -183,7 +183,10 @@ export async function startAdminServer({
 
     if (req.method === 'GET' && pathName === '/api/settings') {
       if (!actions.getSettings) return sendJson(res, 501, { error: '设置接口不可用' });
-      return sendJson(res, 200, { settings: await actions.getSettings() });
+      const value = await actions.getSettings();
+      const settings = value?.settings || value || {};
+      const defaults = value?.defaults || (actions.getDefaults ? await actions.getDefaults() : null);
+      return sendJson(res, 200, { settings, defaults });
     }
 
     if (req.method === 'GET' && pathName === '/api/config') {
@@ -240,6 +243,13 @@ export async function startAdminServer({
       const body = await readJsonBody(req);
       if (!actions.saveSettings) return sendJson(res, 501, { error: '设置接口不可用' });
       const settings = await actions.saveSettings(body);
+      return sendJson(res, 200, { ok: true, settings });
+    }
+
+    if (req.method === 'POST' && pathName === '/api/settings/reset') {
+      const body = await readJsonBody(req);
+      if (!actions.resetSettings) return sendJson(res, 501, { error: '设置接口不可用' });
+      const settings = await actions.resetSettings({ keepTopics: body.keepTopics !== false });
       return sendJson(res, 200, { ok: true, settings });
     }
 

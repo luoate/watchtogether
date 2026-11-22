@@ -208,6 +208,12 @@ function fakeSocket() {
     return event;
   };
 
+  // The agent announces the account's tunables right after it connects; every
+  // room member applies that envelope before it asks for anything else.
+  const initialSettings = await replyFor('settings-0');
+  check(initialSettings.type === 'agent:settings', 'agent announces settings on connect');
+  check(Array.isArray(initialSettings.settings.exploreTopics), 'settings envelope carries the normalized shape');
+
   await send({
     type: 'feed:request',
     requestId: 'feed-1',

@@ -179,11 +179,15 @@ const admin = await startAdminServer({
     },
     getSettings() {
       calls.push(['get-settings']);
-      return settings;
+      return { settings, defaults: { ...settings, exploreTopics: [] } };
     },
     async saveSettings(input) {
       calls.push(['save-settings', input]);
       return { ...settings, ...input };
+    },
+    async resetSettings(input) {
+      calls.push(['reset-settings', input]);
+      return { ...settings, exploreTopics: input.keepTopics ? settings.exploreTopics : [] };
     },
     getConfig() {
       calls.push(['get-config']);
@@ -218,6 +222,9 @@ const port = admin.port;
   assert(page.body.includes('活跃房间'), 'the page shows the room section');
   assert(page.body.includes('btnReconnect') && page.body.includes('btnLogin'), 'the page has the control buttons');
   assert(page.body.includes('本机服务与 X 引擎配置') && page.body.includes('btnSaveConfig'), 'the page has the local config section');
+  assert(page.body.includes('推荐与房间策略设置') && page.body.includes('btnResetSettings'), 'the page has the account settings section');
+  assert(page.body.includes('data-setting="maxQueueItems"') && page.body.includes('data-setting="prefetchTargetSeconds"'), 'the settings form is built from the shared schema');
+  assert(page.body.includes('<summary>高级参数</summary>'), 'the advanced tunables live behind a disclosure');
   assert(!page.body.includes('auth_token='), 'the page embeds no cookie data');
 
   const state = await jsonRequest({ port, path: '/api/state' });
@@ -229,10 +236,19 @@ const port = admin.port;
 
   const getSettings = await jsonRequest({ port, path: '/api/settings' });
   assert(getSettings.json.settings.exploreTopics[0] === 'Cats', 'settings are readable');
+  assert(Array.isArray(getSettings.json.defaults.exploreTopics), 'settings defaults accompany the current values');
 
   const put = await jsonRequest({ port, path: '/api/settings', method: 'PUT', body: { exploreTopics: ['space'] } });
   assert(put.status === 200 && put.json.settings.exploreTopics[0] === 'space', 'settings are writable');
   assert(calls.some(([name]) => name === 'save-settings'), 'the save action is called');
+
+  const reset = await jsonRequest({ port, path: '/api/settings/reset', method: 'POST', body: {} });
+  assert(reset.status === 200 && reset.json.settings.exploreTopics[0] === 'Cats', 'reset keeps topics by default');
+  const resetCall = calls.filter(([name]) => name === 'reset-settings').at(-1);
+  assert(resetCall && resetCall[1].keepTopics === true, 'reset defaults keepTopics');
+
+  const resetAll = await jsonRequest({ port, path: '/api/settings/reset', method: 'POST', body: { keepTopics: false } });
+  assert(resetAll.status === 200 && resetAll.json.settings.exploreTopics.length === 0, 'reset can clear topics');
 
   const configView = await jsonRequest({ port, path: '/api/config' });
   assert(configView.status === 200 && configView.json.config.account.username === 'admin', 'the config endpoint returns the console view');

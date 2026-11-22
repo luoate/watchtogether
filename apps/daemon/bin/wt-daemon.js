@@ -859,8 +859,12 @@ async function commandStart(flags, runtime) {
         reason: result?.reason || result?.code || '',
       };
     },
-    getSettings: () => controller().computerSettings(),
+    getSettings: () => ({
+      settings: controller().computerSettings(),
+      defaults: controller().computerDefaults(),
+    }),
     saveSettings: input => controller().saveComputerSettings(input),
+    resetSettings: input => controller().resetComputerSettings(input || {}),
     getConfig: () => ({
       config: redactConfigForAdmin(runtime.config),
       defaults: redactConfigForAdmin(DEFAULT_CONFIG),

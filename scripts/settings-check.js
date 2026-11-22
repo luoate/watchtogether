@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { EXPLORE_TOPICS } from '../packages/shared/src/recommendation.js';
 import {
+  AGENT_SETTINGS_FIELDS,
+  DEFAULT_AGENT_SETTINGS,
   MAX_EXPLORE_TOPICS,
   MAX_TOPIC_LENGTH,
   normalizeAgentSettings,
   parseAgentTopics as parseTopics,
   parseStoredAgentSettings,
+  resetAgentSettings,
   serializeAgentSettings,
 } from '../packages/shared/src/agent-settings.js';
 import {
@@ -18,6 +21,12 @@ import {
 assert.deepEqual(parseTopics(' Cats, space\ncats，music； dogs '), ['Cats', 'space', 'music', 'dogs']);
 assert.deepEqual(parseTopics(['', '  ', null]), []);
 assert.equal(parseTopics('a'.repeat(100))[0].length, MAX_TOPIC_LENGTH);
+// The 4319 console renders straight from this schema, so every field needs a
+// human label and the advanced group must exist.
+assert(AGENT_SETTINGS_FIELDS.every(field => typeof field.label === 'string' && field.label.trim()));
+assert(AGENT_SETTINGS_FIELDS.some(field => field.advanced === true));
+assert(AGENT_SETTINGS_FIELDS.every(field => !field.advanced || field.advanced === true));
+assert.equal(new Set(AGENT_SETTINGS_FIELDS.map(field => field.path)).size, AGENT_SETTINGS_FIELDS.length);
 const manyTopics = parseTopics(Array.from({ length: MAX_EXPLORE_TOPICS + 5 }, (_, index) => `topic ${index}`));
 assert.equal(manyTopics.length, MAX_EXPLORE_TOPICS);
 assert.equal(manyTopics[0], 'topic 0');
@@ -40,24 +49,47 @@ assert.equal(off.autoOpenXTab, false);
 assert.deepEqual(effectiveExploreTopics(defaults), [...EXPLORE_TOPICS]);
 assert.deepEqual(effectiveExploreTopics(off), ['jazz']);
 
+// Every numeric tunable is clamped, and a mixed split of all zeros falls back
+// to the documented 40:30:30 instead of dividing by zero.
+const bounded = normalizeAgentSettings({
+  maxQueueItems: 999,
+  manualLimit: -3,
+  autoQueueThreshold: 99,
+  prefetchTargetSeconds: 31,
+  mixedInterestWeight: 0,
+  mixedRelatedWeight: 0,
+  mixedExploreWeight: 0,
+});
+assert.equal(bounded.maxQueueItems, 200);
+assert.equal(bounded.manualLimit, 1);
+assert.equal(bounded.autoQueueThreshold, 15);
+assert.equal(bounded.prefetchTargetSeconds, 30);
+assert.deepEqual(
+  [bounded.mixedInterestWeight, bounded.mixedRelatedWeight, bounded.mixedExploreWeight],
+  [40, 30, 30],
+);
+
+// Resetting restores every tunable but keeps the user's saved topics.
+const reset = resetAgentSettings({ exploreTopics: ' jazz, space ', maxQueueItems: 150, includeGifs: false });
+assert.deepEqual(reset.exploreTopics, ['jazz', 'space']);
+assert.equal(reset.maxQueueItems, DEFAULT_AGENT_SETTINGS.maxQueueItems);
+assert.equal(reset.includeGifs, true);
+assert.deepEqual(resetAgentSettings({ exploreTopics: ['jazz'] }, { keepTopics: false }).exploreTopics, []);
+
 // The same serialization is used by D1; malformed or legacy rows fall back to
 // defaults instead of breaking a computer endpoint.
 assert.deepEqual(parseStoredAgentSettings(''), defaults);
 assert.deepEqual(parseStoredAgentSettings('not json'), defaults);
 assert.deepEqual(parseStoredAgentSettings('{"exploreTopics":"jazz"}'), {
+  ...defaults,
   exploreTopics: ['jazz'],
-  relatedEnabled: true,
-  exploreEnabled: true,
-  autoOpenXTab: true,
 });
 assert.deepEqual(parseStoredAgentSettings(serializeAgentSettings(off)), off);
 assert.deepEqual(JSON.parse(serializeAgentSettings({
   exploreTopics: [' Cats ', 'cats', 'music'], relatedEnabled: 'yes',
 })), {
+  ...defaults,
   exploreTopics: ['Cats', 'music'],
-  relatedEnabled: true,
-  exploreEnabled: true,
-  autoOpenXTab: true,
 });
 
 // A pick is stable for one request seed, avoids the interest keywords used in

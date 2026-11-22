@@ -498,12 +498,12 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 
 ---
 
-### 10.4 跨端实时同步机制（推荐方案：复用房间加密 `agent:status`）
+### 10.4 跨端实时同步机制（推荐方案：房间加密的专用 `agent:settings` 消息）
 
-#### 1. 为什么走 `agent:status` 而不是改 Worker HTTP 接口？
+#### 1. 为什么走房间加密消息而不是改 Worker HTTP 接口？
 - `worker/index.js` 中 `/api/computer/settings` 严格限制了 `computer_only` 角色（网页端用户 Token 访问会返回 403）。
 - 房间内不仅有房主，还有一起看的成员与手机端，他们都需要遵循统一的队列上限（`maxQueueItems`）、预加载参数和推荐批次大小。
-- `RoomAgent` 本来就在进房握手、每次推荐/搜索完成以及状态变更时向房间发送 E2EE 加密的 `agent:status` 消息（`packages/agent-core/src/agent.js` `report()`）。
+- `RoomAgent` 本来就在进房握手时向房间发送 E2EE 加密消息（`packages/agent-core/src/agent.js` `report()`）。账号设置走专用类型 `agent:settings`（`MSG.AGENT_SETTINGS`），既不会污染 `agent:status` 的成员/机房状态语义，也能在连上房间的瞬间送达。
 
 #### 2. 同步数据流（4 秒内全端热生效）
 
@@ -521,10 +521,10 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
                 │
                 ▼
   遍历当前所有在线 RoomAgent → agent.onSettingsChanged(saved)
-  └── 发送加密消息 { type: 'agent:status', ..., settings: toClientAgentSettings(saved) }
+  └── 发送加密消息 { type: 'agent:settings', settings: toClientAgentSettings(saved) }
                 │
                 ▼
-  网页端 / 手机端收到 `agent:status`
+  网页端 / 手机端收到 `agent:settings`
   └── 更新房间内 `agentSettings` 状态（立即刷新推荐条数、补队阈值、队列上限、预加载秒数）
 ```
 
@@ -546,7 +546,7 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 | `PUT /api/config` | `Partial<DaemonConfig>` | `{ ok, config, hotApplied, restartRequired }` | 保存 `config.json`；能热更新的立即应用，需重启的在 `restartRequired` 数组返回字段名 |
 | `POST /api/config/reset` | `{}` | `{ ok, config, restartRequired }` | 将本机服务与 X 引擎参数恢复默认（**保留** `serverUrl`、`account`、`computerToken`、`proxy.url`） |
 | `GET /api/settings` | — | `{ settings, defaults }` | 获取当前账号的 `computer_settings` 及默认值对照 |
-| `PUT /api/settings` | `Partial<AgentSettings>` | `{ ok, settings }` | 保存到服务端并立即向所有活跃房间广播 `agent:status` |
+| `PUT /api/settings` | `Partial<AgentSettings>` | `{ ok, settings }` | 保存到服务端并立即向所有活跃房间广播 `agent:settings` |
 | `POST /api/settings/reset` | `{ keepTopics?: boolean }` | `{ ok, settings }` | 一键将所有推荐与队列参数恢复默认（默认保留已填的探索话题，也可勾选一并清空） |
 
 #### 2. 页面布局（`apps/daemon/src/admin-page.js`）
@@ -600,8 +600,8 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
    - 扩充 `scripts/daemon-admin-check.js` 覆盖本机配置读写、越界 clamp、敏感字段保护与热更新断言。
 2. **阶段 4.2：第二层账号推荐策略与全端联动（`shared` + `agent-core` + `web` + `daemon`）**
    - 扩展 `packages/shared/src/agent-settings.js`、`recommendation.js`、`follows.js`，让规划、筛选与去重函数支持接收动态 `settings`（缺省回退原常量）；
-   - 更新 `packages/agent-core/src/{agent,discovery,follow-feed,computer}.js`，消费动态设置并通过 `agent:status` 将 `toClientAgentSettings(settings)` 实时广播给房间；
-   - 更新 `apps/web/src/room/useRecommendation.js` 与 `App.jsx`，接收 `agent:status` 中的动态配置（更新手动/自动条数、补队阈值、队列上限、默认模式、预加载秒数）；
+   - 更新 `packages/agent-core/src/{agent,discovery,follow-feed,computer}.js`，消费动态设置并通过房间加密的 `agent:settings` 将 `toClientAgentSettings(settings)` 实时广播给房间；
+   - 更新 `apps/web/src/room/useRecommendation.js` 与 `App.jsx`，接收 `agent:settings` 中的动态配置（更新手动/自动条数、补队阈值、队列上限、默认模式、预加载秒数）；
    - 更新 `admin-page.js` 的「推荐与房间策略设置」卡片（常用 + 高级折叠 + 一键恢复默认）；
    - 执行 `npm run sync:shared`、`npm run build:web`、`npm run daemon:build` 更新扩展端、网页端构建产物与 `dist/daemon` 绿色包，并跑通全套 `*:check` 验收脚本。
 

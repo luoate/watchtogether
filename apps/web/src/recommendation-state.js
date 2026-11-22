@@ -10,6 +10,7 @@ import {
   addCooldown,
   buildSeenBloom,
   cooldownKeys,
+  normalizeAgentSettings,
   pruneCooldown,
   recommendationKeys,
 } from '@wt/shared';
@@ -35,6 +36,11 @@ export function createRecommendationState() {
     batchExpiresAt: 0,
     autoRefill: true,
     autoRefillVersion: null,
+    autoRefillTouched: false,
+    // The room's computer agent broadcasts the account's saved tunables; until
+    // then this is the shared default, so the UI always has a full shape.
+    settings: normalizeAgentSettings(),
+    settingsAt: 0,
     revision: 0,
   };
 }
@@ -148,6 +154,24 @@ export function acceptRecommendationSettings(state, event) {
     ...state,
     autoRefill: Boolean(event.autoRefill),
     autoRefillVersion: next,
+    autoRefillTouched: true,
+    revision: state.revision + 1,
+  };
+}
+
+// The computer agent's authoritative account settings. Messages arrive in
+// socket order; `at` is only used to ignore a stale replay.
+export function acceptAgentSettings(state, event) {
+  const at = Number(event?.at) || 0;
+  if (at && state.settingsAt && at < state.settingsAt) return state;
+  const settings = normalizeAgentSettings(event?.settings);
+  return {
+    ...state,
+    settings,
+    settingsAt: at || state.settingsAt,
+    // Until someone flips the in-room switch by hand, follow the account's
+    // "start with auto refill" default.
+    autoRefill: state.autoRefillTouched ? state.autoRefill : settings.autoRecommendDefault !== false,
     revision: state.revision + 1,
   };
 }

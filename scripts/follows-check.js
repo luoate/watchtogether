@@ -104,6 +104,15 @@ const now = 1_735_689_600_000;
   for (let index = 0; index < FOLLOWS_LIMIT; index += 1) full = toggleFollow(full, { handle: `u${index}` }).follows;
   const overflow = toggleFollow(full, { handle: 'extra' });
   assert(!overflow.changed && overflow.reason === 'full', 'the follow limit is enforced');
+
+  // The account's saved follows limit replaces the 50 default, bounded 10–200.
+  let small = [];
+  for (let index = 0; index < 10; index += 1) small = toggleFollow(small, { handle: `s${index}` }, 10).follows;
+  assert(small.length === 10, 'the saved follow limit is honoured');
+  assert(toggleFollow(small, { handle: 's10' }, 10).reason === 'full', 'the saved limit refuses one more');
+  assert(toggleFollow(small, { handle: 's10' }, 200).follows.length === 11, 'a wider saved limit accepts it');
+  assert(cleanFollows(Array.from({ length: 250 }, (_, index) => ({ handle: `c${index}` })), 10).length === 10,
+    'cleanFollows honours the saved limit');
 }
 
 // 4. Merge keeps local order and takes the newer progress from either device.

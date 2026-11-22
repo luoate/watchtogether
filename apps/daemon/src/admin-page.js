@@ -4,6 +4,51 @@
 // interpolated into HTML. It is deliberately plain: one file, no bundler, and
 // it never leaves the loopback interface.
 
+import { AGENT_SETTINGS_FIELDS } from '@wt/shared';
+
+const ENUM_LABELS = {
+  defaultRecommendMode: {
+    mixed: '混合（兴趣 + 相似 + 探索）',
+    similar: '相似为主',
+    explore: '探索为主',
+  },
+  searchProduct: { Top: '热门（Top）', Latest: '最新（Latest）' },
+};
+
+// The account's tunables are rendered from the shared schema, so the console
+// and the normalizer cannot drift apart. Labels live on the field definitions.
+function settingsFieldHtml(field) {
+  const path = field.path;
+  if (field.type === 'topics') {
+    return `<label class="field full"><span>${field.label}</span>
+      <textarea data-setting="${path}" data-type="topics" placeholder="Cats, space, music"></textarea>
+    </label>`;
+  }
+  if (field.type === 'boolean') {
+    return `<label class="field check"><input type="checkbox" data-setting="${path}" data-type="boolean"> <span>${field.label}</span></label>`;
+  }
+  if (field.type === 'enum') {
+    const labels = ENUM_LABELS[path] || {};
+    const options = field.options
+      .map((value) => `<option value="${value}">${labels[value] || value}</option>`)
+      .join('');
+    return `<label class="field"><span>${field.label}</span>
+      <select data-setting="${path}" data-type="enum">${options}</select>
+    </label>`;
+  }
+  return `<label class="field"><span>${field.label} <small>${field.min}–${field.max}</small></span>
+    <input type="number" min="${field.min}" max="${field.max}" step="${field.step || 1}"
+      data-setting="${path}" data-type="number">
+  </label>`;
+}
+
+function settingsGroupHtml(fields) {
+  return fields.map(settingsFieldHtml).join('\n');
+}
+
+const SETTINGS_COMMON_HTML = settingsGroupHtml(AGENT_SETTINGS_FIELDS.filter((field) => !field.advanced));
+const SETTINGS_ADVANCED_HTML = settingsGroupHtml(AGENT_SETTINGS_FIELDS.filter((field) => field.advanced));
+
 export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -74,6 +119,11 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   .field.full { grid-column: 1 / -1; }
   .field input, .field select { width: 100%; background: var(--bg); color: var(--ink);
     border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; font: inherit; }
+  .field textarea { margin-top: 0; min-height: 56px; }
+  .field small { font-weight: 400; opacity: .75; }
+  .field.check { flex-direction: row; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--ink); }
+  .field.check input { width: auto; }
   details { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 10px; }
   details summary { cursor: pointer; font-size: 12px; font-weight: 600; letter-spacing: .03em;
     color: var(--muted); }
@@ -132,13 +182,22 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     </table>
   </section>
 
-  <section>
-    <h2>推荐设置</h2>
-    <label>探索话题（逗号分隔）</label>
-    <input id="topics" type="text" placeholder="Cats, space, music">
-    <label><input id="relatedEnabled" type="checkbox"> 相似推荐</label>
-    <label><input id="exploreEnabled" type="checkbox"> 探索推荐</label>
-    <div class="row"><button id="btnSaveSettings" class="primary">保存设置</button></div>
+  <section class="wide" id="settingsSection">
+    <h2>推荐与房间策略设置</h2>
+    <p class="hint">这些设置属于账号，保存后同步到所有房间：在线房间立即生效，其他设备下次进入房间时生效。</p>
+    <div class="grid">
+${SETTINGS_COMMON_HTML}
+    </div>
+    <details>
+      <summary>高级参数</summary>
+      <div class="grid">
+${SETTINGS_ADVANCED_HTML}
+      </div>
+    </details>
+    <div class="row">
+      <button id="btnSaveSettings" class="primary">保存设置</button>
+      <button id="btnResetSettings">恢复默认（保留话题）</button>
+    </div>
     <div id="settingsMsg" class="msg"></div>
   </section>
 
@@ -308,13 +367,39 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     try { render(await api('/api/state')); }
     catch (error) { $('dot').className = 'dot off'; text('chip', '本页面已断开'); }
   }
+  function settingsInputs() { return document.querySelectorAll('[data-setting]'); }
+  function fillSettings(settings) {
+    var values = settings || {};
+    Array.prototype.forEach.call(settingsInputs(), function (el) {
+      var path = el.getAttribute('data-setting');
+      var type = el.getAttribute('data-type');
+      var value = values[path];
+      if (type === 'boolean') el.checked = value === true;
+      else if (type === 'topics') el.value = (Array.isArray(value) ? value : []).join(', ');
+      else el.value = value === undefined || value === null ? '' : String(value);
+    });
+  }
+  function collectSettings() {
+    var payload = {};
+    Array.prototype.forEach.call(settingsInputs(), function (el) {
+      var path = el.getAttribute('data-setting');
+      var type = el.getAttribute('data-type');
+      if (type === 'boolean') payload[path] = el.checked;
+      else if (type === 'topics') {
+        payload[path] = el.value.split(/[,，;；\\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+      } else if (type === 'number') {
+        var number = Number(el.value);
+        if (el.value !== '' && isFinite(number)) payload[path] = number;
+      } else {
+        payload[path] = el.value;
+      }
+    });
+    return payload;
+  }
   async function loadSettings() {
     try {
       var data = await api('/api/settings');
-      var settings = data.settings || {};
-      $('topics').value = (settings.exploreTopics || []).join(', ');
-      $('relatedEnabled').checked = settings.relatedEnabled !== false;
-      $('exploreEnabled').checked = settings.exploreEnabled !== false;
+      fillSettings(data.settings || {});
     } catch (error) { say('settingsMsg', '读取设置失败：' + error.message, 'err'); }
   }
   var CONFIG_LABELS = {
@@ -459,14 +544,20 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   };
   $('btnSaveSettings').onclick = function () {
     run(this, 'settingsMsg', async function () {
-      var payload = {
-        exploreTopics: $('topics').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),
-        relatedEnabled: $('relatedEnabled').checked,
-        exploreEnabled: $('exploreEnabled').checked
-      };
-      var data = await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
-      say('settingsMsg', '已保存', 'ok');
+      say('settingsMsg', '正在保存…');
+      var data = await api('/api/settings', { method: 'PUT', body: JSON.stringify(collectSettings()) });
+      fillSettings(data.settings || {});
+      say('settingsMsg', '已保存，在线房间已同步', 'ok');
     }).catch(function (error) { say('settingsMsg', '保存失败：' + error.message, 'err'); });
+  };
+  $('btnResetSettings').onclick = function () {
+    if (!window.confirm('把所有推荐与房间参数恢复默认（保留探索话题），继续？')) return;
+    run(this, 'settingsMsg', async function () {
+      say('settingsMsg', '正在恢复…');
+      var data = await api('/api/settings/reset', { method: 'POST', body: JSON.stringify({ keepTopics: true }) });
+      fillSettings(data.settings || {});
+      say('settingsMsg', '已恢复默认，在线房间已同步', 'ok');
+    }).catch(function (error) { say('settingsMsg', '恢复失败：' + error.message, 'err'); });
   };
   $('btnLogs').onclick = loadLogs;
   refresh();

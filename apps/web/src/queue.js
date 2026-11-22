@@ -27,14 +27,19 @@ export function moveToFront(items, itemId) {
 // Only one participant refills the shared queue. Include the current item and
 // tail in the key so a failed/empty batch can be tried again on the next video,
 // while renders and playback position updates cannot repeat the same request.
-export function autoFeedKey(items, index, participants, clientId) {
-  if (!items[index] || index < 0 || items.length - index > 3 || items.length >= MAX_QUEUE_ITEMS) return '';
+// `threshold` is the remaining-item count that still triggers a refill; it is
+// the account's saved autoQueueThreshold (default 2, matching the old `> 3`
+// length check).
+export function autoFeedKey(items, index, participants, clientId, { threshold = 2, maxItems = MAX_QUEUE_ITEMS } = {}) {
+  const remainingAfter = items.length - index - 1;
+  if (!items[index] || index < 0 || remainingAfter > threshold || items.length >= maxItems) return '';
   const leader = participants.map(person => person.clientId).filter(Boolean).sort()[0];
   if (!leader || leader !== clientId) return '';
   return `${items[index].id}:${items.at(-1).id}:${items.length}`;
 }
 
-export function insertQueue(current, incoming, afterId) {
+export function insertQueue(current, incoming, afterId, maxItems = MAX_QUEUE_ITEMS) {
+  const cap = Math.min(200, Math.max(20, Math.floor(Number(maxItems) || MAX_QUEUE_ITEMS)));
   const seen = new Set(current.map((item) => item.id));
   const fresh = [];
   for (const item of incoming) {
@@ -43,7 +48,7 @@ export function insertQueue(current, incoming, afterId) {
     fresh.push(item);
   }
   if (!fresh.length) return { items: current, added: 0, firstIndex: -1, accepted: [] };
-  const room = Math.max(0, MAX_QUEUE_ITEMS - current.length);
+  const room = Math.max(0, cap - current.length);
   const accepted = fresh.slice(0, room);
   if (!accepted.length) return { items: current, added: 0, firstIndex: -1, accepted: [] };
   const found = afterId ? current.findIndex((item) => item.id === afterId) : -1;
@@ -56,7 +61,8 @@ export function insertQueue(current, incoming, afterId) {
 // queue. Keep the current item in place and never exceed the queue limit.
 // Played entries (before the cursor) are left where they are: pulling one back
 // would reorder history and move the current item under the cursor.
-export function insertNext(current, incoming, currentId, cursor = -1) {
+export function insertNext(current, incoming, currentId, cursor = -1, maxItems = MAX_QUEUE_ITEMS) {
+  const cap = Math.min(200, Math.max(20, Math.floor(Number(maxItems) || MAX_QUEUE_ITEMS)));
   const existing = new Map(current.map(item => [item.id, item]));
   const seen = new Set([currentId]);
   const selected = [];
@@ -67,7 +73,7 @@ export function insertNext(current, incoming, currentId, cursor = -1) {
     const at = current.findIndex(entry => entry.id === item.id);
     if (at >= 0 && cursor >= 0 && at < cursor) continue;
     if (!existing.has(item.id)) {
-      if (current.length + added >= MAX_QUEUE_ITEMS) continue;
+      if (current.length + added >= cap) continue;
       added++;
     }
     selected.push(existing.get(item.id) || item);

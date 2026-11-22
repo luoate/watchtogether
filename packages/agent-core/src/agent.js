@@ -4,10 +4,6 @@
 import {
   BloomFilter,
   PollingAgent,
-  RECOMMEND_AUTO_LIMIT,
-  RECOMMEND_BATCH_TTL_MS,
-  RECOMMEND_INITIAL_LIMIT,
-  RECOMMEND_MANUAL_LIMIT,
   RECOMMEND_MAX_SOURCES,
   RECOMMEND_REQUEST_TTL_MS,
   cleanFollowRequest,
@@ -18,6 +14,7 @@ import {
   recommendationSeed,
   sealFollowReply,
   selectRecommendations,
+  toClientAgentSettings,
 } from '@wt/shared';
 import { discover, mulberry32 } from './discovery.js';
 import { createFollowFeed } from './follow-feed.js';
@@ -71,9 +68,22 @@ export function validateConfig(input) {
   };
 }
 
-export function toFeedItem(raw) {
+// Turn one raw tweet into the shared feed shape. `filters` comes from the
+// account's saved settings and is applied only to discovery/recommendation
+// results — a link the viewer pasted by hand is always resolved.
+export function toFeedItem(raw, filters = {}) {
   const id = String(raw?.id || '');
   if (!/^\d{5,25}$/.test(id)) return null;
+
+  const durationMs = Number(raw?.video?.durationMs) || 0;
+  if (filters.filterSensitive === true && raw?.sensitive === true) return null;
+  if (filters.includeGifs === false && raw?.video?.isGif === true) return null;
+  const minMs = Math.max(0, Number(filters.minDurationSeconds) || 0) * 1000;
+  const maxMs = Math.max(0, Number(filters.maxDurationSeconds) || 0) * 1000;
+  // Items with no duration metadata are kept: guessing would silently drop
+  // every result from a provider that stopped reporting it.
+  if (durationMs && minMs && durationMs < minMs) return null;
+  if (durationMs && maxMs && durationMs > maxMs) return null;
 
   const seen = new Set();
   const variants = (Array.isArray(raw?.video?.variants) ? raw.video.variants : [])
@@ -101,6 +111,31 @@ export function toFeedItem(raw) {
     poster: poster.startsWith('https://pbs.twimg.com/') ? poster : '',
     variants,
   };
+}
+
+// Settings → the bits each discovery path needs. Every value is re-bounded here
+// so a malformed stored row can never widen upstream traffic.
+function contentFilters(settings) {
+  return {
+    filterSensitive: settings?.filterSensitive === true,
+    includeGifs: settings?.includeGifs !== false,
+    minDurationSeconds: Math.max(0, Number(settings?.minDurationSeconds) || 0),
+    maxDurationSeconds: Math.max(0, Number(settings?.maxDurationSeconds) || 0),
+  };
+}
+
+function discoveryOptions(settings) {
+  return {
+    limit: Math.min(24, Math.max(4, Math.floor(Number(settings?.discoveryPageLimit) || 12))),
+    maxPages: Math.min(4, Math.max(1, Math.floor(Number(settings?.discoveryMaxPages) || 2))),
+    historyLimit: Math.min(5000, Math.max(300, Math.floor(Number(settings?.roomHistoryLimit) || 1500))),
+  };
+}
+
+function initialLimitFor(settings) {
+  const topics = Math.min(6, Math.max(1, Math.floor(Number(settings?.initialTopics) || 3)));
+  const perTopic = Math.min(6, Math.max(1, Math.floor(Number(settings?.initialPerTopic) || 3)));
+  return topics * perTopic;
 }
 
 export class RoomAgent {
@@ -191,6 +226,24 @@ export class RoomAgent {
     }
   }
 
+  // Publish the account's tunables to every member of this room. The payload is
+  // identical to the computer's local copy, so the console's card and in-room
+  // behavior can never disagree.
+  async sendSettings(settings = null) {
+    if (!this.ws || this.ws.readyState !== OPEN || !this.cipher) return;
+    const value = toClientAgentSettings(settings || await this.settings.load());
+    await this.reply({ type: 'agent:settings', settings: value, at: this.now() });
+  }
+
+  async onSettingsChanged(settings) {
+    try {
+      await this.sendSettings(settings);
+    } catch {
+      // The next connect re-sends; a settings broadcast is not worth
+      // interrupting a working room.
+    }
+  }
+
   clearReconnect() {
     if (this.reconnectTimer) {
       this.timers.clearTimeout(this.reconnectTimer);
@@ -275,6 +328,9 @@ export class RoomAgent {
         roomToken: this.cfg.roomToken,
       }));
       this.report({ connected: true, roomId: this.cfg.roomId, code: 0, reason: '', at: this.now() });
+      // Every new connection gets the current settings so a member who joined
+      // after the last save still sees the room's real limits.
+      this.sendSettings().catch(() => {});
     };
 
     socket.onmessage = (event) => {
@@ -375,7 +431,7 @@ export class RoomAgent {
     });
   }
 
-  async discoverForRoom(event, stream, fetchPage, seedId = '') {
+  async discoverForRoom(event, stream, fetchPage, seedId = '', { convert = toFeedItem, discovery = {} } = {}) {
     // Only the cursor is remembered between requests. The videos themselves
     // are filtered by the web client's watched list and its current queue, so
     // an item that was returned but never played can be offered again once it
@@ -398,12 +454,13 @@ export class RoomAgent {
     const explicitCursor = typeof event.cursor === 'string' ? event.cursor.slice(0, 4000) : '';
     const result = await discover({
       fetchPage,
-      convert: toFeedItem,
+      convert,
       excludeIds,
       excludeFilters,
       seedId,
       cursor: explicitCursor || state.cursors?.[stream] || '',
       random,
+      ...discovery,
     });
     // Feed and search may finish out of order. Re-read before writing so the
     // request that finishes second keeps the other stream's cursor.
@@ -480,7 +537,8 @@ export class RoomAgent {
       await this.replyError(requestId, 'invalid seed id');
       return;
     }
-    if (!(await this.settings.load()).relatedEnabled) {
+    const settings = await this.settings.load();
+    if (!settings.relatedEnabled) {
       await this.replyError(requestId, '电脑端设置已关闭相似推荐');
       return;
     }
@@ -498,7 +556,10 @@ export class RoomAgent {
 
     try {
       const result = await this.discoverForRoom(event, `feed:${seedId}`,
-        cursor => provider.fetchRelated({ seedId, seedHandle, cursor }), seedId);
+        cursor => provider.fetchRelated({ seedId, seedHandle, cursor }), seedId, {
+          convert: raw => toFeedItem(raw, contentFilters(settings)),
+          discovery: discoveryOptions(settings),
+        });
       const items = result.items;
 
       await this.reply({
@@ -556,8 +617,13 @@ export class RoomAgent {
     const autoPlay = Boolean(event.autoPlay);
 
     try {
+      const settings = await this.settings.load();
       const result = await this.discoverForRoom(event, `search:${query.toLowerCase()}`,
-        cursor => provider.searchVideos({ query, cursor }));
+        cursor => provider.searchVideos({ query, cursor, product: settings.searchProduct }),
+        '', {
+          convert: raw => toFeedItem(raw, contentFilters(settings)),
+          discovery: discoveryOptions(settings),
+        });
       const items = result.items;
 
       await this.reply({
@@ -620,11 +686,16 @@ export class RoomAgent {
 
     try {
       if (!this.followFeed) this.followFeed = createFollowFeed({ xProvider: this.requireProvider(), now: this.now });
+      // The computer's saved follow paging is authoritative; the phone only
+      // supplies the handles, cursor and exclusion list.
+      const followSettings = await this.settings.load();
+      const pageSize = Math.min(25, Math.max(3, Math.floor(Number(followSettings.followPageSize) || 10)));
       const result = await this.followFeed.fetchFollowFeed({
         handles: request.handles,
         cursor: request.cursor,
         exclude: request.exclude,
-        limit: request.limit,
+        limit: pageSize,
+        maxPages: followSettings.followMaxPages,
       });
       const payload = {
         v: 1,
@@ -697,15 +768,16 @@ export class RoomAgent {
           seedHandle: String(source.seedHandle || ''),
           cursor,
         })
-        : cursor => provider.searchVideos({ query, cursor });
+        : cursor => provider.searchVideos({ query, cursor, product: context.settings?.searchProduct || 'Top' });
       const result = await discover({
         fetchPage,
-        convert: toFeedItem,
+        convert: raw => toFeedItem(raw, contentFilters(context.settings)),
         excludeIds: context.excludeIds,
         excludeFilters: context.excludeFilters,
         seedId: kind === 'related' ? String(source.seedId) : '',
         cursor: '',
         random,
+        ...discoveryOptions(context.settings),
       });
       rawCount += result.rawCount;
       for (const item of result.items) context.excludeIds.push(item.id);
@@ -742,15 +814,20 @@ export class RoomAgent {
     // manual, so both of those keep their previous limits.
     const origin = event.origin === 'auto'
       ? 'auto'
-      : event.origin === 'initial' ? 'initial' : 'manual';
-    const requestedLimit = Number(event.limit);
-    const limit = origin === 'auto'
-      ? RECOMMEND_AUTO_LIMIT
-      : Math.min(
-        origin === 'initial' ? RECOMMEND_INITIAL_LIMIT : RECOMMEND_MANUAL_LIMIT,
-        Math.max(1, Math.floor(requestedLimit)
-          || (origin === 'initial' ? RECOMMEND_INITIAL_LIMIT : RECOMMEND_MANUAL_LIMIT)),
-      );
+      : event.origin === 'initial' ? 'initial'
+        : event.origin === 'quick' ? 'quick' : 'manual';
+    // The account's saved batch sizes are authoritative. A request may ask for
+    // less (an old page sends its own constant) but never for more.
+    const settings = await this.settings.load();
+    const cap = origin === 'auto'
+      ? settings.autoLimit
+      : origin === 'initial'
+        ? initialLimitFor(settings)
+        : origin === 'quick' ? settings.exploreNextLimit : settings.manualLimit;
+    const requestedLimit = origin === 'auto'
+      ? cap
+      : Math.floor(Number(event.limit)) || cap;
+    const limit = Math.max(1, Math.min(cap, requestedLimit));
     const deadline = Math.min(
       expiresAt || now + RECOMMEND_REQUEST_TTL_MS,
       now + RECOMMEND_REQUEST_TTL_MS,
@@ -771,7 +848,6 @@ export class RoomAgent {
       if (cooldown) excludeFilters.push(cooldown);
     }
 
-    const settings = await this.settings.load();
     const requestedSources = (Array.isArray(event.sources) ? event.sources : [])
       .filter(source => source && ['interest', 'related', 'explore'].includes(source.kind))
       .slice(0, RECOMMEND_MAX_SOURCES);
@@ -804,6 +880,7 @@ export class RoomAgent {
           weight,
           excludeIds,
           excludeFilters,
+          settings,
         });
         pools.push(...result.pools);
         rawCount += result.rawCount;
@@ -812,7 +889,11 @@ export class RoomAgent {
       }
     }
 
-    const selected = selectRecommendations(pools, { limit, seed: shuffleSeed });
+    const selected = selectRecommendations(pools, {
+      limit,
+      seed: shuffleSeed,
+      maxPerHandle: settings.maxPerHandle,
+    });
     const requester = /^[A-Za-z0-9_-]{3,64}$/.test(String(event.requester || ''))
       ? String(event.requester)
       : '';
@@ -821,9 +902,10 @@ export class RoomAgent {
       && event.version.actor.length <= 160
       ? { counter: event.version.counter, actor: event.version.actor }
       : undefined;
+    const batchTtlMs = Math.min(60, Math.max(3, Number(settings.batchTtlMinutes) || 10)) * 60_000;
     const batchExpiresAt = Math.min(
-      Number(event.batchExpiresAt) || now + RECOMMEND_BATCH_TTL_MS,
-      now + RECOMMEND_BATCH_TTL_MS,
+      Number(event.batchExpiresAt) || now + batchTtlMs,
+      now + batchTtlMs,
     );
 
     await this.reply({

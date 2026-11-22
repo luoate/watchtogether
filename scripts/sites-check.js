@@ -4,7 +4,7 @@ import worker from '../worker/index.js';
 import { localD1 } from './local-d1.js';
 import { serveWorker } from './dev-sites.js';
 import { pollingRoom, PollingAgent } from '../packages/shared/src/polling.js';
-import { generateComputerKeyPair, generateRoomKey, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
+import { generateComputerKeyPair, generateRoomKey, normalizeAgentSettings, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
 
 const db = localD1();
 const server = serveWorker(worker, db, 0);
@@ -172,12 +172,7 @@ try {
 
   // Settings live on the computer account in D1, so a second paired endpoint
   // reads exactly what the first one saved.
-  const defaultSettings = {
-    exploreTopics: [],
-    relatedEnabled: true,
-    exploreEnabled: true,
-    autoOpenXTab: true,
-  };
+  const defaultSettings = normalizeAgentSettings({});
   assert.equal((await request('/api/computer/settings', null, owner.token)).status, 403);
   assert.equal((await request('/api/computer/settings', defaultSettings, owner.token, 'PUT')).status, 403);
   const initialSettings = await request('/api/computer/settings', null, computer.token);
@@ -190,12 +185,12 @@ try {
     autoOpenXTab: false,
   }, computer.token, 'PUT');
   assert.equal(savedSettings.status, 200);
-  assert.deepEqual(savedSettings.data.settings, {
+  assert.deepEqual(savedSettings.data.settings, normalizeAgentSettings({
     exploreTopics: ['Cats', 'space', 'music'],
     relatedEnabled: false,
     exploreEnabled: true,
     autoOpenXTab: false,
-  });
+  }));
   assert.deepEqual((await request('/api/computer/settings', null, computer.token)).data.settings,
     savedSettings.data.settings);
   assert.deepEqual((await request('/api/computer/settings', null, legacyComputerToken)).data.settings,

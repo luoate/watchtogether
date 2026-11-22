@@ -34,6 +34,21 @@ export const EXPLORE_TOPICS = Object.freeze([
 
 const SOURCE_ORDER = ['interest', 'related', 'explore'];
 const MODES = ['mixed', 'similar', 'explore'];
+const DEFAULT_MIXED_WEIGHTS = Object.freeze({ interest: 40, related: 30, explore: 30 });
+
+// Mixed weights are user-editable. Anything non-numeric or fully zero falls
+// back to the documented default, and each side is bounded to 0–100 so a bad
+// saved row cannot dominate the split indefinitely.
+function normaliseMixedWeights(weights) {
+  if (!weights || typeof weights !== 'object') return { ...DEFAULT_MIXED_WEIGHTS };
+  const bound = key => {
+    const value = Number(weights[key]);
+    return Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : DEFAULT_MIXED_WEIGHTS[key];
+  };
+  const next = { interest: bound('interest'), related: bound('related'), explore: bound('explore') };
+  if (!next.interest && !next.related && !next.explore) return { ...DEFAULT_MIXED_WEIGHTS };
+  return next;
+}
 
 function sourceRank(kind) {
   const index = SOURCE_ORDER.indexOf(kind);
@@ -116,7 +131,8 @@ function largestRemainder(weights, total = 100) {
 // Pick the sources for one recommendation request. The weights are soft
 // preferences: sources that are missing (no topics, no current video) give
 // their share to the remaining ones instead of asking X for an empty query.
-export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0 } = {}) {
+// `weights` overrides the mixed-mode split from the account's saved settings.
+export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null } = {}) {
   const chosenMode = MODES.includes(mode) ? mode : 'mixed';
   const random = recommendationRandom(seed);
   const savedTopics = recommendationShuffle(cleanRecommendationTopics(topics), random);
@@ -136,15 +152,15 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
     ? { interest: 25, related: 55, explore: 20 }
     : chosenMode === 'explore'
       ? { interest: 20, related: 20, explore: 60 }
-      : { interest: 40, related: 30, explore: 30 };
+      : normaliseMixedWeights(weights);
 
   const available = [];
   if (interestTopics.length) available.push({ kind: 'interest', queries: interestTopics, weight: base.interest });
   if (related) available.push({ ...related, weight: base.related });
   available.push({ kind: 'explore', queries: exploreTopics, weight: base.explore });
-  const weights = largestRemainder(available.map(source => source.weight), 100);
+  const shares = largestRemainder(available.map(source => source.weight), 100);
   return available
-    .map((source, index) => ({ ...source, weight: weights[index] }))
+    .map((source, index) => ({ ...source, weight: shares[index] }))
     .slice(0, RECOMMEND_MAX_SOURCES);
 }
 
@@ -173,7 +189,7 @@ export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_IN
 function normaliseLimit(limit) {
   const value = Math.floor(Number(limit) || 0);
   if (!value) return RECOMMEND_MANUAL_LIMIT;
-  return Math.min(12, Math.max(1, value));
+  return Math.min(20, Math.max(1, value));
 }
 
 function cleanPool(pool, index, seed) {
@@ -202,10 +218,11 @@ function cleanPool(pool, index, seed) {
 // Turn per-source result pools into one batch. Quotas follow the source
 // weights (largest remainder), then bounded refill fills the batch from
 // whatever is still available. IDs and media variants are deduplicated, the
-// same author is capped at two items, and no single known topic may take more
-// than half of the batch.
-export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, seed = 0 } = {}) {
+// same author is capped at `maxPerHandle` items, and no single known topic may
+// take more than half of the batch.
+export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, seed = 0, maxPerHandle = RECOMMEND_MAX_PER_HANDLE } = {}) {
   const max = normaliseLimit(limit);
+  const handleCap = Math.min(10, Math.max(1, Math.floor(Number(maxPerHandle) || RECOMMEND_MAX_PER_HANDLE)));
   const cleaned = (Array.isArray(pools) ? pools : [])
     .map((pool, index) => cleanPool(pool, index, seed))
     .filter(Boolean);
@@ -231,7 +248,7 @@ export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, s
       if (keys.some(key => usedKeys.has(key))) continue;
       if (pool.kind !== 'related' && (kindCounts.get(pool.kind) || 0) >= kindCap) return false;
       const handle = String(item.handle || '').toLowerCase();
-      if (handle && (handleCounts.get(handle) || 0) >= RECOMMEND_MAX_PER_HANDLE) continue;
+      if (handle && (handleCounts.get(handle) || 0) >= handleCap) continue;
       pool.items.splice(index, 1);
       for (const key of keys) usedKeys.add(key);
       if (handle) handleCounts.set(handle, (handleCounts.get(handle) || 0) + 1);

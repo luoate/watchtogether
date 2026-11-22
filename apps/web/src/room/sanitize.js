@@ -96,13 +96,14 @@ export function extractTweetIds(text) {
  *
  *  This is a simple append, unlike insertQueue which positions by afterId.
  *  Used by MSG.ITEM and MSG.AGENT_ERROR handlers where position is fixed. */
-export function mergeQueue(current, incoming) {
+export function mergeQueue(current, incoming, maxItems = MAX_QUEUE_ITEMS) {
   const seen = new Set(current.map((item) => item.id));
+  const cap = Math.min(200, Math.max(20, Math.floor(Number(maxItems) || MAX_QUEUE_ITEMS)));
   const next = [...current];
   for (const item of incoming) {
     if (!item || seen.has(item.id)) continue;
     seen.add(item.id);
-    if (next.length >= MAX_QUEUE_ITEMS) break;
+    if (next.length >= cap) break;
     next.push(item);
   }
   return next;
@@ -111,7 +112,8 @@ export function mergeQueue(current, incoming) {
 /** Replace entries by ID instead of dropping the incoming copy — a re-resolved
  *  item carries fresh CDN URLs that must win over the dead ones already in the
  *  queue. Order and selection index are preserved; unknown items append. */
-export function replaceQueueItems(current, incoming) {
+export function replaceQueueItems(current, incoming, maxItems = MAX_QUEUE_ITEMS) {
+  const cap = Math.min(200, Math.max(20, Math.floor(Number(maxItems) || MAX_QUEUE_ITEMS)));
   const byId = new Map();
   for (const raw of Array.isArray(incoming) ? incoming : []) {
     const item = sanitizeItem(raw);
@@ -127,7 +129,7 @@ export function replaceQueueItems(current, incoming) {
   });
   if (byId.size) {
     appended = [...byId.values()];
-    if (next.length + appended.length > MAX_QUEUE_ITEMS) appended = [];
+    if (next.length + appended.length > cap) appended = [];
     else next.push(...appended);
   }
   return next;

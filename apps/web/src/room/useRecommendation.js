@@ -5,13 +5,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
-  MAX_QUEUE_ITEMS,
   MSG,
-  RECOMMEND_AUTO_LIMIT,
-  RECOMMEND_BATCH_TTL_MS,
-  RECOMMEND_EXPLORE_NEXT_LIMIT,
-  RECOMMEND_INITIAL_LIMIT,
-  RECOMMEND_MANUAL_LIMIT,
   RECOMMEND_REQUEST_TTL_MS,
   planInitialSources,
   planRecommendationSources,
@@ -25,6 +19,7 @@ import { insertQueue } from '../queue.js';
 import { sanitizeItem, sanitizeRecommendationItems } from './sanitize.js';
 import { createIntentClock } from '../room-sync.js';
 import {
+  acceptAgentSettings,
   acceptRecommendationAction,
   acceptRecommendationRequest,
   acceptRecommendationResult,
@@ -67,6 +62,12 @@ export function useRecommendation(deps) {
   const recommendClockRef = useRef(null);
 
   const [exploreNextBusy, setExploreNextBusy] = useState(false);
+
+  // The room's live tunables (from the computer's agent:settings broadcast).
+  // Read at call time so every request and queue check sees the latest values.
+  function roomSettings() {
+    return recommendationRef.current.settings;
+  }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -225,11 +226,17 @@ export function useRecommendation(deps) {
     }
 
     const seed = Math.floor(Math.random() * 0x7fffffff);
+    const settings = roomSettings();
     const sources = planRecommendationSources({
       topics: topicsRef.current,
       currentItem: currentItemRef.current,
       mode,
       seed,
+      weights: {
+        interest: settings.mixedInterestWeight,
+        related: settings.mixedRelatedWeight,
+        explore: settings.mixedExploreWeight,
+      },
     });
     const requestId = randomId('rc-');
     const batchId = randomId('rb-');
@@ -244,10 +251,10 @@ export function useRecommendation(deps) {
       origin: automatic ? 'auto' : 'manual',
       mode,
       sources,
-      limit: automatic ? RECOMMEND_AUTO_LIMIT : RECOMMEND_MANUAL_LIMIT,
+      limit: automatic ? settings.autoLimit : settings.manualLimit,
       createdAt: now,
       expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
-      batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+      batchExpiresAt: now + settings.batchTtlMinutes * 60_000,
       userId: user.id,
       ...recommendationRequestFields(seed),
     };
@@ -314,7 +321,8 @@ export function useRecommendation(deps) {
       setStatus('正在搜索，等这批结果回来再探索');
       return;
     }
-    if (queueRef.current.length >= MAX_QUEUE_ITEMS) {
+    const settings = roomSettings();
+    if (queueRef.current.length >= settings.maxQueueItems) {
       setStatus('队列已满，先清理一些再加入');
       return;
     }
@@ -344,10 +352,10 @@ export function useRecommendation(deps) {
       origin: 'quick',
       mode: 'explore',
       sources,
-      limit: RECOMMEND_EXPLORE_NEXT_LIMIT,
+      limit: settings.exploreNextLimit,
       createdAt: now,
       expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
-      batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+      batchExpiresAt: now + settings.batchTtlMinutes * 60_000,
       userId: depsRef.current.user.id,
       ...recommendationRequestFields(seed),
     };
@@ -361,7 +369,7 @@ export function useRecommendation(deps) {
     };
     clearRecommendTimeout();
     setExploreNextBusy(true);
-    setStatus(`正在找 ${RECOMMEND_EXPLORE_NEXT_LIMIT} 条探索内容，排到下一条…`);
+    setStatus(`正在找 ${settings.exploreNextLimit} 条探索内容，排到下一条…`);
 
     void sendEvent(request).then((outcome) => {
       if (recommendPendingRef.current !== requestId) return;
@@ -396,7 +404,12 @@ export function useRecommendation(deps) {
       return false;
     }
     const seed = Math.floor(Math.random() * 0x7fffffff);
-    const sources = planInitialSources({ topics: topicsRef.current, seed });
+    const settings = roomSettings();
+    const sources = planInitialSources({
+      topics: topicsRef.current,
+      seed,
+      count: settings.initialTopics,
+    });
     if (!sources.length) return false;
 
     const requestId = randomId('ri-');
@@ -412,10 +425,10 @@ export function useRecommendation(deps) {
       origin: 'initial',
       mode: 'mixed',
       sources,
-      limit: RECOMMEND_INITIAL_LIMIT,
+      limit: settings.initialTopics * settings.initialPerTopic,
       createdAt: now,
       expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
-      batchExpiresAt: now + RECOMMEND_BATCH_TTL_MS,
+      batchExpiresAt: now + settings.batchTtlMinutes * 60_000,
       userId: depsRef.current.user.id,
       ...recommendationRequestFields(seed),
     };
@@ -468,6 +481,7 @@ export function useRecommendation(deps) {
     if (!recommendationRequestIdValid(event.requestId) || !recommendationRequestIdValid(event.batchId)) return;
     recommendClock().observe(event.version);
 
+    const settings = roomSettings();
     const quick = recommendQuickRef.current;
     if (quick && quick.requestId === event.requestId && quick.batchId === event.batchId) {
       finishRecommendRequest(event.requestId);
@@ -477,9 +491,9 @@ export function useRecommendation(deps) {
         setStatus('当前没有播放中的视频，跳过这次探索入列');
         return;
       }
-      const items = sanitizeRecommendationItems(event.items, RECOMMEND_EXPLORE_NEXT_LIMIT)
-        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
-      const accepted = insertQueue(queueRef.current, items, current.id).accepted;
+      const items = sanitizeRecommendationItems(event.items, settings.exploreNextLimit)
+        .filter(item => queueAdmission(queueRef.current, item.id, settings.maxQueueItems) === 'ready');
+      const accepted = insertQueue(queueRef.current, items, current.id, settings.maxQueueItems).accepted;
       if (!accepted.length) {
         setStatus('没有找到新的探索内容，稍后再试');
         return;
@@ -507,8 +521,8 @@ export function useRecommendation(deps) {
         setStatus('房间已经有队列了，跳过这次初始推荐');
         return;
       }
-      const items = sanitizeRecommendationItems(event.items, RECOMMEND_INITIAL_LIMIT)
-        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      const items = sanitizeRecommendationItems(event.items, settings.initialTopics * settings.initialPerTopic)
+        .filter(item => queueAdmission(queueRef.current, item.id, settings.maxQueueItems) === 'ready');
       if (!items.length) {
         setStatus('初始推荐没有找到可播放的视频，可用关键词手动搜索');
         return;
@@ -535,12 +549,12 @@ export function useRecommendation(deps) {
       if (replayingRef.current || auto.requester !== depsRef.current.clientIdRef.current) return;
       if (!autoRefillSupportedRef.current) return;
       const remaining = queueRef.current.length - queueCursorRef.current - 1;
-      if (remaining > 2 || queueRef.current.length >= MAX_QUEUE_ITEMS) {
+      if (remaining > settings.autoQueueThreshold || queueRef.current.length >= settings.maxQueueItems) {
         setStatus('队列已经变化，跳过这次自动补充');
         return;
       }
-      const items = sanitizeRecommendationItems(event.items, RECOMMEND_AUTO_LIMIT)
-        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      const items = sanitizeRecommendationItems(event.items, settings.autoLimit)
+        .filter(item => queueAdmission(queueRef.current, item.id, settings.maxQueueItems) === 'ready');
       if (!items.length) {
         setStatus('自动推荐没有找到新的可播放内容');
         return;
@@ -555,7 +569,7 @@ export function useRecommendation(deps) {
 
     if (event.origin !== 'manual') return;
     if (recommendPendingRef.current === event.requestId) finishRecommendRequest(event.requestId);
-    const items = sanitizeRecommendationItems(event.items, RECOMMEND_MANUAL_LIMIT);
+    const items = sanitizeRecommendationItems(event.items, settings.manualLimit);
     const next = acceptRecommendationResult(recommendationRef.current, event, items, { now: Date.now() });
     if (next === recommendationRef.current) return;
     commitRecommendation(next);
@@ -579,13 +593,14 @@ export function useRecommendation(deps) {
     const batchId = String(event.batchId || '');
 
     if (event.action === 'accept-all') {
-      const candidates = sanitizeRecommendationItems(event.items, RECOMMEND_MANUAL_LIMIT)
-        .filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      const settings = roomSettings();
+      const candidates = sanitizeRecommendationItems(event.items, settings.manualLimit)
+        .filter(item => queueAdmission(queueRef.current, item.id, settings.maxQueueItems) === 'ready');
       if (!candidates.length) {
         if (!quiet) setStatus('这些候选都已在队列里，或队列已满');
         return;
       }
-      const result = insertQueue(queueRef.current, candidates, '');
+      const result = insertQueue(queueRef.current, candidates, '', settings.maxQueueItems);
       if (!result.added) {
         if (!quiet) setStatus('队列已满，先清理一些再加入');
         return;
@@ -636,7 +651,7 @@ export function useRecommendation(deps) {
 
     const item = sanitizeItem(event.item);
     if (!item || item.id !== itemId) return;
-    const admission = queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS);
+    const admission = queueAdmission(queueRef.current, item.id, roomSettings().maxQueueItems);
     if (admission !== 'ready') {
       removeCandidate();
       if (!quiet) setStatus(admission === 'duplicate' ? '这条已经在队列里了' : '队列已满，先清理一些再加入');
@@ -647,8 +662,8 @@ export function useRecommendation(deps) {
       ? String(event.afterItemId)
       : (currentItemRef.current?.id || '');
     const result = placement === 'tail'
-      ? insertQueue(queueRef.current, [item], '')
-      : insertQueue(queueRef.current, [item], afterItemId);
+      ? insertQueue(queueRef.current, [item], '', roomSettings().maxQueueItems)
+      : insertQueue(queueRef.current, [item], afterItemId, roomSettings().maxQueueItems);
     if (!result.added) {
       removeCandidate();
       if (!quiet) setStatus('队列已满，先清理一些再加入');
@@ -690,6 +705,12 @@ export function useRecommendation(deps) {
     updateRecommendation(state => acceptRecommendationSettings(state, event));
   }
 
+  // The room's computer publishes the account's saved tunables. Every member
+  // applies them so queue caps, batch sizes and prefetch stay in lockstep.
+  function handleAgentSettingsEvent(event) {
+    updateRecommendation(state => acceptAgentSettings(state, event));
+  }
+
   // ── Local actions ─────────────────────────────────────────────────────────
 
   function recommendCandidateAction(item, action, placement = 'next') {
@@ -700,7 +721,7 @@ export function useRecommendation(deps) {
     const batchId = recommendationRef.current.batchId;
     if (!batchId) return;
     if (action === 'accept') {
-      const admission = queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS);
+      const admission = queueAdmission(queueRef.current, item.id, roomSettings().maxQueueItems);
       if (admission !== 'ready') {
         setStatus(admission === 'duplicate' ? '这条已经在队列里了' : '队列已满，先清理一些再加入');
         return;
@@ -739,10 +760,11 @@ export function useRecommendation(deps) {
     const { setStatus, stampIntent, sendEvent, serverNow, queueRef } = depsRef.current;
     const batchId = recommendationRef.current.batchId;
     if (!batchId) return;
+    const settings = roomSettings();
     const candidates = sanitizeRecommendationItems(
       recommendationRef.current.items,
-      RECOMMEND_MANUAL_LIMIT,
-    ).filter(item => queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'ready');
+      settings.manualLimit,
+    ).filter(item => queueAdmission(queueRef.current, item.id, settings.maxQueueItems) === 'ready');
     if (!candidates.length) {
       setStatus('这批候选都已在队列里，或队列已满');
       return;
@@ -792,6 +814,7 @@ export function useRecommendation(deps) {
     handleRecommendItemsEvent,
     handleRecommendActionEvent,
     handleRecommendSettingsEvent,
+    handleAgentSettingsEvent,
     recommendCandidateAction,
     acceptAllCandidates,
     toggleAutoRefill,

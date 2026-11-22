@@ -47,6 +47,7 @@ const ROOM_REFRESH_TIMEOUT_MS = 50_000;
 export function useFollows({
   user, follows, followsRef, active, joined, cache, agentConnected, serverUrl, sendEvent,
   commitFollows, onCacheChange, enqueueItems, setStatus, pullLibrary,
+  pageSize = FOLLOW_PAGE_SIZE,
 }) {
   const depsRef = useRef({
     user, commitFollows, onCacheChange, enqueueItems, setStatus, pullLibrary,
@@ -56,6 +57,11 @@ export function useFollows({
     user, commitFollows, onCacheChange, enqueueItems, setStatus, pullLibrary,
     agentConnected, sendEvent, serverUrl,
   };
+
+  // The account's saved follows page size, bounded like the daemon side.
+  const pageLimit = Math.min(25, Math.max(1, Math.floor(Number(pageSize) || FOLLOW_PAGE_SIZE)));
+  const pageLimitRef = useRef(pageLimit);
+  pageLimitRef.current = pageLimit;
 
   // { [handleKey]: { handle, items, checkedAt, batch } }
   const [feed, setFeed] = useState({});
@@ -153,7 +159,7 @@ export function useFollows({
     const items = rawItems
       .map(sanitizeItem)
       .filter(Boolean)
-      .slice(0, FOLLOW_PAGE_SIZE);
+      .slice(0, pageLimitRef.current);
 
     const pager = pagerRef.current[key] || { shown: [], batch: 0 };
     const previous = feedRef.current[key];
@@ -267,7 +273,7 @@ export function useFollows({
       handles: [handle],
       cursor: next.cursor,
       exclude: next.exclude,
-      limit: FOLLOW_PAGE_SIZE,
+      limit: pageLimitRef.current,
       restart: next.restart,
     };
 

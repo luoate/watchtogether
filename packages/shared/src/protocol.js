@@ -22,6 +22,9 @@ export const MSG = Object.freeze({
   FOLLOW_ITEMS: 'follow:items',
   RECOMMEND_ACTION: 'recommend:action',
   RECOMMEND_SETTINGS: 'recommend:settings',
+  // Sent by the room's computer agent after connecting and whenever the
+  // account's saved recommendation settings change. Carries only tunables.
+  AGENT_SETTINGS: 'agent:settings',
   SYNC_REQUEST: 'sync:request',
   SYNC_STATE: 'sync:state',
   SEEN_STATE: 'seen:state',

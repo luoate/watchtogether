@@ -113,8 +113,9 @@ function cleanHandles(raw) {
 // the next refresh continues; when it is empty the author has no older videos.
 // The timeline path fails over to search for the whole page, so a refresh is
 // never a mix of the two sources.
-async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit } = {}, now) {
-  const pageSize = Math.min(FOLLOW_PAGE_SIZE * 2, Math.max(1, Number(limit) || FOLLOW_PAGE_SIZE));
+async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES } = {}, now) {
+  const pageSize = Math.min(25, Math.max(1, Number(limit) || FOLLOW_PAGE_SIZE));
+  const pageBudget = Math.min(8, Math.max(1, Math.floor(Number(maxPages) || FOLLOW_PAGE_MAX_PAGES)));
   const blocked = new Set();
   for (const raw of Array.isArray(exclude) ? exclude.slice(-FOLLOW_EXCLUDE_MAX) : []) {
     const id = String(raw || '');
@@ -127,7 +128,7 @@ async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit } = {
   let exhausted = false;
   let via = 'timeline';
 
-  for (let page = 0; page < FOLLOW_PAGE_MAX_PAGES; page += 1) {
+  for (let page = 0; page < pageBudget; page += 1) {
     let result;
     if (page === 0) {
       const source = await authorPageSource(xProvider, handle);
@@ -209,11 +210,11 @@ async function fetchAuthorBatch(xProvider, handles, now) {
 
 export function createFollowFeed({ xProvider, now = Date.now } = {}) {
   if (!xProvider) throw new Error('createFollowFeed requires an xProvider');
-  async function fetchFollowFeed({ handles, cursor, exclude, limit } = {}) {
+  async function fetchFollowFeed({ handles, cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES } = {}) {
     const wanted = cleanHandles(handles);
     if (!wanted.length) return { groups: [], fetchedAt: now() };
     if (wanted.length === 1) {
-      return fetchAuthorPage(xProvider, wanted[0], { cursor, exclude, limit }, now);
+      return fetchAuthorPage(xProvider, wanted[0], { cursor, exclude, limit, maxPages }, now);
     }
     return fetchAuthorBatch(xProvider, wanted, now);
   }

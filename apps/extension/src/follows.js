@@ -105,7 +105,8 @@ export function cleanFollow(raw) {
   };
 }
 
-export function cleanFollows(list) {
+export function cleanFollows(list, limit = FOLLOWS_LIMIT) {
+  const cap = Math.min(200, Math.max(10, Math.floor(Number(limit) || FOLLOWS_LIMIT)));
   const out = [];
   const seen = new Set();
   for (const raw of Array.isArray(list) ? list : []) {
@@ -115,7 +116,7 @@ export function cleanFollows(list) {
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(entry);
-    if (out.length >= FOLLOWS_LIMIT) break;
+    if (out.length >= cap) break;
   }
   return out;
 }
@@ -159,7 +160,8 @@ export function mergeFollows(primary, secondary) {
   return out;
 }
 
-export function toggleFollow(follows, raw) {
+export function toggleFollow(follows, raw, limit = FOLLOWS_LIMIT) {
+  const cap = Math.min(200, Math.max(10, Math.floor(Number(limit) || FOLLOWS_LIMIT)));
   const list = Array.isArray(follows) ? follows : [];
   const entry = cleanFollow({ ...raw, addedAt: raw?.addedAt || Date.now() });
   if (!entry) return { follows: list, added: false, changed: false, reason: 'invalid' };
@@ -171,7 +173,7 @@ export function toggleFollow(follows, raw) {
       changed: true,
     };
   }
-  if (list.length >= FOLLOWS_LIMIT) {
+  if (list.length >= cap) {
     return { follows: list, added: false, changed: false, reason: 'full' };
   }
   return { follows: [entry, ...list], added: true, changed: true };

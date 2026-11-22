@@ -59,7 +59,11 @@ export function prefetchTargetReached(video, targetSeconds = PREFETCH_TARGET_SEC
   return end >= targetSeconds;
 }
 
-export function usePrefetch({ nextItem, qualityPref, joined, localEnabled, isSoloRoom }) {
+export function usePrefetch({
+  nextItem, qualityPref, joined, localEnabled, isSoloRoom,
+  targetSeconds = PREFETCH_TARGET_SECONDS,
+  minStartSeconds = PREFETCH_MIN_START_SECONDS,
+}) {
   const prefetchRef = useRef(null);
 
   const prefetchUrl = localEnabled && joined && nextItem?.variants?.length
@@ -73,7 +77,9 @@ export function usePrefetch({ nextItem, qualityPref, joined, localEnabled, isSol
     if (shouldSkipPrefetch(connection)) return undefined;
 
     const headSeconds = PREFETCH_HEAD_SECONDS;
-    const minStart = PREFETCH_MIN_START_SECONDS;
+    const minStart = minStartSeconds;
+    const target = targetSeconds;
+    if (target <= 0) return undefined;
     const startDelay = isSoloRoom ? PREFETCH_START_DELAY_SOLO_MS : PREFETCH_START_DELAY_SHARED_MS;
     const backoffMs = isSoloRoom ? PREFETCH_BACKOFF_SOLO_MS : PREFETCH_BACKOFF_SHARED_MS;
 
@@ -92,7 +98,7 @@ export function usePrefetch({ nextItem, qualityPref, joined, localEnabled, isSol
         video.preload = 'metadata';
         return;
       }
-      if (prefetchTargetReached(video, PREFETCH_TARGET_SECONDS)) {
+      if (prefetchTargetReached(video, target)) {
         video.preload = 'metadata';
         return;
       }
@@ -129,7 +135,7 @@ export function usePrefetch({ nextItem, qualityPref, joined, localEnabled, isSol
       clearTimeout(timer);
       try { video.removeAttribute('src'); video.load(); } catch { /* Detached. */ }
     };
-  }, [prefetchUrl, joined, localEnabled, isSoloRoom]);
+  }, [prefetchUrl, joined, localEnabled, isSoloRoom, targetSeconds, minStartSeconds]);
 
   return { prefetchRef, prefetchUrl };
 }

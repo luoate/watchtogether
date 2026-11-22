@@ -75,6 +75,13 @@ assert.equal(autoFeedKey(shortQueue, 5, participants, 'a'), '');
 assert.equal(autoFeedKey(shortQueue, 4, [], 'a'), '');
 const fullQueue = Array.from({ length: MAX_QUEUE_ITEMS }, (_, i) => item(String(i)));
 assert.equal(autoFeedKey(fullQueue, MAX_QUEUE_ITEMS - 2, participants, 'a'), '');
+// The account's saved threshold widens when a refill is due, and its queue cap
+// decides when a queue that is nearly full stops refilling.
+assert.equal(autoFeedKey(shortQueue, 1, participants, 'a', { threshold: 5 }), '2:5:5');
+assert.equal(autoFeedKey(shortQueue, 2, participants, 'a', { threshold: 5, maxItems: 5 }), '');
+const cappedQueue = Array.from({ length: 20 }, (_, i) => item(String(i)));
+assert.equal(autoFeedKey(cappedQueue, 18, participants, 'a', { maxItems: 20 }), '');
+assert.equal(autoFeedKey(cappedQueue, 17, participants, 'a', { maxItems: 21 }), '17:19:20');
 console.log('[ok] auto recommendations start at the last three items, elect one client, and stop at queue capacity');
 
 // Append when no anchor is given.
@@ -114,6 +121,15 @@ assert.equal(result.added, 1);
 assert.deepEqual(ids(result.accepted), ['x']);
 assert.deepEqual(ids(result.items).slice(0, 3), ['f0', 'x', 'f1']);
 assert.equal(result.items.length, MAX_QUEUE_ITEMS);
+
+// An account cap smaller than the default bounds the room the same way, and
+// values outside 20–200 are clamped.
+const smallCap = Array.from({ length: 25 }, (_, index) => item(`s${index}`));
+assert.equal(insertQueue(smallCap, [item('x')], '', 20).added, 0);
+assert.equal(insertQueue(smallCap, [item('x')], '', 30).added, 1);
+assert.equal(insertQueue(smallCap, [item('x')], '', 999).items.length, 26);
+assert.equal(insertNext(smallCap, [item('x')], '', -1, 25).items.length, 25);
+assert.equal(insertNext(smallCap, [item('x'), item('y')], '', -1, 26).items.length, 26);
 
 // Same event, same order on every client.
 const left = insertQueue([item('a'), item('b')], [item('c')], 'a').items;

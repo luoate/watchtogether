@@ -6,9 +6,11 @@
 // that public key. Each such room gets its own RoomAgent; the server never sees
 // a plaintext room key.
 import {
+  DEFAULT_AGENT_SETTINGS,
   computerKeyId,
   generateComputerKeyPair,
   normalizeAgentSettings,
+  resetAgentSettings,
   unwrapRoomKey,
 } from '../shared.js';
 import { RoomAgent, deriveAgentUrl } from './agent.js';
@@ -182,8 +184,19 @@ export function createComputerController({
       settings = next;
       settingsSerialized = serialized;
       await settingsStore.cache(next);
+      // Another device changed the account's settings; every live room must
+      // pick the new limits up without waiting for a manual refresh.
+      broadcastSettings(next);
     }
     return settings;
+  }
+
+  // Room agents broadcast the tunables over the room's own E2EE channel. A room
+  // that is mid-connect gets them again from its own `agent:settings` on open.
+  function broadcastSettings(next) {
+    for (const entry of agents.values()) {
+      Promise.resolve(entry.agent.onSettingsChanged?.(next)).catch(() => {});
+    }
   }
 
   function computerSettings() {
@@ -198,6 +211,16 @@ export function createComputerController({
     const saved = await applyServerSettings(data?.settings || next);
     await publish();
     return saved;
+  }
+
+  // Restoring the defaults is still a server-side write, so it goes through the
+  // same path as a manual save and every live room hears the change.
+  async function resetComputerSettings({ keepTopics = true } = {}) {
+    return saveComputerSettings(resetAgentSettings(settings, { keepTopics }));
+  }
+
+  function computerDefaults() {
+    return DEFAULT_AGENT_SETTINGS;
   }
 
   function roomList() {
@@ -485,6 +508,8 @@ export function createComputerController({
     computerState,
     computerSettings,
     saveComputerSettings,
+    resetComputerSettings,
+    computerDefaults,
     updateConfig,
     waitForOnline,
     shutdown,

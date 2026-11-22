@@ -1,9 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BloomFilter,
-  FOLLOWS_LIMIT,
   MAX_FEED_BATCH,
-  MAX_QUEUE_ITEMS,
   MSG,
   ROOM_CAPACITY,
   cleanFollow,
@@ -14,8 +12,6 @@ import {
   randomId,
 } from '@wt/shared';
 import {
-  PREFETCH_TARGET_SECONDS,
-  mergeQueue,
   extractTweetIds,
 } from './room/sanitize.js';
 import { usePrefetch } from './room/usePrefetch.js';
@@ -932,6 +928,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     handleRecommendItemsEvent,
     handleRecommendActionEvent,
     handleRecommendSettingsEvent,
+    handleAgentSettingsEvent,
     recommendCandidateAction,
     acceptAllCandidates,
     toggleAutoRefill,
@@ -1495,6 +1492,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     enqueueItems: (items) => enqueueFollowItems(items),
     setStatus,
     pullLibrary: () => pullLibrary(),
+    pageSize: recommendation.settings.followPageSize,
   });
 
   useEffect(() => {
@@ -1503,7 +1501,10 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       || recommendPendingRef.current || searchPendingRef.current
       || !socketRef.current?.connected) return;
     if (autoFeedSuppressedItemRef.current === currentItemRef.current?.id) return;
-    const key = autoFeedKey(queue, queueCursor, participants, clientIdRef.current);
+    const key = autoFeedKey(queue, queueCursor, participants, clientIdRef.current, {
+      threshold: recommendation.settings.autoQueueThreshold,
+      maxItems: recommendation.settings.maxQueueItems,
+    });
     const attempts = recommendAttemptsRef.current;
     if (!key || attempts.has(key)) return;
     attempts.add(key);
@@ -1512,6 +1513,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   }, [
     joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor,
     participants, searchBusy, recommendation.autoRefill,
+    recommendation.settings.autoQueueThreshold, recommendation.settings.maxQueueItems,
   ]);
 
   useEffect(() => {
@@ -1659,8 +1661,9 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       setStatus(`已经关注 @${handle}`);
       return false;
     }
-    if (followsRef.current.length >= FOLLOWS_LIMIT) {
-      setStatus(`最多关注 ${FOLLOWS_LIMIT} 位作者，先取消一些`);
+    const followsLimit = recommendation.settings.followsLimit;
+    if (followsRef.current.length >= followsLimit) {
+      setStatus(`最多关注 ${followsLimit} 位作者，先取消一些`);
       return false;
     }
     const seed = typeof raw === 'object' && raw ? raw : {};
@@ -1703,7 +1706,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const accepted = [];
     for (const item of Array.isArray(items) ? items : []) {
       if (!item?.id || known.has(item.id)) continue;
-      if (queueRef.current.length + accepted.length >= MAX_QUEUE_ITEMS) break;
+      if (queueRef.current.length + accepted.length >= recommendation.settings.maxQueueItems) break;
       known.add(item.id);
       accepted.push(item);
     }
@@ -1733,7 +1736,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
 
   async function playFavorite(item) {
     if (!item) return;
-    if (queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS) === 'full') {
+    if (queueAdmission(queueRef.current, item.id, recommendation.settings.maxQueueItems) === 'full') {
       setStatus('队列已满，先清理一些再载入收藏');
       return;
     }
@@ -1743,7 +1746,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
 
   async function queueFavorite(item) {
     if (!item) return;
-    const admission = queueAdmission(queueRef.current, item.id, MAX_QUEUE_ITEMS);
+    const admission = queueAdmission(queueRef.current, item.id, recommendation.settings.maxQueueItems);
     if (admission !== 'ready') {
       setStatus(admission === 'duplicate' ? '这个收藏已在队列中' : '队列已满，请先清理不需要的条目');
       return;
@@ -1759,7 +1762,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const played = Math.max(0, queueCursorRef.current);
     const shared = isSoloRoom ? '' : '此操作会同步影响房间内所有观看者。';
     const details = kind === 'replace'
-      ? { title: '用收藏替换队列？', message: `将用 ${favoriteQueueBatch(favorites, MAX_QUEUE_ITEMS).length} 条收藏替换当前 ${items.length} 条队列，载入第一条并暂停。${shared}` }
+      ? { title: '用收藏替换队列？', message: `将用 ${favoriteQueueBatch(favorites, recommendation.settings.maxQueueItems).length} 条收藏替换当前 ${items.length} 条队列，载入第一条并暂停。${shared}` }
       : kind === 'clear-pending'
         ? { title: '清空待播视频？', message: `将删除当前视频后面的 ${pending} 条视频，当前播放不变。${shared}` }
         : kind === 'clear-played'
@@ -1772,7 +1775,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   async function useFavoritesAsQueue(confirmed = false, validate = () => true) {
     if (!favorites.length) { setStatus('还没有收藏的视频'); return; }
     if (!confirmed && queueRef.current.length) { askQueueConfirmation('replace'); return; }
-    const items = favoriteQueueBatch(favorites, MAX_QUEUE_ITEMS);
+    const items = favoriteQueueBatch(favorites, recommendation.settings.maxQueueItems);
     if (!items.length) { setStatus('收藏体积太大，无法放进一条加密消息'); return; }
     const result = await sendEvent({ type: MSG.QUEUE_SET, items, selectItemId: items[0].id }, validate);
     if (result.ok) setStatus(`已发送替换请求：${items.length} 条收藏${items.length < favorites.length ? '（受消息大小限制，仅使用部分收藏）' : ''}`);
@@ -2129,6 +2132,8 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       searchRequestIdRef,
       handleRecommendRequestEvent, handleRecommendItemsEvent,
       handleRecommendActionEvent, handleRecommendSettingsEvent,
+      handleAgentSettingsEvent,
+      maxQueueItems: recommendation.settings.maxQueueItems,
       handleFollowItemsEvent: (followEvent) => followsFeed.handleRoomEvent(followEvent),
       handleFollowErrorEvent: (errorEvent) => followsFeed.handleRoomError(errorEvent),
       eventFields, acceptIntent,
@@ -2828,6 +2833,8 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     joined,
     localEnabled: localPlaybackEnabled,
     isSoloRoom,
+    targetSeconds: recommendation.settings.prefetchTargetSeconds,
+    minStartSeconds: recommendation.settings.prefetchMinStartSeconds,
   });
 
   // Action bag for the memoized Player. A ref keeps its identity stable across
@@ -3397,6 +3404,8 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 agentConnected={agentConnected}
                 queueLength={queue.length}
                 queueCursor={queueCursor}
+                maxQueueItems={recommendation.settings.maxQueueItems}
+                exploreNextLimit={recommendation.settings.exploreNextLimit}
                 syncLabel={syncStatus.label}
                 syncTone={syncStatus.tone}
                 syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}
