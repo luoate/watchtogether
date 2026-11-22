@@ -1222,23 +1222,6 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     };
   }, []);
 
-  // iPhone Safari fullscreen happens on the <video> element itself and never
-  // fires the document-level events above. Track the element's own events so
-  // the fullscreen button reflects (and can exit) the native state. The video
-  // element is remounted per item (keyed by generation), so rebind on change.
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || typeof video.addEventListener !== 'function') return undefined;
-    function onBegin() { setIsFullscreen(true); }
-    function onEnd() { setIsFullscreen(false); }
-    video.addEventListener('webkitbeginfullscreen', onBegin);
-    video.addEventListener('webkitendfullscreen', onEnd);
-    return () => {
-      video.removeEventListener('webkitbeginfullscreen', onBegin);
-      video.removeEventListener('webkitendfullscreen', onEnd);
-    };
-  }, [currentItem?.id]);
-
   useEffect(() => {
     if (!theater) return undefined;
     const previous = document.body.style.overflow;
@@ -1447,6 +1430,24 @@ function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const [currentItem, setCurrentItem] = useState(null);
+
+  // iPhone Safari fullscreen happens on the <video> element itself and never
+  // fires the document-level events above. Track the element's own events so
+  // the fullscreen button reflects (and can exit) the native state. Declared
+  // after currentItem: reading its id here would otherwise hit the TDZ from
+  // effects above (this crashed Room on mount at one point).
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || typeof video.addEventListener !== 'function') return undefined;
+    function onBegin() { setIsFullscreen(true); }
+    function onEnd() { setIsFullscreen(false); }
+    video.addEventListener('webkitbeginfullscreen', onBegin);
+    video.addEventListener('webkitendfullscreen', onEnd);
+    return () => {
+      video.removeEventListener('webkitbeginfullscreen', onBegin);
+      video.removeEventListener('webkitendfullscreen', onEnd);
+    };
+  }, [currentItem?.id]);
 
   // Moving to another video ends the follow insertion chain: the next enqueued
   // follow video goes right after whatever is playing then.
