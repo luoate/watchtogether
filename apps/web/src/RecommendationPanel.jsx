@@ -74,7 +74,15 @@ function RecommendationPanelView({
         </div>
       </div>
 
-
+      <label className="recommend-auto">
+        <input
+          type="checkbox"
+          checked={Boolean(state.autoRefill)}
+          onChange={() => onToggleAuto?.()}
+          disabled={!agentConnected}
+        />
+        <span>自动续播（余 ≤ {state.settings?.autoQueueThreshold ?? 3} 条时自动补充）</span>
+      </label>
 
       <div className="recommend-status" role="status">
         {state.status === 'loading' ? '正在随机找一批…' : null}

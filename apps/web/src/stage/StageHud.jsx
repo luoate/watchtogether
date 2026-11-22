@@ -18,6 +18,7 @@ const StageHud = forwardRef(function StageHud(_props, ref) {
     show({ time, duration, delta }) {
       const root = rootRef.current;
       if (!root) return;
+      root.dataset.mode = 'scrub';
       if (timeRef.current) timeRef.current.textContent = formatTime(time);
       if (deltaRef.current) {
         const whole = Math.round(delta);
@@ -27,6 +28,17 @@ const StageHud = forwardRef(function StageHud(_props, ref) {
       if (barRef.current) {
         const pct = duration > 0 ? Math.min(100, Math.max(0, (time / duration) * 100)) : 0;
         barRef.current.style.setProperty('--hud-progress', `${pct}%`);
+      }
+      root.classList.add('is-on');
+    },
+    showRate(label = '2.0× 快进中') {
+      const root = rootRef.current;
+      if (!root) return;
+      root.dataset.mode = 'rate';
+      if (timeRef.current) timeRef.current.textContent = label;
+      if (deltaRef.current) {
+        deltaRef.current.textContent = '松手恢复';
+        deltaRef.current.dataset.tone = 'ahead';
       }
       root.classList.add('is-on');
     },

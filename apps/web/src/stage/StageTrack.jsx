@@ -41,11 +41,25 @@ export function StageTrack({ trackRef, currentItem, prevItem, nextItem, api, chi
     const seen = seenRef.current;
     seenRef.current = { id: currentId, prevId, nextId };
     if (seen.id === currentId) return;
-    // The swipe already animates the track; a second slide would double up.
+    const track = trackRef?.current;
+    const flip = api.current.stageConsumeGestureFlip?.();
+    if (flip) {
+      if (track) {
+        const shift = Math.max(48, Math.round(Math.abs(flip.offset) * 0.6));
+        track.style.setProperty('--stage-enter-from', flip.dir === 'next' ? `${shift}px` : `-${shift}px`);
+        track.style.setProperty('--stage-enter-opacity', '0.72');
+      }
+      setEnter(flip.dir);
+      return;
+    }
     if (api.current.stageWasGestureFlip?.()) return;
+    if (track) {
+      track.style.removeProperty('--stage-enter-from');
+      track.style.removeProperty('--stage-enter-opacity');
+    }
     if (seen.nextId && currentId === seen.nextId) setEnter('next');
     else if (seen.prevId && currentId === seen.prevId) setEnter('prev');
-  }, [currentId, prevId, nextId, api]);
+  }, [currentId, prevId, nextId, api, trackRef]);
 
   useEffect(() => {
     if (!enter) return undefined;

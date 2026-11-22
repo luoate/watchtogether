@@ -105,10 +105,11 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     if (!video) return false;
     if (video.ended && !userGesture) return false;
     if (userGesture) {
-      video.muted = false;
-      soundEnabledRef.current = true;
-      userMutedRef.current = false;
-    } else if (soundEnabledRef.current && video.muted) {
+      if (!userMutedRef.current) {
+        video.muted = false;
+        soundEnabledRef.current = true;
+      }
+    } else if (soundEnabledRef.current && video.muted && !userMutedRef.current) {
       video.muted = false;
     }
     try {

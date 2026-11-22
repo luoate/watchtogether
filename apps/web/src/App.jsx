@@ -537,23 +537,36 @@ function Home({ account, onLogout }) {
           {myRoomsError ? <p className="error" role="alert">{myRoomsError}</p> : null}
           {myRooms.length ? (
             <div className="public-grid">
-              {myRooms.map(room => (
-                <article className="public-card" key={room.roomId}>
-                  <div className="public-card-copy">
-                    <strong>{room.visibility === 'public' ? (room.name || '公开房间') : room.roomId}</strong>
-                    <span className="public-meta">
-                      <span className="mono">{room.roomId}</span>
-                      <span className={`room-mode-pill mode-${room.mode || 'shared'}`}>{ROOM_MODE_LABEL[room.mode] || '房间'}</span>
-                      <span>{room.isOwner ? '我创建的' : '我加入的'}</span>
-                      <span>{room.participants}/{room.capacity} 人</span>
-                    </span>
-                    <span className="public-meta"><span>{formatRelativeTime(room.lastActive)}有活动</span></span>
-                  </div>
-                  <button type="button" className="btn primary" onClick={() => { location.href = `/r/${room.roomId}`; }}>
-                    继续观看
-                  </button>
-                </article>
-              ))}
+              {myRooms.map((room) => {
+                const preferStage = room.mode === 'solo' && (() => {
+                  try { return localStorage.getItem(`wt:room-shell:${room.roomId}`) === 'stage'; } catch { return false; }
+                })();
+                const primaryHref = preferStage ? `/s/${room.roomId}` : `/r/${room.roomId}`;
+                return (
+                  <article className="public-card" key={room.roomId}>
+                    <div className="public-card-copy">
+                      <strong>{room.visibility === 'public' ? (room.name || '公开房间') : room.roomId}</strong>
+                      <span className="public-meta">
+                        <span className="mono">{room.roomId}</span>
+                        <span className={`room-mode-pill mode-${room.mode || 'shared'}`}>{ROOM_MODE_LABEL[room.mode] || '房间'}</span>
+                        <span>{room.isOwner ? '我创建的' : '我加入的'}</span>
+                        <span>{room.participants}/{room.capacity} 人</span>
+                      </span>
+                      <span className="public-meta"><span>{formatRelativeTime(room.lastActive)}有活动</span></span>
+                    </div>
+                    <div className="public-card-actions">
+                      {room.mode === 'solo' ? (
+                        <a className="text-button" href={preferStage ? `/r/${room.roomId}` : `/s/${room.roomId}`}>
+                          {preferStage ? '经典界面' : '手机剧场'}
+                        </a>
+                      ) : null}
+                      <button type="button" className="btn primary" onClick={() => { location.href = primaryHref; }}>
+                        继续观看
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           ) : (
             <div className="public-empty empty-cta">
@@ -719,6 +732,13 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const saved = Number(localStorage.getItem('wt:rate'));
     return [0.75, 1.25, 1.5, 2].includes(saved) ? saved : 1;
   });
+  const [volume, setVolume] = useState(() => {
+    const raw = localStorage.getItem('wt:volume');
+    if (raw === null) return 1;
+    const saved = Number(raw);
+    return Number.isFinite(saved) ? Math.min(1, Math.max(0, saved)) : 1;
+  });
+  const [userMuted, setUserMuted] = useState(() => localStorage.getItem('wt:muted') === '1');
   const [moreOpen, setMoreOpen] = useState(false);
   // Narrow stage screens fold the account, theme and logout buttons into one
   // menu so the floating top capsule fits.
@@ -1011,6 +1031,9 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const video = videoRef.current;
     if (!video) return;
     const wasMuted = video.muted;
+    hookUserMutedRef.current = false;
+    setUserMuted(false);
+    localStorage.setItem('wt:muted', '0');
     const ok = await playVideo({ userGesture: true, localPlaybackEnabledRef, setStatusRef: setStatus });
     if (!ok) return;
     setStatus(wasMuted ? '声音已开启' : isSoloRoom ? '已开始播放' : '已开始播放，正在同步');
@@ -1980,17 +2003,53 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user.id]);
 
-  // Debounce uploads so editing several favorites in a row costs one request.
+  const lastLibraryPushSnapshotRef = useRef({
+    favorites: null,
+    topics: null,
+    seenRevision: -1,
+    follows: null,
+    followFeedCache: null,
+  });
+
+  // Debounce uploads so editing several favorites or swiping in stage mode
+  // only serializes, encrypts, and uploads the kinds whose state actually changed.
   useEffect(() => {
     if (libraryState !== 'ready') return undefined;
     const timer = setTimeout(() => {
-      void Promise.all([
-        pushLibraryKind('favorites', favoritesRef.current),
-        pushLibraryKind('topics', topicsRef.current),
-        pushLibraryKind('seen', [...userSeenRef.current]),
-        pushLibraryKind('follows', followsRef.current),
-        pushLibraryKind('followfeed', followFeedCacheRef.current),
-      ]).then((results) => {
+      const prev = lastLibraryPushSnapshotRef.current;
+      const tasks = [];
+      if (prev.favorites !== favorites) {
+        tasks.push(pushLibraryKind('favorites', favoritesRef.current).then((ok) => {
+          if (ok) prev.favorites = favorites;
+          return ok;
+        }));
+      }
+      if (prev.topics !== topics) {
+        tasks.push(pushLibraryKind('topics', topicsRef.current).then((ok) => {
+          if (ok) prev.topics = topics;
+          return ok;
+        }));
+      }
+      if (prev.seenRevision !== seenRevision) {
+        tasks.push(pushLibraryKind('seen', [...userSeenRef.current]).then((ok) => {
+          if (ok) prev.seenRevision = seenRevision;
+          return ok;
+        }));
+      }
+      if (prev.follows !== follows) {
+        tasks.push(pushLibraryKind('follows', followsRef.current).then((ok) => {
+          if (ok) prev.follows = follows;
+          return ok;
+        }));
+      }
+      if (prev.followFeedCache !== followFeedCache) {
+        tasks.push(pushLibraryKind('followfeed', followFeedCacheRef.current).then((ok) => {
+          if (ok) prev.followFeedCache = followFeedCache;
+          return ok;
+        }));
+      }
+      if (!tasks.length) return;
+      void Promise.all(tasks).then((results) => {
         if (results.every(Boolean)) setLibraryError('');
       });
     }, 900);
@@ -2233,9 +2292,17 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     const video = videoRef.current;
     if (!video) return;
     if (video.muted) {
+      if (video.volume === 0) {
+        const nextVol = volume > 0 ? volume : 0.5;
+        video.volume = nextVol;
+        setVolume(nextVol);
+        localStorage.setItem('wt:volume', String(nextVol));
+      }
       video.muted = false;
       soundEnabledRef.current = true;
       hookUserMutedRef.current = false;
+      setUserMuted(false);
+      localStorage.setItem('wt:muted', '0');
       setSoundPrompt(false);
       setIsMuted(false);
       setStatus('声音已开启');
@@ -2246,9 +2313,37 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       video.muted = true;
       soundEnabledRef.current = false;
       hookUserMutedRef.current = true;
+      setUserMuted(true);
+      localStorage.setItem('wt:muted', '1');
       setSoundPrompt(false);
       setIsMuted(true);
       setStatus('已静音');
+    }
+  }
+
+  function changeVolume(next) {
+    const clamped = Number.isFinite(next) ? Math.min(1, Math.max(0, next)) : 1;
+    setVolume(clamped);
+    localStorage.setItem('wt:volume', String(clamped));
+    const video = videoRef.current;
+    if (!video) return;
+    video.volume = clamped;
+    if (clamped > 0 && video.muted) {
+      video.muted = false;
+      soundEnabledRef.current = true;
+      hookUserMutedRef.current = false;
+      setUserMuted(false);
+      localStorage.setItem('wt:muted', '0');
+      setSoundPrompt(false);
+      setIsMuted(false);
+    } else if (clamped === 0 && !video.muted) {
+      video.muted = true;
+      soundEnabledRef.current = false;
+      hookUserMutedRef.current = true;
+      setUserMuted(true);
+      localStorage.setItem('wt:muted', '1');
+      setSoundPrompt(false);
+      setIsMuted(true);
     }
   }
 
@@ -2525,6 +2620,24 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
   const stageTrackRef = useRef(null);
   const stageHudRef = useRef(null);
   const stageScrubStartRef = useRef(0);
+  const [captionExpanded, setCaptionExpanded] = useState(false);
+
+  useEffect(() => {
+    setCaptionExpanded(false);
+  }, [currentItem?.id]);
+
+  useEffect(() => {
+    if (!isSoloRoom) return;
+    try { localStorage.setItem(`wt:room-shell:${roomId}`, stage ? 'stage' : 'classic'); } catch { /* Ignore. */ }
+  }, [isSoloRoom, roomId, stage]);
+
+  function switchShell() {
+    setMoreOpen(false);
+    const nextShell = stage ? 'classic' : 'stage';
+    try { localStorage.setItem(`wt:room-shell:${roomId}`, nextShell); } catch { /* Ignore. */ }
+    const targetPath = stage ? `/r/${roomId}` : `/s/${roomId}`;
+    location.href = `${targetPath}${window.location.hash || ''}`;
+  }
   // Swipes walk the room queue the way a feed does: swiping up pulls the next
   // video in from below, swiping down pulls the previous one back from above.
   // Played items stay in the list, so the walk back is the order the room
@@ -2537,9 +2650,17 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     trackRef: stageTrackRef,
     canPrev: Boolean(stageQueuePrev),
     canNext: Boolean(stageQueueNext),
+    canHoldRate: isSoloRoom,
+    baseRate: isSoloRoom ? localRate : 1,
     onGestureStart: wakeControls,
     onPrev: queuePrev,
     onNext: queueNext,
+    onHoldRateStart: () => {
+      stageHudRef.current?.showRate('2.0× 快进中');
+    },
+    onHoldRateEnd: () => {
+      stageHudRef.current?.hide();
+    },
     onScrubStart: () => {
       stageScrubStartRef.current = videoRef.current?.currentTime || 0;
       beginSeek();
@@ -2559,7 +2680,18 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       stageHudRef.current?.hide();
       endSeek(value);
     },
-    onBlocked: (direction) => setStatus(direction === 'next' ? '已经是队列最后一条' : '已经是队列第一条'),
+    onBlocked: (direction) => {
+      if (direction === 'next') {
+        if (agentConnectedRef.current && !recommendPendingRef.current && !searchPendingRef.current) {
+          setStatus('已经是最后一条，正在为你补充新视频…');
+          requestRecommendation({ origin: 'auto', mode: recommendation.settings.defaultRecommendMode || 'mixed' });
+          return;
+        }
+        setStatus('已经是队列最后一条');
+      } else {
+        setStatus('已经是队列第一条');
+      }
+    },
   });
 
   function onLoadedMetadata(event) {
@@ -2570,11 +2702,28 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       setVideoAspect(Math.min(3, Math.max(0.33, video.videoWidth / video.videoHeight)));
     }
     setDuration(Number.isFinite(video.duration) ? video.duration : 0);
+    video.volume = volume;
+    if (userMuted) {
+      hookUserMutedRef.current = true;
+      video.muted = true;
+      setIsMuted(true);
+    }
     if (soloRoomRef.current && localRate !== 1) {
       try { video.playbackRate = localRate; } catch { /* Not ready yet. */ }
     }
     if (!seekingRef.current) applyPlayback(playbackRef.current);
   }
+
+  useEffect(() => {
+    hookUserMutedRef.current = userMuted;
+    const video = videoRef.current;
+    if (!video || !localPlaybackEnabledRef.current) return;
+    video.volume = volume;
+    if (userMuted) {
+      video.muted = true;
+      setIsMuted(true);
+    }
+  }, [volume, userMuted, localPlaybackEnabled, currentItem?.id]);
 
   // A rate chosen before the current media loaded must survive every new
   // source, so reapply it whenever the saved preference or the solo flag
@@ -2810,17 +2959,37 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
       const target = event.target;
       const tag = target?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
-      if (event.key === 'ArrowDown' || event.key === 'j' || event.key === 'J') {
-        event.preventDefault();
-        queueNext();
-      } else if (event.key === 'ArrowUp' || event.key === 'k' || event.key === 'K') {
-        event.preventDefault();
-        queuePrev();
-      } else if (event.key === 'Escape') {
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === 'Escape') {
         // Native fullscreen handles its own Escape; this closes the iOS
         // fixed-overlay fallback.
         setTheater(false);
+        return;
+      }
+      if (!playerRef.current) return;
+      if (event.key === ' ') {
+        if (tag === 'BUTTON' || tag === 'A') return;
+        event.preventDefault();
+        void playerApiRef.current?.togglePlay();
+      } else if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        playerApiRef.current?.seekBy(-10);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        playerApiRef.current?.seekBy(10);
+      } else if (event.key === 'm' || event.key === 'M') {
+        event.preventDefault();
+        playerApiRef.current?.toggleMute();
+      } else if (event.key === 'f' || event.key === 'F') {
+        event.preventDefault();
+        playerApiRef.current?.toggleFullscreen();
+      } else if (event.key === 'ArrowDown' || event.key === 'j' || event.key === 'J') {
+        event.preventDefault();
+        playerApiRef.current?.queueNext();
+      } else if (event.key === 'ArrowUp' || event.key === 'k' || event.key === 'K') {
+        event.preventDefault();
+        playerApiRef.current?.queuePrev();
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -2834,8 +3003,21 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     localEnabled: localPlaybackEnabled,
     isSoloRoom,
     targetSeconds: recommendation.settings.prefetchTargetSeconds,
-    minStartSeconds: recommendation.settings.prefetchMinStartSeconds,
+    minStartSeconds: stage && isSoloRoom ? 0.8 : recommendation.settings.prefetchMinStartSeconds,
   });
+
+  // Warm the poster two slots ahead in stage mode so fast back-to-back swipes
+  // never flash an empty dark card while the next-next thumbnail downloads.
+  const stageLookaheadPoster = stage && queueCursor >= 0 ? (queue[queueCursor + 2]?.poster || '') : '';
+  useEffect(() => {
+    if (!stageLookaheadPoster) return undefined;
+    const timer = window.setTimeout(() => {
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer';
+      img.src = stageLookaheadPoster;
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [stageLookaheadPoster]);
 
   // Action bag for the memoized Player. A ref keeps its identity stable across
   // renders, so memo() isn't defeated by freshly created closures; Player reads
@@ -3141,7 +3323,9 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     onVideoClick,
     stagePointerDown: stageGesture.onPointerDown,
     toggleStageImmersive,
+    switchShell,
     stageWasGestureFlip: stageGesture.wasGestureFlip,
+    stageConsumeGestureFlip: stageGesture.consumeGestureFlip,
     toggleStageFill,
     queueNext,
     queuePrev,
@@ -3153,6 +3337,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     resumeFromGesture,
     togglePlay,
     toggleMute,
+    changeVolume,
     toggleFullscreen,
     followRoom,
     favoriteCurrentItem,
@@ -3176,6 +3361,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       queueCursor={queueCursor}
       isSoloRoom={isSoloRoom}
       managing={queueManaging}
+      sheetOpen={stage && stageNarrow ? queueSheetOpen : false}
       favoriteIds={favoriteIds}
       followHandles={followHandles}
       onToggleFollowAuthor={onToggleFollowAuthor}
@@ -3195,7 +3381,10 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
       topics={topics}
       agentConnected={agentConnected}
       searchBusy={searchBusy}
-      onSearchTopic={onSearchTopic}
+      onSearchTopic={(topic) => {
+        setQueueSheetOpen(false);
+        onSearchTopic(topic);
+      }}
     />
   );
   const stageQueueBar = stage && stageNarrow;
@@ -3387,6 +3576,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 autoplayBlocked={autoplayBlocked}
                 controlsAwake={controlsAwake}
                 isMuted={isMuted}
+                volume={volume}
                 following={following}
                 roomState={roomState}
                 duration={duration}
@@ -3448,7 +3638,7 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 </div>
               ) : null}
 
-              <article className="now-playing">
+              <article className={`now-playing${captionExpanded ? ' is-expanded' : ''}`}>
                 <div className="now-head">
                   <strong>@{currentItem.handle || 'unknown'}</strong>
                   <span className="meta">
@@ -3467,7 +3657,15 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                   </button>
                 </div>
                 {currentItem.text ? (
-                  <p>{currentItem.text}</p>
+                  <p
+                    onClick={stage ? () => {
+                      setCaptionExpanded(value => !value);
+                      wakeControls();
+                    } : undefined}
+                    title={stage ? (captionExpanded ? '点击收起文案' : '点击展开全文') : undefined}
+                  >
+                    {currentItem.text}
+                  </p>
                 ) : (
                   <p className="muted">这条视频没有文字内容</p>
                 )}

@@ -48,9 +48,17 @@ async function authorPageSource(xProvider, handle) {
 
 // Same flat item shape the agent sends into a room, so the page can run its
 // existing sanitizer and queue it without a second conversion.
-export function toFollowItem(raw) {
+export function toFollowItem(raw, filters = {}) {
   const id = String(raw?.id || '');
   if (!/^\d{5,25}$/.test(id)) return null;
+
+  const durationMs = Number(raw?.video?.durationMs) || 0;
+  if (filters.filterSensitive === true && raw?.sensitive === true) return null;
+  if (filters.includeGifs === false && raw?.video?.isGif === true) return null;
+  const minMs = Math.max(0, Number(filters.minDurationSeconds) || 0) * 1000;
+  const maxMs = Math.max(0, Number(filters.maxDurationSeconds) || 0) * 1000;
+  if (durationMs && minMs && durationMs < minMs) return null;
+  if (durationMs && maxMs && durationMs > maxMs) return null;
 
   const seen = new Set();
   const variants = (Array.isArray(raw?.video?.variants) ? raw.video.variants : [])
@@ -113,7 +121,7 @@ function cleanHandles(raw) {
 // the next refresh continues; when it is empty the author has no older videos.
 // The timeline path fails over to search for the whole page, so a refresh is
 // never a mix of the two sources.
-async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES } = {}, now) {
+async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES, filters = {} } = {}, now) {
   const pageSize = Math.min(25, Math.max(1, Number(limit) || FOLLOW_PAGE_SIZE));
   const pageBudget = Math.min(8, Math.max(1, Math.floor(Number(maxPages) || FOLLOW_PAGE_MAX_PAGES)));
   const blocked = new Set();
@@ -141,7 +149,7 @@ async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit, maxP
     }
     const items = [];
     for (const raw of result.items) {
-      const item = toFollowItem(raw);
+      const item = toFollowItem(raw, filters);
       if (item) items.push(item);
     }
     const fresh = pageFollowItems(items, [...blocked], pageSize - collected.length);
@@ -186,7 +194,7 @@ async function fetchAuthorPage(xProvider, handle, { cursor, exclude, limit, maxP
 
 // Older callers may still ask for several authors at once; each then gets one
 // page from a single query. The panel only ever asks for one.
-async function fetchAuthorBatch(xProvider, handles, now) {
+async function fetchAuthorBatch(xProvider, handles, now, filters = {}) {
   const collected = [];
   for (const batch of followQueryBatches(handles)) {
     const result = await xProvider.searchVideos({
@@ -194,7 +202,7 @@ async function fetchAuthorBatch(xProvider, handles, now) {
       product: 'Latest',
     });
     for (const raw of result.items) {
-      const item = toFollowItem(raw);
+      const item = toFollowItem(raw, filters);
       if (item) collected.push(item);
     }
   }
@@ -210,13 +218,13 @@ async function fetchAuthorBatch(xProvider, handles, now) {
 
 export function createFollowFeed({ xProvider, now = Date.now } = {}) {
   if (!xProvider) throw new Error('createFollowFeed requires an xProvider');
-  async function fetchFollowFeed({ handles, cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES } = {}) {
+  async function fetchFollowFeed({ handles, cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES, filters = {} } = {}) {
     const wanted = cleanHandles(handles);
     if (!wanted.length) return { groups: [], fetchedAt: now() };
     if (wanted.length === 1) {
-      return fetchAuthorPage(xProvider, wanted[0], { cursor, exclude, limit, maxPages }, now);
+      return fetchAuthorPage(xProvider, wanted[0], { cursor, exclude, limit, maxPages, filters }, now);
     }
-    return fetchAuthorBatch(xProvider, wanted, now);
+    return fetchAuthorBatch(xProvider, wanted, now, filters);
   }
   return { fetchFollowFeed };
 }

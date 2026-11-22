@@ -24,7 +24,7 @@ function Player({
   stageMode, stageFill, stageImmersive, stageTrackRef, stagePrevItem, stageNextItem,
   // Playback state
   playbackPaused, loading, buffering, mediaError, videoAspect,
-  soundPrompt, autoplayBlocked, controlsAwake, isMuted, following,
+  soundPrompt, autoplayBlocked, controlsAwake, isMuted, volume, following,
   roomState, duration,
   // Player UI
   isFullscreen, theater, moreOpen, debugVisible, debugStore, qualityPref,
@@ -37,6 +37,29 @@ function Player({
   const debugStats = useSyncExternalStore(debugStore.subscribe, debugStore.get);
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const lastWholeSecondRef = useRef(0);
+
+  function updateBufferedBar(video) {
+    const input = seekInputRef.current;
+    if (!input || !video) return;
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
+    if (!dur || dur <= 0 || !video.buffered?.length) {
+      input.style.setProperty('--buffered', '0%');
+      return;
+    }
+    const ct = video.currentTime || 0;
+    let end = 0;
+    for (let i = 0; i < video.buffered.length; i++) {
+      const start = video.buffered.start(i);
+      const rangeEnd = video.buffered.end(i);
+      if (ct >= start - 0.5 && ct <= rangeEnd) {
+        end = Math.max(end, rangeEnd);
+      } else if (rangeEnd > end) {
+        end = rangeEnd;
+      }
+    }
+    const pct = Math.min(100, Math.max(0, (end / dur) * 100));
+    input.style.setProperty('--buffered', `${pct}%`);
+  }
 
   // The seek bar is uncontrolled: a controlled value={} makes React write the
   // pre-drag position back after every input event, which kills the drag and
@@ -63,6 +86,7 @@ function Player({
       referrerPolicy="no-referrer"
       onLoadStart={(event) => {
         event.currentTarget.classList.remove('is-ready');
+        seekInputRef.current?.style.setProperty('--buffered', '0%');
         api.current.setLoading(true);
       }}
       onCanPlay={(event) => {
@@ -122,7 +146,13 @@ function Player({
           api.current.setSoundPrompt(false);
         }
       }}
-      onLoadedMetadata={(event) => { api.current.onLoadedMetadata(event); }}
+      onLoadedMetadata={(event) => {
+        api.current.onLoadedMetadata(event);
+        updateBufferedBar(event.currentTarget);
+      }}
+      onProgress={(event) => {
+        updateBufferedBar(event.currentTarget);
+      }}
       onEnded={(event) => {
         if (!localPlaybackEnabledRef.current) return;
         if (seekingRef.current) return;
@@ -170,6 +200,7 @@ function Player({
           const dur = duration || 0;
           const pct = dur > 0 ? Math.min(100, Math.max(0, (positionSeconds / dur) * 100)) : 0;
           seekInputRef.current?.style.setProperty('--progress', `${pct}%`);
+          updateBufferedBar(video);
         } catch { /* Ref may have been cleared. */ }
 
         // A timeupdate proves that playback is progressing. A prior waiting
@@ -446,16 +477,31 @@ function Player({
             >
               <Icon name="sparkles" size={17} />
             </button>
-            <button
-              type="button"
-              className="icon-button mute-button"
-              onClick={() => api.current.toggleMute()}
-              disabled={!localPlaybackEnabled}
-              title={isMuted ? '开启声音' : '静音'}
-              aria-label={isMuted ? '开启声音' : '静音'}
-            >
-              <Icon name={isMuted ? 'volume-x' : 'volume-2'} size={18} />
-            </button>
+            <div className="volume-control">
+              <button
+                type="button"
+                className="icon-button mute-button"
+                onClick={() => api.current.toggleMute()}
+                disabled={!localPlaybackEnabled}
+                title={isMuted ? '开启声音（键盘 M）' : '静音（键盘 M）'}
+                aria-label={isMuted ? '开启声音' : '静音'}
+              >
+                <Icon name={isMuted ? 'volume-x' : 'volume-2'} size={18} />
+              </button>
+              <input
+                type="range"
+                className="volume-slider"
+                min="0"
+                max="1"
+                step="0.02"
+                value={isMuted ? 0 : volume}
+                disabled={!localPlaybackEnabled}
+                onChange={(event) => api.current.changeVolume(Number(event.target.value))}
+                style={{ '--vol': `${Math.round((isMuted ? 0 : volume) * 100)}%` }}
+                aria-label="音量"
+                title={`音量 ${Math.round((isMuted ? 0 : volume) * 100)}%`}
+              />
+            </div>
             <div className="menu-anchor" ref={moreMenuRef}>
               <button
                 type="button"
@@ -523,6 +569,19 @@ function Player({
                       >
                         <span>裁剪铺满</span>
                         {stageFill === 'cover' ? <Icon name="check" size={15} /> : null}
+                      </button>
+                    </div>
+                  ) : null}
+                  {isSoloRoom ? (
+                    <div className="menu-group">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="menu-item"
+                        onClick={() => api.current.switchShell()}
+                      >
+                        <Icon name={stageMode ? 'panel' : 'film'} size={15} />
+                        <span>{stageMode ? '切换到经典界面' : '切换到手机剧场'}</span>
                       </button>
                     </div>
                   ) : null}

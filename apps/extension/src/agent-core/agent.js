@@ -696,6 +696,7 @@ export class RoomAgent {
         exclude: request.exclude,
         limit: pageSize,
         maxPages: followSettings.followMaxPages,
+        filters: contentFilters(followSettings),
       });
       const payload = {
         v: 1,
@@ -867,25 +868,36 @@ export class RoomAgent {
       failures.push({ kind: requestedSources[0].kind, message });
     }
     let rawCount = 0;
-    for (const source of sources) {
+    const settled = await Promise.allSettled(sources.map(async (source) => {
       if (this.now() >= deadline - 8_000) {
-        failures.push({ kind: source.kind, message: '剩余时间不足，未再获取新来源' });
-        break;
+        return { skipped: true };
       }
       const weight = Math.max(1, Math.round(Number(source.weight) || 1));
-      try {
-        const result = await this.recommendSource(source, {
-          shuffleSeed,
-          deadline,
-          weight,
-          excludeIds,
-          excludeFilters,
-          settings,
+      return this.recommendSource(source, {
+        shuffleSeed,
+        deadline,
+        weight,
+        excludeIds,
+        excludeFilters,
+        settings,
+      });
+    }));
+
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i];
+      const outcome = settled[i];
+      if (outcome.status === 'fulfilled') {
+        if (outcome.value?.skipped) {
+          failures.push({ kind: source.kind, message: '剩余时间不足，未再获取新来源' });
+        } else {
+          pools.push(...outcome.value.pools);
+          rawCount += outcome.value.rawCount;
+        }
+      } else {
+        failures.push({
+          kind: source.kind,
+          message: String(outcome.reason?.message || outcome.reason).slice(0, 200),
         });
-        pools.push(...result.pools);
-        rawCount += result.rawCount;
-      } catch (error) {
-        failures.push({ kind: source.kind, message: String(error?.message || error).slice(0, 200) });
       }
     }
 

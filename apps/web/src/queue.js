@@ -104,6 +104,12 @@ export function editQueue(current, currentId, edit) {
       items.splice(items.findIndex(item => item.id === currentId) + 1, 0, item);
       break;
     }
+    case 'tail': {
+      if (index < 0 || index === items.length - 1 || edit.itemId === currentId) break;
+      const [item] = items.splice(index, 1);
+      items.push(item);
+      break;
+    }
     case 'clear-played': if (oldIndex > 0) items = items.slice(oldIndex); break;
     case 'clear-pending': if (oldIndex >= 0) items = items.slice(0, oldIndex + 1); break;
     default: return { items: current, index: oldIndex };

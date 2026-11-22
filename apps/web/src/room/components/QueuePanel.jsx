@@ -1,7 +1,7 @@
 // Queue under the player: the current queue strip, edit mode with its
 // reorder/remove controls, and the per-item favorite toggle.
 
-import { memo } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { Icon } from '../../icons.jsx';
 
 function QueuePanel({
@@ -9,6 +9,7 @@ function QueuePanel({
   queueCursor,
   isSoloRoom,
   managing,
+  sheetOpen = false,
   favoriteIds,
   followHandles,
   onToggleManaging,
@@ -18,6 +19,17 @@ function QueuePanel({
   onToggleFavorite,
   onToggleFollowAuthor,
 }) {
+  const activeChipRef = useRef(null);
+
+  useEffect(() => {
+    if (managing || queueCursor < 0) return;
+    activeChipRef.current?.scrollIntoView({
+      block: 'nearest',
+      inline: 'center',
+      behavior: 'smooth',
+    });
+  }, [queueCursor, managing, sheetOpen]);
+
   return (
     <div className="queue-block">
       <div className="queue-head">
@@ -26,6 +38,20 @@ function QueuePanel({
           <span className="mono">{queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}</span>
         </span>
         <div className="queue-actions">
+          {queue.length > 6 && !managing ? (
+            <button
+              type="button"
+              className="text-button queue-locate"
+              onClick={() => activeChipRef.current?.scrollIntoView({
+                block: 'nearest',
+                inline: 'center',
+                behavior: 'smooth',
+              })}
+              title="定位到当前播放条目"
+            >
+              定位当前
+            </button>
+          ) : null}
           <button
             type="button"
             className="text-button queue-recommend"
@@ -81,6 +107,7 @@ function QueuePanel({
                     {favoriteIds.has(item.id) ? '已收藏' : '收藏'}
                   </button>
                   <button type="button" className="text-button" disabled={index === queueCursor || index === queueCursor + 1} onClick={() => onManage('next', item.id)}>设为下一条</button>
+                  <button type="button" className="text-button" disabled={index === queueCursor || index === queue.length - 1} onClick={() => onManage('tail', item.id)}>移至队尾</button>
                   <button type="button" className="text-button" disabled={index === 0} onClick={() => onManage('up', item.id)} aria-label={`上移第 ${index + 1} 条`}>上移</button>
                   <button type="button" className="text-button" disabled={index === queue.length - 1} onClick={() => onManage('down', item.id)} aria-label={`下移第 ${index + 1} 条`}>下移</button>
                   <button type="button" className="text-button queue-remove" onClick={() => onManage('remove', item.id)} aria-label={`删除第 ${index + 1} 条`}>删除</button>
@@ -96,6 +123,7 @@ function QueuePanel({
             <button
               type="button"
               key={item.id}
+              ref={index === queueCursor ? activeChipRef : null}
               className={`queue-chip${index === queueCursor ? ' active' : ''}${index < queueCursor ? ' is-played' : ''}`}
               onClick={() => onJump(index)}
               title={`${index < queueCursor ? '已播，回看' : '载入收藏（暂停等待播放）'}：${item.text || item.id}`}
