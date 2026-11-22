@@ -14,7 +14,7 @@ import {
 import {
   extractTweetIds,
 } from './room/sanitize.js';
-import { usePrefetch } from './room/usePrefetch.js';
+import { usePrefetch, useWarmAhead } from './room/usePrefetch.js';
 import { useSeek, createSeekRefs } from './room/useSeek.js';
 import { useStageGesture } from './stage/useStageGesture.js';
 import { useStageLayout } from './stage/useStageLayout.js';
@@ -705,6 +705,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
 
   const [chat, setChat] = useState([]);
   const [chatInput, setChatInput] = useState('');
+  const [chatFailed, setChatFailed] = useState('');
   // The relay log can hold 500 envelopes; keeping it out of React state means a
   // message no longer copies that array or re-renders the room to show it.
   const envelopeLogRef = useRef(null);
@@ -1221,6 +1222,23 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     };
   }, []);
 
+  // iPhone Safari fullscreen happens on the <video> element itself and never
+  // fires the document-level events above. Track the element's own events so
+  // the fullscreen button reflects (and can exit) the native state. The video
+  // element is remounted per item (keyed by generation), so rebind on change.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || typeof video.addEventListener !== 'function') return undefined;
+    function onBegin() { setIsFullscreen(true); }
+    function onEnd() { setIsFullscreen(false); }
+    video.addEventListener('webkitbeginfullscreen', onBegin);
+    video.addEventListener('webkitendfullscreen', onEnd);
+    return () => {
+      video.removeEventListener('webkitbeginfullscreen', onBegin);
+      video.removeEventListener('webkitendfullscreen', onEnd);
+    };
+  }, [currentItem?.id]);
+
   useEffect(() => {
     if (!theater) return undefined;
     const previous = document.body.style.overflow;
@@ -1329,6 +1347,20 @@ function Room({ roomId, account, onLogout, shell = '' }) {
       clockTimersRef.current.clear();
     };
   }, []);
+
+  // A fresh estimate should not wait out the 15-second tick: the first sample
+  // after joining or reconnecting may be the slowest one for minutes. Chain a
+  // few pings back-to-back so the min-RTT estimator gets real competition
+  // right away; each ping only adds a tiny /api/time request.
+  async function warmClock() {
+    for (let i = 0; i < 3; i += 1) {
+      // Stop early once a sample is comfortably good; the interval keeps it fresh.
+      if (clockRttRef.current > 0 && clockRttRef.current < 250) break;
+      // eslint-disable-next-line no-await-in-loop
+      const ok = await pingClock();
+      if (!ok) break;
+    }
+  }
 
   // A phone that was asleep, a tab that was hidden or a reconnect can all
   // leave the clock estimate stale. Refresh it as soon as the page is usable
@@ -1490,7 +1522,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     soloRoomRef, localPlaybackEnabledRef, bufferingRef, autoplayBlockedRef, expectedSourceRef,
     queueRef, queueCursorRef, setQueueCursor, commitQueue, showItem, setCurrentItem,
     setPlayback, setPositionMs,
-    pingClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast, serverNow,
+    pingClock, warmClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast, serverNow,
     setStatus, setRoomState, setJoinConnecting, setClockState, setJoined,
     setParticipants, setAgentConnected, envelopeLog: envelopeLogRef.current, setRoomClosed, setTheater,
     setOwnerToken, setPeerStatusTick,
@@ -2447,6 +2479,37 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     setTheater(true);
   }
 
+  // Native video fullscreen, the iOS path: the element goes system-fullscreen
+  // and iOS offers the floating picture-in-picture window when the user
+  // switches away. Shown only where the Element fullscreen API is missing
+  // (iPhone Safari); everywhere else the fullscreen button already covers it.
+  function toggleNativeVideoFullscreen() {
+    const video = videoRef.current;
+    setDrawerOpen(false);
+    setMoreOpen(false);
+    if (video?.webkitDisplayingFullscreen) {
+      try { video.webkitExitFullscreen?.(); } catch { /* Ignore. */ }
+      return;
+    }
+    if (typeof video?.webkitEnterFullscreen === 'function') {
+      try {
+        video.webkitEnterFullscreen();
+        return;
+      } catch {
+        setStatus('此浏览器无法进入系统全屏，试试「隐藏界面」按钮');
+      }
+    } else {
+      setStatus('此浏览器已支持页面全屏，请使用全屏按钮');
+    }
+  }
+
+  // The native video fullscreen button only makes sense where the Element
+  // fullscreen API is unavailable but the element path exists — iPhone Safari
+  // in practice. videoRef is stable, so this is a cheap read on every render.
+  const nativeVideoFullscreenOnly = typeof document !== 'undefined'
+    && !(document.fullscreenEnabled || document.webkitFullscreenEnabled)
+    && typeof videoRef.current?.webkitEnterFullscreen === 'function';
+
   async function renameRoom(event) {
     event.preventDefault();
     if (!ownerToken) return;
@@ -2882,12 +2945,22 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     }
   }
 
-  function sendChat(event) {
-    event.preventDefault();
-    const text = chatInput.trim();
+  function sendChat(event, retryText) {
+    if (event) event.preventDefault();
+    const text = (retryText ?? chatInput).trim();
     if (!text) return;
-    sendEvent({ type: MSG.CHAT, text: text.slice(0, 500) });
-    setChatInput('');
+    const retrying = typeof retryText === 'string';
+    sendEvent({ type: MSG.CHAT, text: text.slice(0, 500) }).then((outcome) => {
+      if (outcome.ok) {
+        setChatFailed('');
+        return;
+      }
+      // Keep the text so the panel can offer a one-click resend; the composer
+      // keeps its own draft either way.
+      setChatFailed(outcome.retryable === false ? '' : text);
+      setStatus(outcome.message);
+    });
+    if (!retrying) setChatInput('');
   }
 
   async function copyInvite() {
@@ -3039,6 +3112,17 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     minStartSeconds: stage ? 0.8 : recommendation.settings.prefetchMinStartSeconds,
   });
 
+  // Two-ahead video warm-up for the theater: a second fast swipe lands on a
+  // video whose first seconds are already in the HTTP cache. Gated to good
+  // connections, and only after the poster warm-up below.
+  const { warmRef, warmUrl } = useWarmAhead({
+    aheadItem: stage && queueCursor >= 0 ? (queue[queueCursor + 2] || null) : null,
+    qualityPref,
+    joined,
+    localEnabled: localPlaybackEnabled,
+    stage,
+  });
+
   // Warm the poster two slots ahead in stage mode so fast back-to-back swipes
   // never flash an empty dark card while the next-next thumbnail downloads.
   const stageLookaheadPoster = stage && queueCursor >= 0 ? (queue[queueCursor + 2]?.poster || '') : '';
@@ -3092,7 +3176,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
   const onRefreshFollowAuthor = useEvent((handle) => followsFeed.refreshAuthor(handle));
   const onQueueFollowItems = useEvent((items) => followsFeed.queueItems(items));
   const onConnectFollowExtension = useEvent((raw) => followsFeed.connectExtension(raw));
-  const onSendChat = useEvent((event) => sendChat(event));
+  const onSendChat = useEvent((event, retryText) => sendChat(event, retryText));
   const senderName = useEvent((senderId) => {
     if (senderId === 'agent') return '电脑端';
     return participants.find((participant) => participant.clientId === senderId)?.name
@@ -3347,6 +3431,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     toggleMute,
     changeVolume,
     toggleFullscreen,
+    toggleNativeVideoFullscreen,
     followRoom,
     favoriteCurrentItem,
     toggleFollowAuthor,
@@ -3593,6 +3678,8 @@ function Room({ roomId, account, onLogout, shell = '' }) {
                 duration={duration}
                 isFullscreen={isFullscreen}
                 theater={theater}
+                nativeFullscreenAvailable={nativeVideoFullscreenOnly}
+                nativeFullscreenActive={isFullscreen && nativeVideoFullscreenOnly}
                 moreOpen={moreOpen}
                 debugVisible={debugVisible}
                 debugStore={debugStatsRef.current}
@@ -3641,6 +3728,19 @@ function Room({ roomId, account, onLogout, shell = '' }) {
                   <video
                     key={prefetchUrl}
                     ref={prefetchRef}
+                    preload="none"
+                    muted
+                    playsInline
+                    referrerPolicy="no-referrer"
+                  />
+                </div>
+              ) : null}
+
+              {warmUrl ? (
+                <div className="prefetch" aria-hidden="true">
+                  <video
+                    key={warmUrl}
+                    ref={warmRef}
                     preload="none"
                     muted
                     playsInline
@@ -3847,6 +3947,8 @@ function Room({ roomId, account, onLogout, shell = '' }) {
             input={chatInput}
             onInput={setChatInput}
             onSend={onSendChat}
+            failedText={chatFailed}
+            onResend={onSendChat}
             ownClientId={clientIdRef.current}
             listRef={chatListRef}
             senderName={senderName}

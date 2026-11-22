@@ -1,10 +1,12 @@
 // Chat panel: the room's encrypted message list and its composer.
+// A failed send keeps its text one click away: the composer's draft is kept,
+// and a banner above the form offers a resend. Either action clears it.
 
 import { memo } from 'react';
 import { Icon } from '../../icons.jsx';
 import { formatClock } from '../../utils/time.js';
 
-function ChatPanel({ active, messages, input, onInput, onSend, ownClientId, listRef, senderName }) {
+function ChatPanel({ active, messages, input, onInput, onSend, failedText, onResend, ownClientId, listRef, senderName }) {
   return (
     <section className="panel chat-panel" aria-labelledby="chat-title" hidden={!active}>
       <div className="panel-head">
@@ -26,7 +28,28 @@ function ChatPanel({ active, messages, input, onInput, onSend, ownClientId, list
           </div>
         ))}
       </div>
-      <form className="chat-form" onSubmit={onSend}>
+      {failedText ? (
+        <div className="chat-failed" role="alert">
+          <span className="chat-failed-text">消息没有发出去：{failedText}</span>
+          <button
+            type="button"
+            className="request-retry"
+            onClick={(event) => onResend(event, failedText)}
+          >
+            重发
+          </button>
+          <button
+            type="button"
+            className="chat-failed-dismiss"
+            aria-label="放弃这条消息"
+            title="放弃这条消息"
+            onClick={() => onInput('')}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+      ) : null}
+      <form className="chat-form" onSubmit={(event) => onSend(event)}>
         <input
           className="input"
           value={input}

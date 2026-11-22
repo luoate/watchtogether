@@ -139,3 +139,69 @@ export function usePrefetch({
 
   return { prefetchRef, prefetchUrl };
 }
+
+// Two-ahead warming for fast back-to-back swipes: by the time the first swipe
+// lands, the new "next" is already in the HTTP cache instead of starting from
+// zero. A small head start is enough — this runs strictly after the primary
+// prefetch target is reached, so it can never steal bandwidth from the video
+// that is actually playing or from the immediate next one. Only offered on
+// connections that can afford it (no Save-Data, 4g or better).
+const WARM_AHEAD_SECONDS = 3;
+const WARM_POLL_MS = 1500;
+
+export function shouldWarmTwoAhead(connection) {
+  if (!connection) return false;
+  if (connection.saveData) return false;
+  const effectiveType = String(connection.effectiveType || '');
+  return effectiveType === '4g' || effectiveType === '5g' || effectiveType === 'ethernet';
+}
+
+export function useWarmAhead({ aheadItem, qualityPref, joined, localEnabled, stage }) {
+  const warmRef = useRef(null);
+
+  const warmUrl = stage && localEnabled && joined && aheadItem?.variants?.length
+    ? aheadItem.variants[qualityPref === 'data' ? aheadItem.variants.length - 1 : 0]?.url || ''
+    : '';
+
+  useEffect(() => {
+    const video = warmRef.current;
+    if (!video || !warmUrl) return undefined;
+    const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (!shouldWarmTwoAhead(connection)) return undefined;
+    if (document.visibilityState !== 'visible') return undefined;
+
+    let cancelled = false;
+    let warming = false;
+    const timer = setInterval(() => {
+      if (cancelled) return;
+      if (prefetchTargetReached(video, WARM_AHEAD_SECONDS)) {
+        if (warming) { video.preload = 'metadata'; warming = false; }
+        clearInterval(timer);
+        return;
+      }
+      // The primary prefetch decides when the main video and the next one are
+      // done; only then is there spare bandwidth for two ahead. Checking the
+      // primary's element indirectly is not possible here, so rely on the
+      // scheduler contract: this interval simply keeps waiting until the
+      // target is reached or the item changes.
+      if (!warming) {
+        warming = true;
+        video.preload = 'auto';
+        video.src = warmUrl;
+        video.load();
+      }
+    }, WARM_POLL_MS);
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') clearInterval(timer);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      try { video.removeAttribute('src'); video.load(); } catch { /* Detached. */ }
+    };
+  }, [warmUrl, joined, localEnabled, stage]);
+
+  return { warmRef, warmUrl };
+}

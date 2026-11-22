@@ -29,6 +29,8 @@ function Player({
   // Player UI
   isFullscreen, theater, moreOpen, debugVisible, debugStore, qualityPref,
   localRate,
+  // Native video fullscreen availability (iPhone Safari only)
+  nativeFullscreenAvailable, nativeFullscreenActive,
   favoriteActive, followAuthorActive, exploreNextBusy, agentConnected,
   queueLength, queueCursor, maxQueueItems, exploreNextLimit,
   syncLabel, syncTone, syncTitle,
@@ -624,6 +626,20 @@ function Player({
             >
               <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
             </button>
+            {nativeFullscreenAvailable ? (
+              // iPhone Safari only: the native video fullscreen is the only
+              // path that offers the floating picture-in-picture window when
+              // the user switches away. Hidden entirely on other platforms.
+              <button
+                type="button"
+                className="icon-button native-fullscreen-button"
+                onClick={() => api.current.toggleNativeVideoFullscreen()}
+                title={nativeFullscreenActive ? '退出系统全屏' : '系统全屏：切走时会出现悬浮小窗'}
+                aria-label={nativeFullscreenActive ? '退出系统全屏' : '系统全屏'}
+              >
+                <Icon name={nativeFullscreenActive ? 'minimize' : 'maximize'} size={18} />
+              </button>
+            ) : null}
             {stageMode ? (
               // Desktop only (hidden by CSS on phones, where the shell already
               // is the page): hides the top bar and panel column.

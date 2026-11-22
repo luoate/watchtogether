@@ -35,7 +35,7 @@ export const MAX_FEED_BATCH = 12;
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_ENVELOPE_BYTES = 64 * 1024;
-export const ENVELOPE_LOG_LIMIT = 500;
+export const ENVELOPE_LOG_LIMIT = 1000;
 export const ROOM_CAPACITY = 3;
 export const ROOM_ID_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 

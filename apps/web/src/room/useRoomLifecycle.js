@@ -36,14 +36,16 @@ export function useRoomLifecycle(deps) {
   const clientSeqRef = useRef(Number(sessionStorage.getItem('wt:clientSeq') || 0));
 
   function retryRoomConnection() {
-    const { roomClosedRef, socketRef, setRoomState, setJoinConnecting, pingClock } = depsRef.current;
+      const {
+        roomClosedRef, socketRef, setRoomState, setJoinConnecting, pingClock, warmClock,
+      } = depsRef.current;
     if (roomClosedRef.current) return;
     const socket = socketRef.current;
     if (socket?.active) {
       setRoomState('reconnecting');
       setJoinConnecting(true);
       socket.connect?.();
-      pingClock();
+      warmClock();
       return;
     }
     socketRef.current?.disconnect();
@@ -58,7 +60,7 @@ export function useRoomLifecycle(deps) {
       cipherRef, socketRef, roomClosedRef, joinedRef, clientIdRef, sessionIdRef,
       clockSampleAtRef, clockSamplesRef, clockPingRef, replayingRef,
       agentConnectedRef, presenceUsersRef, peerSeenRef, playbackRef,
-      pingClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast,
+      pingClock, warmClock, handleEnvelope, applyPlayback, scheduleSeenBroadcast,
       setStatus, setRoomState, setJoinConnecting, setClockState, setJoined,
       setParticipants, setAgentConnected, envelopeLog,
     } = depsRef.current;
@@ -107,7 +109,7 @@ export function useRoomLifecycle(deps) {
           }
         },
       );
-      pingClock();
+      warmClock();
     });
 
     const ingress = serialIngress();
@@ -148,7 +150,7 @@ export function useRoomLifecycle(deps) {
           ? '已加入房间'
           : '已加入房间，等待电脑端上线',
       );
-      pingClock();
+      warmClock();
       applyPlayback(playbackRef.current);
       scheduleSeenBroadcast(500);
       }).catch(() => { replayingRef.current = false; setStatus('房间状态恢复失败，请重试连接'); });
@@ -210,7 +212,7 @@ export function useRoomLifecycle(deps) {
       clockSampleAtRef.current = 0;
       setClockState('stale');
       setStatus('房间连接已恢复');
-      void ingress(async () => { await requestRecovery(); pingClock(); applyPlayback(playbackRef.current); });
+      void ingress(async () => { await requestRecovery(); warmClock(); applyPlayback(playbackRef.current); });
     });
 
     socket.on('room:closed', (payload) => {

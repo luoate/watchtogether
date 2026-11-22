@@ -1,6 +1,7 @@
-// Envelope diagnostics live outside React state: the room keeps a 500-entry
-// log, and copying that array on every message re-rendered the whole room.
-// The settings tab only shows the count and the last few entries.
+// Envelope diagnostics live outside React state: the room keeps an
+// ENVELOPE_LOG_LIMIT-entry log, and copying that array on every message
+// re-rendered the whole room. The settings tab only shows the count and the
+// last few entries.
 
 import { ENVELOPE_LOG_LIMIT } from '@wt/shared';
 import { createValueStore } from './position-store.js';

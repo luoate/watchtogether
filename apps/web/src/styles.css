@@ -2194,6 +2194,50 @@ textarea.input {
   gap: 6px;
 }
 
+.chat-failed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.chat-failed-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-failed .request-retry {
+  min-height: 36px;
+}
+
+.chat-failed-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text-3);
+  font: inherit;
+}
+
+.chat-failed-dismiss:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
 .chat-form .input {
   min-height: 38px;
   padding: 8px 10px;
