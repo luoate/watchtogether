@@ -111,6 +111,7 @@ import { clockIsFresh, playbackCorrection, NOOP_DRIFT_MS, START_GRACE_MS } from 
 import { READY_MS, createIntentClock, createRoomState, acceptIntent, eventFields, generationOf, eligiblePeers } from './room-sync.js';
 import {
   peerPlaybackLabel,
+  peerWatchInfo,
   localPlaybackLabel,
   localPlaybackState,
   roomStateInfo,
@@ -1087,7 +1088,8 @@ function Room({ roomId, account, onLogout, shell = '' }) {
   const futureStartRef = hookFutureStartRef;
   const playbackRef = hookPlaybackRef;
 
-  const [, setPeerStatusTick] = useState(0);
+  const [peerStatusTick, setPeerStatusTick] = useState(0);
+  const [waitingForPeers, setWaitingForPeers] = useState(false);
 
   useEffect(() => {
     roleRef.current = role;
@@ -1442,6 +1444,9 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     ({ items, index } = trimPlayed(items, index));
     const item = items[index];
     if (!item) return;
+    // Recovery and mid-video joins hand in the room's live position so the
+    // first frame lands there instead of flashing 0:00.
+    const initialPositionMs = Math.max(0, Number(options.initialPositionMs) || 0);
     // Clear all seek timers (hook's two + the room broadcast coalescer).
     if (seekFallbackTimerRef.current) { clearTimeout(seekFallbackTimerRef.current); seekFallbackTimerRef.current = null; }
     if (seekKeyDebounceRef.current) { clearTimeout(seekKeyDebounceRef.current); seekKeyDebounceRef.current = null; }
@@ -1453,7 +1458,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     currentItemRef.current = item;
     setCurrentItem(item);
     setVariantIndex(preferredVariantIndex(item));
-    setPositionMs(0);
+    setPositionMs(initialPositionMs);
     setDuration(0);
     setBuffering(false);
     bufferingRef.current = false;
@@ -1468,7 +1473,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     const initial = {
       itemId: item.id,
       generation: options.generation || roomSyncRef.current.generation,
-      positionMs: 0,
+      positionMs: initialPositionMs,
       paused: Boolean(options.paused),
       anchorServerMs: Number(options.anchorServerMs) || serverNow(),
       rate: 1,
@@ -1476,9 +1481,9 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     };
     playbackRef.current = initial;
     // The element is still loading, and the clock may be mid-calibration; keep
-    // automatic corrections away for a few seconds so the opening frames do not
-    // jump back to 0.
-    startGraceUntilRef.current = serverNow() + 4000;
+    // automatic hard seeks away for a moment so the opening frames do not jump
+    // back to 0. Rate nudges still run, so a late viewer converges fast.
+    startGraceUntilRef.current = serverNow() + START_GRACE_MS;
     localAnchorRef.current = { at: Date.now(), anchorServerMs: initial.anchorServerMs };
     setPlayback(initial);
   }
@@ -2733,6 +2738,20 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     if (soloRoomRef.current && localRate !== 1) {
       try { video.playbackRate = localRate; } catch { /* Not ready yet. */ }
     }
+    // Shared rooms: land on the room's live position before the first frame
+    // moves. This is the one moment a seek is invisible — the picture has not
+    // started yet — so a late joiner or a slow follower never flashes 0:00 or
+    // starts a second behind.
+    if (!soloRoomRef.current && !seekingRef.current && playbackRef.current) {
+      const target = roomPositionMs(playbackRef.current, serverNow()) / 1000;
+      const limit = Number.isFinite(video.duration) && video.duration > 0
+        ? Math.max(0, video.duration - 0.1) : target;
+      const aligned = Math.min(target, limit);
+      if (Number.isFinite(aligned) && aligned > 0.35
+        && Math.abs(video.currentTime - aligned) > 0.35) {
+        try { video.currentTime = aligned; } catch { /* Not seekable yet. */ }
+      }
+    }
     if (!seekingRef.current) applyPlayback(playbackRef.current);
   }
 
@@ -2948,6 +2967,9 @@ function Room({ roomId, account, onLogout, shell = '' }) {
       sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef });
       publishStatus();
       tickCoordination();
+      // Surface a coordinated switch while the room waits for every device to
+      // buffer to the same point; the value only flips when waiting starts/ends.
+      setWaitingForPeers(Boolean(waitRef.current));
       if (seekingRef.current) return;
       const video = videoRef.current;
       const current = playbackRef.current;
@@ -3025,7 +3047,9 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     localEnabled: localPlaybackEnabled,
     isSoloRoom,
     targetSeconds: recommendation.settings.prefetchTargetSeconds,
-    minStartSeconds: stage && isSoloRoom ? 0.8 : recommendation.settings.prefetchMinStartSeconds,
+    // Every theater room benefits: someone is likely to swipe to the next clip
+    // within a second or two, so warm it early instead of after three seconds.
+    minStartSeconds: stage ? 0.8 : recommendation.settings.prefetchMinStartSeconds,
   });
 
   // Warm the poster two slots ahead in stage mode so fast back-to-back swipes
@@ -3295,10 +3319,17 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     clockFresh: clockState === 'fresh' && clockIsFresh(clockSampleAtRef.current, Date.now()),
   });
   const roomStatus = roomStateInfo(roomState);
+  // peerStatusTick re-renders this view whenever a peer's STATUS lands, so the
+  // member menu and sync hint stay live without polling React state.
+  void peerStatusTick;
+  const peerWatch = isSoloRoom
+    ? { count: 0, detail: '' }
+    : peerWatchInfo(people, peerStatusRef.current, serverNow(), clientIdRef.current);
   const syncStatus = syncStateInfo({
     roomState,
     localState: playbackState,
     sharedPaused: playback?.paused !== false,
+    waitingForPeers: waitingForPeers && !isSoloRoom,
   });
   // Action bag for the memoized Player, read through api.current at call time.
   playerApiRef.current = {
@@ -3413,6 +3444,12 @@ function Room({ roomId, account, onLogout, shell = '' }) {
           />
         </div>
         <div className="topbar-right">
+          {waitingForPeers && !isSoloRoom ? (
+            <span className="room-state pending peer-sync-chip" title="正在等待所有设备缓冲到同一进度后同时开播">
+              <span className="status-dot pending" />
+              <span>等待同伴就绪</span>
+            </span>
+          ) : null}
           <span
             className={`room-state ${roomStatus.tone}`}
             title="房间连接状态，不代表所有成员都已同步"
@@ -3588,7 +3625,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
                 exploreNextLimit={recommendation.settings.exploreNextLimit}
                 syncLabel={syncStatus.label}
                 syncTone={syncStatus.tone}
-                syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}`}
+                syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}${peerWatch.detail ? `；同伴${peerWatch.detail}` : ''}`}
               />
 
               {/* display: contents in the classic shell, so the wrapper is

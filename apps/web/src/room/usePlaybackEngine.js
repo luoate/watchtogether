@@ -159,7 +159,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
   // applyPlayback: accepts all deps as explicit params so the hook doesn't import
   // App.jsx internals but still closes over playback/seeking/buffering refs.
   // App.jsx passes its own refs here at each call site.
-  function applyPlayback(next, { sampled = false, force = false } = {},
+  function applyPlayback(next, { sampled = false, force = false, pauseAlign = false } = {},
     { serverNow, clockSampleAtRef, setClockState, currentItemRef,
       localPlaybackEnabledRef, soloRoomRef, replayingRef, roomClosedRef, socketRef } = {}
   ) {
@@ -202,6 +202,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
       force: force || followPendingRef.current,
       ended: video.ended,
       graceUntil: startGraceUntilRef.current,
+      pauseAlign,
     }, correctionRef.current);
     correctionRef.current = decision.state;
     try {

@@ -3,6 +3,7 @@ import {
   EMERGENCY_SEEK_MS,
   END_GUARD_MS,
   NOOP_DRIFT_MS,
+  PAUSE_ALIGN_MS,
   PAUSED_SEEK_MS,
   SEEK_BACKWARD_MS,
   SEEK_COOLDOWN_MS,
@@ -21,7 +22,8 @@ assert.equal(SEEK_BACKWARD_MS, 12000);
 assert.equal(EMERGENCY_SEEK_MS, 30000);
 assert.equal(SEEK_COOLDOWN_MS, 10000);
 assert.equal(PAUSED_SEEK_MS, 2000);
-assert.equal(START_GRACE_MS, 2500);
+assert.equal(PAUSE_ALIGN_MS, 250);
+assert.equal(START_GRACE_MS, 1500);
 assert.equal(END_GUARD_MS, 1000);
 
 assert(clockIsFresh(1000, 2000));
@@ -65,6 +67,15 @@ assert.equal(playbackCorrection({ ...input, playback: { ...playback, paused: tru
 assert.equal(playbackCorrection({ ...input, playback: { ...playback, paused: true }, currentTime: 8 }).action, 'seek');
 assert.equal(playbackCorrection({ ...input, playback: { ...playback, paused: true }, duration: 20, currentTime: 19.5 }).action, 'none');
 
+// A fresh remote pause freezes everyone on the same frame: it aligns to a
+// quarter second instead of the steady-state two, and it also applies while a
+// startup grace is running.
+const pausedRoom = { ...playback, paused: true };
+assert.equal(playbackCorrection({ ...input, playback: pausedRoom, currentTime: 9.6 }).action, 'none');
+assert.equal(playbackCorrection({ ...input, playback: pausedRoom, currentTime: 9.6, pauseAlign: true }).action, 'seek');
+assert.equal(playbackCorrection({ ...input, playback: pausedRoom, currentTime: 9.8, pauseAlign: true }).action, 'none');
+assert.equal(playbackCorrection({ ...input, playback: pausedRoom, currentTime: 9.6, pauseAlign: true, graceUntil: 5000 }).action, 'seek');
+
 // A finished element is never moved automatically; an explicit request still
 // works, and the end guard also stops automatic seeks in the last second.
 assert.equal(playbackCorrection({ ...input, currentTime: 2, ended: true }).action, 'none');
@@ -76,12 +87,14 @@ assert.notEqual(playbackCorrection(nearEnd, nearEndFirst.state).action, 'seek');
 const targetNearEnd = { ...input, playback: { ...playback, positionMs: 19_500 }, duration: 20, currentTime: 5 };
 assert.notEqual(playbackCorrection(targetNearEnd, playbackCorrection(targetNearEnd).state).action, 'seek');
 
-// Startup grace suppresses hard seeks (and rate nudges); an explicit
-// follow/seek request overrides it.
+// Startup grace suppresses hard seeks but still lets a rate nudge converge a
+// late viewer; an explicit follow/seek request overrides it.
 const grace = { ...input, currentTime: 2, graceUntil: 5000 };
 const graceFirst = playbackCorrection(grace);
 assert.equal(graceFirst.action, 'none');
-assert.equal(playbackCorrection(grace, graceFirst.state).action, 'none');
+const graceSecond = playbackCorrection(grace, graceFirst.state);
+assert.equal(graceSecond.action, 'rate');
+assert.equal(graceSecond.rate, 1.06);
 assert.equal(playbackCorrection({ ...grace, force: true }).action, 'seek');
 
 // A future anchor waits, and duration clamps the target inside the media.

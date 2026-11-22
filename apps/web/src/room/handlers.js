@@ -282,21 +282,26 @@ function handlePlayback(event, envelope, ctx) {
     updatedBy: event.updatedBy || envelope.senderId,
   };
 
-  // A pause broadcast that arrived late describes where playback was, not where
-  // it now is. Keep the pause but stay at the local frame instead of rewinding.
   const video = videoRef.current;
   const envelopeAge = serverNow() - (Number(envelope.serverTime) || serverNow());
+  // A fresh pause should freeze every device on the same frame, so the first
+  // correction after the transition may align far tighter than the steady
+  // state allows. A late packet keeps the local frame instead.
+  const wasPlaying = playbackRef.current?.paused === false;
+  // A pause broadcast that arrived late describes where playback was, not where
+  // it now is. Keep the pause but stay at the local frame instead of rewinding.
   if (next.paused && video && Number.isFinite(video.currentTime)
     && envelopeAge > 2000 && video.currentTime > 0
     && rpm(next, serverNow) / 1000 < video.currentTime - 1.2) {
     next.positionMs = Math.round(video.currentTime * 1000);
     next.anchorServerMs = serverNow();
   }
+  const pauseAlign = next.paused && wasPlaying && envelopeAge <= 2000;
 
   return () => {
     playbackRef.current = next;
     setPlayback(next);
-    if (!replayingRef.current) applyPlayback(next, { force: event.seek === true });
+    if (!replayingRef.current) applyPlayback(next, { force: event.seek === true, pauseAlign });
   };
 }
 

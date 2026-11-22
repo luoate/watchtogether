@@ -5,6 +5,11 @@
 // snaps back to 1s so a peer's pause still lands within one interval.
 const IDLE_DELAYS = [1000, 2000, 3000];
 const HIDDEN_DELAY_MS = 5000;
+// Just after the room produces a message (a switch, pause, scrub or chat) the
+// other viewers are about to act too, so poll faster for a short window
+// instead of making every follow-up wait out the full second.
+const BURST_DELAY_MS = 350;
+const BURST_MS = 5000;
 
 export class PollSession {
   constructor(base, input, handlers = {}) {
@@ -19,6 +24,7 @@ export class PollSession {
     this.controller = new AbortController();
     this.recoveryPending = false;
     this.idlePolls = 0;
+    this.burstUntil = 0;
     this.wakeRequested = false;
     this.hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     if (typeof document !== 'undefined') {
@@ -81,7 +87,10 @@ export class PollSession {
         this.errorDelay = 1000;
         const alone = !(update.participants || []).some(p => p.clientId !== this.input.clientId);
         this.idlePolls = alone ? Math.min(this.idlePolls + 1, IDLE_DELAYS.length - 1) : 0;
+        if (alone) this.burstUntil = 0;
+        else if ((update.envelopes || []).length) this.burstUntil = Date.now() + BURST_MS;
         delay = IDLE_DELAYS[this.idlePolls];
+        if (this.burstUntil > Date.now()) delay = Math.min(delay, BURST_DELAY_MS);
         if (this.hidden) delay = Math.max(delay, HIDDEN_DELAY_MS);
       } catch (error) {
         if (!this.active) return;

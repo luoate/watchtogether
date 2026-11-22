@@ -9,7 +9,10 @@ export const SEEK_BACKWARD_MS = 12000;
 export const EMERGENCY_SEEK_MS = 30000;
 export const SEEK_COOLDOWN_MS = 10000;
 export const PAUSED_SEEK_MS = 2000;
-export const START_GRACE_MS = 2500;
+// A remote pause freezes everyone on the same frame instead of tolerating the
+// loose steady-state dead zone.
+export const PAUSE_ALIGN_MS = 250;
+export const START_GRACE_MS = 1500;
 export const END_GUARD_MS = 1000;
 
 export function clockIsFresh(sampleAt, now) {
@@ -24,7 +27,7 @@ export function clockIsFresh(sampleAt, now) {
 export function playbackCorrection(input, previous = {}) {
   const { playback, now, currentTime = 0, duration, ready = false,
     blocked = false, clockFresh = false, force = false, sampled = false,
-    ended = false, graceUntil = 0 } = input;
+    ended = false, graceUntil = 0, pauseAlign = false } = input;
   const rate = playback?.rate || 1;
   const raw = roomPositionMs(playback, now) / 1000;
   const target = Math.max(0, Number.isFinite(duration) && duration > 0 ? Math.min(raw, Math.max(0, duration - 0.05)) : raw);
@@ -49,8 +52,10 @@ export function playbackCorrection(input, previous = {}) {
     state.nudging = false;
     return { ...result, action: 'seek' };
   }
-  if (ended || nearEnd || now < graceUntil) return result;
-  if (magnitudeMs <= NOOP_DRIFT_MS) {
+  // The startup grace only holds back hard seeks; a rate nudge may converge a
+  // late viewer from the first second instead of waiting the window out.
+  if (ended || nearEnd) return result;
+  if (magnitudeMs <= NOOP_DRIFT_MS && !pauseAlign) {
     state.nudging = false;
     state.samples = 0;
     state.sampleDirection = 0;
@@ -74,12 +79,15 @@ export function playbackCorrection(input, previous = {}) {
   // seek. Sustained drift may still be corrected by a rate nudge.
   const inGrace = now < graceUntil;
   if (playback.paused) {
-    if (inGrace) return result;
+    if (inGrace && !pauseAlign) return result;
     // A delayed "paused at the end" broadcast must not drag a viewer across
     // the last second of the video, and small pause offsets are not worth a
-    // visible jump.
-    if (magnitudeMs < PAUSED_SEEK_MS || nearEnd) return result;
-    if (now - (state.lastSeekAt ?? -Infinity) >= SEEK_COOLDOWN_MS) {
+    // visible jump. An explicit remote pause is different: everyone should
+    // freeze on the same picture, so it aligns down to a quarter second and
+    // skips the steady-state cooldown.
+    const pauseTolerance = pauseAlign ? PAUSE_ALIGN_MS : PAUSED_SEEK_MS;
+    if (magnitudeMs < pauseTolerance || nearEnd) return result;
+    if (pauseAlign || now - (state.lastSeekAt ?? -Infinity) >= SEEK_COOLDOWN_MS) {
       state.lastSeekAt = now;
       state.samples = 0;
       state.sampleDirection = 0;

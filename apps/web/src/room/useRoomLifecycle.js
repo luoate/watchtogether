@@ -289,6 +289,8 @@ export function useRoomLifecycle(deps) {
   // prefix is only history. Sending all 20 kept entries would push a large
   // queue past the 46KB signal cap, so recovery carries the last 10.
   const RECOVERY_PLAYED_ITEMS = 10;
+  // How long to wait for the remaining peers after the first reply landed.
+  const RECOVERY_EARLY_MS = 250;
 
   function recoveryBundle() {
     const { queueRef, queueCursorRef, playbackRef, roomSyncRef } = depsRef.current;
@@ -304,13 +306,30 @@ export function useRoomLifecycle(deps) {
     const {
       socketRef, roomClosedRef, roomSyncRef, recoveryRef, clientIdRef, sessionIdRef,
       intentClockRef, commitQueue, queueCursorRef, setQueueCursor, currentItemRef,
-      setCurrentItem, playbackRef, setPlayback, showItem, setStatus,
+      setCurrentItem, playbackRef, setPlayback, showItem, setStatus, serverNow,
+      participantsRef,
     } = depsRef.current;
     if (!socketRef.current?.signalSupported) return;
-    const pending = { requestId: randomId('sync-'), revision: roomSyncRef.current.revision, best: null };
+    const pending = { requestId: randomId('sync-'), revision: roomSyncRef.current.revision, best: null, responses: 0 };
     recoveryRef.current = pending;
+    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+    pending.expected = Math.max(1, (participantsRef?.current || [])
+      .filter(p => !p.isComputer && `${p.clientId}/${p.sessionId}` !== self).length);
+    // Any joined viewer may answer. Stop waiting as soon as everyone replied,
+    // or shortly after the first reply arrives, instead of always burning the
+    // full window — a two-person room reconnects in a few hundred milliseconds.
+    const settled = new Promise(resolve => {
+      pending.finish = () => {
+        if (pending.done) return;
+        pending.done = true;
+        clearTimeout(pending.quietTimer);
+        clearTimeout(pending.deadlineTimer);
+        resolve();
+      };
+    });
+    pending.deadlineTimer = setTimeout(pending.finish, RECOVERY_MS);
     await sendSignal({ type: 'SYNC_REQUEST', requestId: pending.requestId, targetClient: clientIdRef.current, targetSession: sessionIdRef.current }, 'request');
-    await new Promise(resolve => setTimeout(resolve, RECOVERY_MS));
+    await settled;
     if (recoveryRef.current !== pending || roomClosedRef.current) return;
     recoveryRef.current = null;
     const state = pending.best;
@@ -322,7 +341,14 @@ export function useRoomLifecycle(deps) {
       roomSyncRef.current.versions = state.versions;
       roomSyncRef.current.generation = state.generation;
       if (!state.playback) { commitQueue([]); queueCursorRef.current = -1; setQueueCursor(-1); currentItemRef.current = null; setCurrentItem(null); playbackRef.current = null; setPlayback(null); return; }
-      showItem(items, state.index, { paused: true, generation: state.generation });
+      // Land on the room's live position from the first frame instead of
+      // flashing 0:00 before the correction loop catches up.
+      showItem(items, state.index, {
+        paused: true,
+        generation: state.generation,
+        anchorServerMs: state.playback.anchorServerMs,
+        initialPositionMs: roomPositionMs(state.playback, serverNow()),
+      });
       playbackRef.current = state.playback;
       setPlayback(state.playback);
     } else if (!currentItemRef.current) setStatus('恢复窗口结束，房间播放状态未知');
@@ -355,6 +381,9 @@ export function useRoomLifecycle(deps) {
         if (!pending || event.requestId !== pending.requestId || event.targetClient !== clientIdRef.current || event.targetSession !== sessionIdRef.current) return;
         if (recoveryWins(roomSyncRef.current, event.state, pending.revision, MAX_QUEUE_ITEMS)
           && (!pending.best || recoveryWins({ ...roomSyncRef.current, versions: pending.best.versions }, event.state, pending.revision, MAX_QUEUE_ITEMS))) pending.best = event.state;
+        pending.responses = (pending.responses || 0) + 1;
+        if (pending.responses >= (pending.expected || 1)) pending.finish?.();
+        else if (!pending.quietTimer) pending.quietTimer = setTimeout(() => pending.finish?.(), RECOVERY_EARLY_MS);
       }
     } catch { /* Ephemeral corruption must not poison durable replay. */ }
   }

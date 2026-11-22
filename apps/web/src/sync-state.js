@@ -10,7 +10,27 @@ export function peerPlaybackLabel(record, now, participant) {
   if (s.buffering) return '缓冲中';
   if (!s.clockFresh) return '等待时钟';
   if (!s.ready) return '正在追赶进度';
-  return s.paused ? '已暂停（采样）' : '播放中（采样）';
+  return s.paused ? '已暂停' : '播放中';
+}
+
+// Summarizes viewers whose playback needs attention, for the top bar. A solo
+// room has nobody to report.
+export function peerWatchInfo(people, statuses, now, ownClientId) {
+  let buffering = 0;
+  let gesture = 0;
+  let catching = 0;
+  for (const person of people || []) {
+    if (person.isComputer || person.clientId === ownClientId) continue;
+    const label = peerPlaybackLabel(statuses?.get(person.clientId), now, person);
+    if (label === '缓冲中') buffering += 1;
+    else if (label === '需要点击播放') gesture += 1;
+    else if (label === '正在追赶进度') catching += 1;
+  }
+  const parts = [];
+  if (buffering) parts.push(`${buffering} 位缓冲中`);
+  if (gesture) parts.push(`${gesture} 位等待点击`);
+  if (catching) parts.push(`${catching} 位追赶中`);
+  return { count: buffering + gesture + catching, detail: parts.join('，') };
 }
 
 export const ROOM_STATE_LABELS = {
@@ -75,10 +95,14 @@ export function syncStateInfo({
   roomState = 'idle',
   localState = 'empty',
   sharedPaused = true,
+  waitingForPeers = false,
 } = {}) {
   if (roomState !== 'connected') {
     const room = roomStateInfo(roomState);
     return { label: room.label, tone: room.tone, detail: '房间连接状态' };
+  }
+  if (waitingForPeers) {
+    return { label: '等待同伴就绪', tone: 'pending', detail: '所有设备缓冲到同一进度后同时开播' };
   }
   const playback = localPlaybackLabel(localState);
   if (localState === 'playing' || localState === 'paused') {
