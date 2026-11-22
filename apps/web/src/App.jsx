@@ -987,6 +987,8 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     soundEnabledRef: hookSoundEnabledRef,
     userMutedRef: hookUserMutedRef,
     futureStartRef: hookFutureStartRef,
+    selfPauseAtRef,
+    selfPlayAtRef,
     playback,
     setPlayback,
     autoplayBlocked,
@@ -1430,24 +1432,6 @@ function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const [currentItem, setCurrentItem] = useState(null);
-
-  // iPhone Safari fullscreen happens on the <video> element itself and never
-  // fires the document-level events above. Track the element's own events so
-  // the fullscreen button reflects (and can exit) the native state. Declared
-  // after currentItem: reading its id here would otherwise hit the TDZ from
-  // effects above (this crashed Room on mount at one point).
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || typeof video.addEventListener !== 'function') return undefined;
-    function onBegin() { setIsFullscreen(true); }
-    function onEnd() { setIsFullscreen(false); }
-    video.addEventListener('webkitbeginfullscreen', onBegin);
-    video.addEventListener('webkitendfullscreen', onEnd);
-    return () => {
-      video.removeEventListener('webkitbeginfullscreen', onBegin);
-      video.removeEventListener('webkitendfullscreen', onEnd);
-    };
-  }, [currentItem?.id]);
 
   // Moving to another video ends the follow insertion chain: the next enqueued
   // follow video goes right after whatever is playing then.
@@ -2321,6 +2305,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     if (!video || !playbackRef.current) return;
     const nextPaused = !video.paused;
     if (nextPaused) {
+      selfPauseAtRef.current = Date.now();
       video.pause();
       setStatus('已暂停');
     } else {
@@ -2329,6 +2314,42 @@ function Room({ roomId, account, onLogout, shell = '' }) {
       setStatus(isSoloRoom ? '正在播放' : '正在同步播放');
     }
     broadcastPlayback({ paused: nextPaused });
+  }
+
+  // Native media controls (iOS video fullscreen, the lock screen) pause and
+  // resume the element directly, bypassing togglePlay. Without these the room
+  // keeps the old state and the next correction tick undoes the change.
+  function handleMediaPause() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (Date.now() - selfPauseAtRef.current < 1200) return;
+    if (!localPlaybackEnabledRef.current) return;
+    // Reaching the end of the media fires pause before ended, with ended
+    // already true; that is the queue's business, not a viewer pausing.
+    if (video.ended) return;
+    // A source swap (next item, queue cleared, host playback off) also pauses.
+    if (!video.getAttribute('src') || video.readyState === 0) return;
+    // A backgrounded tab pauses by itself; that must not pause the room.
+    if (document.visibilityState !== 'visible' && !video.webkitDisplayingFullscreen) return;
+    const current = playbackRef.current;
+    if (!current || current.paused) return;
+    if (video.dataset.itemId !== currentItemRef.current?.id) return;
+    broadcastPlayback({ paused: true });
+    setStatus('已暂停');
+  }
+
+  function handleMediaPlay() {
+    const video = videoRef.current;
+    if (!video) return;
+    if (Date.now() - selfPlayAtRef.current < 1200) return;
+    if (!localPlaybackEnabledRef.current) return;
+    if (!video.getAttribute('src') || video.readyState === 0) return;
+    if (document.visibilityState !== 'visible' && !video.webkitDisplayingFullscreen) return;
+    const current = playbackRef.current;
+    if (!current || !current.paused) return;
+    if (video.dataset.itemId !== currentItemRef.current?.id) return;
+    broadcastPlayback({ paused: false });
+    setStatus('正在同步播放');
   }
 
   function toggleMute() {
@@ -3406,7 +3427,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
   // Action bag for the memoized Player, read through api.current at call time.
   playerApiRef.current = {
     setLoading, setBuffering, setMediaError, setIsMuted, setAutoplayBlocked, setSoundPrompt,
-    setMoreOpen, setBulkOpen, setDebugVisible,
+    setMoreOpen, setBulkOpen, setDebugVisible, setIsFullscreen,
     applyPlayback,
     serverNow,
     sampleMedia: () => sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef }),
@@ -3430,6 +3451,8 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     resumeFromGesture,
     togglePlay,
     toggleMute,
+    handleMediaPause,
+    handleMediaPlay,
     changeVolume,
     toggleFullscreen,
     toggleNativeVideoFullscreen,

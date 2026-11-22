@@ -74,6 +74,23 @@ function Player({
     if (input.value !== next) input.value = next;
   }, [positionMs, duration, seekInputRef, seekingRef]);
 
+  // iPhone Safari fullscreen happens on the <video> element itself and never
+  // fires document-level events. Bind to the element here because the element
+  // is replaced whenever the generation key changes; an effect keyed only by
+  // the item id would keep listening on the detached one.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || typeof video.addEventListener !== 'function') return undefined;
+    const onBegin = () => api.current.setIsFullscreen(true);
+    const onEnd = () => api.current.setIsFullscreen(false);
+    video.addEventListener('webkitbeginfullscreen', onBegin);
+    video.addEventListener('webkitendfullscreen', onEnd);
+    return () => {
+      video.removeEventListener('webkitbeginfullscreen', onBegin);
+      video.removeEventListener('webkitendfullscreen', onEnd);
+    };
+  }, [api, videoRef, generation, localPlaybackEnabled]);
+
   // The picture itself. In stage mode it is slotted into the middle card of
   // the rail, so only the current item ever owns a decoder.
   const media = localPlaybackEnabled ? (
@@ -129,6 +146,9 @@ function Player({
         // mediaSample feeds the idle timer and the stage badge; without this
         // the last timeupdate would keep reporting "playing" after a pause.
         api.current.sampleMedia();
+        // A pause from the native player (iOS fullscreen) must reach the room,
+        // otherwise the correction tick starts the video again right away.
+        api.current.handleMediaPause();
       }}
       onPlay={() => {
         const video = videoRef.current;
@@ -138,6 +158,7 @@ function Player({
           api.current.setAutoplayBlocked(false);
           api.current.setSoundPrompt(false);
         }
+        api.current.handleMediaPlay();
       }}
       onVolumeChange={() => {
         const video = videoRef.current;
@@ -632,12 +653,12 @@ function Player({
               // the user switches away. Hidden entirely on other platforms.
               <button
                 type="button"
-                className="icon-button native-fullscreen-button"
+                className={`icon-button native-fullscreen-button${nativeFullscreenActive ? ' active' : ''}`}
                 onClick={() => api.current.toggleNativeVideoFullscreen()}
                 title={nativeFullscreenActive ? '退出系统全屏' : '系统全屏：切走时会出现悬浮小窗'}
                 aria-label={nativeFullscreenActive ? '退出系统全屏' : '系统全屏'}
               >
-                <Icon name={nativeFullscreenActive ? 'minimize' : 'maximize'} size={18} />
+                <Icon name="picture-in-picture" size={18} />
               </button>
             ) : null}
             {stageMode ? (

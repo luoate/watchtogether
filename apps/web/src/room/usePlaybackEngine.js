@@ -30,6 +30,12 @@ export function usePlaybackEngine({ videoRef }) {
 
   const futureStartRef = useRef(0);
 
+  // Timestamps of the pause/play calls this app makes itself. Native media
+  // controls (iOS fullscreen, lock screen) fire the same events, and the room
+  // must only follow the ones the viewer triggered there.
+  const selfPauseAtRef = useRef(0);
+  const selfPlayAtRef = useRef(0);
+
   // ── React state ───────────────────────────────────────────────────────────
 
   const [playback, setPlayback] = useState(null);
@@ -113,6 +119,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
       video.muted = false;
     }
     try {
+      selfPlayAtRef.current = Date.now();
       await video.play();
       setIsMuted(video.muted);
       if (video.muted) {
@@ -167,7 +174,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     if (soloRoomRef.current) {
       const video = videoRef.current;
       if (!video || !next || video.dataset.itemId !== next.itemId) return false;
-      if (next.paused) { if (!video.paused) video.pause(); }
+      if (next.paused) { if (!video.paused) { selfPauseAtRef.current = Date.now(); video.pause(); } }
       else if (video.paused && !video.ended && !autoplayBlockedRef.current) {
         void playVideo({ localPlaybackEnabledRef });
       }
@@ -177,6 +184,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     if (!video || !next || next.itemId !== currentItemRef.current?.id) return false;
     if (video.dataset.itemId !== next.itemId) return false;
     if (!next.paused && next.anchorServerMs > serverNow()) {
+      selfPauseAtRef.current = Date.now();
       video.pause();
       clearTimeout(futureStartRef.current);
       futureStartRef.current = setTimeout(() => {
@@ -186,7 +194,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
       }, Math.min(2000, Math.max(0, next.anchorServerMs - serverNow())));
       return false;
     }
-    if (next.paused && !video.paused) video.pause();
+    if (next.paused && !video.paused) { selfPauseAtRef.current = Date.now(); video.pause(); }
     const now = Date.now();
     const fresh = clockIsFresh(clockSampleAtRef?.current ?? 0, now) && socketRef?.current?.connected;
     if (!fresh) setClockState('stale');
@@ -256,6 +264,8 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     soundEnabledRef,
     userMutedRef,
     futureStartRef,
+    selfPauseAtRef,
+    selfPlayAtRef,
 
     // React state
     playback,

@@ -4843,7 +4843,8 @@ html[data-theme="light"] .stage-ambient {
 .stage-shell .transport-group.end .volume-control { order: 4; }
 .stage-shell .transport-group.end .menu-anchor { order: 5; }
 .stage-shell .transport-group.end .fullscreen-button { order: 6; }
-.stage-shell .transport-group.end .follow-button { order: 7; }
+.stage-shell .transport-group.end .native-fullscreen-button { order: 7; }
+.stage-shell .transport-group.end .follow-button { order: 8; }
 
 .stage-shell .stage-dock {
   right: 74px;
