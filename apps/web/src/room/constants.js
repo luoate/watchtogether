@@ -14,7 +14,7 @@ export const PREFETCH_MIN_START_SECONDS = 3;
 export const MAX_SEARCH_QUERY = 120;
 
 /** Display label for each room mode; unknown modes fall back to the raw value. */
-export const ROOM_MODE_LABEL = { solo: '单人', shared: '一起看', public: '公开' };
+export const ROOM_MODE_LABEL = { solo: '私人', shared: '一起看', public: '公开' };
 
 
 /** How long a routine status toast stays visible. Override by setting a

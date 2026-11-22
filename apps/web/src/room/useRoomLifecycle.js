@@ -97,7 +97,7 @@ export function useRoomLifecycle(deps) {
           if (!response?.ok) {
             const messages = {
               auth_required: '登录已失效，请重新登录',
-              room_private: '这是单人房间，只有创建者可以进入',
+              room_private: '这是私人房间，只有创建者可以进入',
               room_full: '房间已满',
             };
             setRoomState('error');

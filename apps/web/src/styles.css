@@ -667,37 +667,6 @@ textarea.input {
   margin-top: 1px;
 }
 
-/* ---------- stage experiment entry ---------- */
-
-.stage-entry {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  padding: 14px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--r-lg);
-}
-
-.stage-entry-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.stage-entry-badge {
-  padding: 1px 7px;
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  color: var(--text-3);
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-}
-
-.stage-entry .entry-note {
-  margin: 0;
-}
-
 .gate-actions {
   display: flex;
   flex-direction: column;
@@ -4294,13 +4263,6 @@ html[data-theme="light"] .stage-ambient {
   background: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
   backdrop-filter: blur(18px) saturate(1.15);
   -webkit-backdrop-filter: blur(18px) saturate(1.15);
-}
-
-.stage-shell .stage-badge {
-  border-color: var(--stage-hairline);
-  background: var(--stage-glass-soft);
-  color: var(--text-2);
-  letter-spacing: 0.06em;
 }
 
 /* Frame and surfaces: thin glass edges instead of the classic flat card. */

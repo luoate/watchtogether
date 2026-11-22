@@ -319,6 +319,9 @@ function Home({ account, onLogout }) {
     homeToast, setHomeToast,
   } = admin;
 
+  // Both lists refresh together, and the timer stops while the tab is hidden:
+  // a home tab left in the background should cost no D1 reads, and switching
+  // back refreshes at once instead of waiting out the interval.
   useEffect(() => {
     let alive = true;
     async function loadPublicRooms() {
@@ -333,17 +336,6 @@ function Home({ account, onLogout }) {
         if (alive) setPublicError(`公开房间列表载入失败：${err.message}`);
       }
     }
-    loadPublicRooms();
-    const timer = setInterval(loadPublicRooms, 15_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [listVersion]);
-
-  useEffect(() => {
-    if (user.isComputer) return undefined;
-    let alive = true;
     async function loadMyRooms() {
       try {
         const response = await fetch(`${SERVER_URL}/api/me/rooms`, {
@@ -360,11 +352,24 @@ function Home({ account, onLogout }) {
         if (alive) setMyRoomsError(`我的房间加载失败：${err.message}`);
       }
     }
-    void loadMyRooms();
-    const timer = setInterval(loadMyRooms, 15_000);
+    async function refresh() {
+      await Promise.all([loadPublicRooms(), user.isComputer ? null : loadMyRooms()]);
+    }
+    let timer = 0;
+    const start = () => { timer ||= setInterval(refresh, 15_000); };
+    const stop = () => { if (timer) { clearInterval(timer); timer = 0; } };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') { stop(); return; }
+      void refresh();
+      start();
+    };
+    void refresh();
+    if (document.visibilityState !== 'hidden') start();
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
-      clearInterval(timer);
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [user.isComputer, account.token, listVersion]);
 
@@ -420,7 +425,7 @@ function Home({ account, onLogout }) {
           <div className="entry-card-head">
             <h2 id="entry-card-title">进入放映</h2>
             <span className="meta">
-              {isPublic ? '公开房间' : mode === 'solo' ? '单人房间' : '端到端加密'}
+              {isPublic ? '公开房间' : mode === 'solo' ? '私人房间' : '端到端加密'}
             </span>
           </div>
 
@@ -465,7 +470,7 @@ function Home({ account, onLogout }) {
               onClick={() => setMode('solo')}
             >
               <strong>私人房间</strong>
-              <small>仅自己使用；电脑端提供视频队列</small>
+              <small>仅自己使用 · 剧场界面 · 电脑端提供视频队列</small>
             </button>
             <button
               type="button"
@@ -505,7 +510,7 @@ function Home({ account, onLogout }) {
           {mode === 'solo' ? (
             <p className="entry-note">
               <Icon name="monitor" size={14} />
-              只有你能进入。电脑端会自动接管视频队列，不用再打开房间页。
+              只有你能进入，直接以剧场界面打开，可在播放器的「更多」菜单切回经典界面；电脑端会自动接管视频队列。
             </p>
           ) : null}
 
@@ -513,24 +518,6 @@ function Home({ account, onLogout }) {
             {busy ? '正在创建' : isPublic ? '创建公开房间' : mode === 'solo' ? '创建私人房间' : '创建房间'}
             {busy ? null : <Icon name="arrow-right" size={17} />}
           </button>
-
-          <div className="stage-entry">
-            <div className="stage-entry-head">
-              <strong>单人房间</strong>
-            </div>
-            <p className="entry-note">
-              只有你能进入的私人房间，会直接以剧场界面打开；随时可以在播放器的「更多」菜单切回经典界面。
-            </p>
-            <button
-              type="button"
-              className="btn secondary block"
-              onClick={() => createRoom({ stage: true })}
-              disabled={busy}
-            >
-              {busy ? '正在创建' : '创建单人房间'}
-              {busy ? null : <Icon name="arrow-right" size={17} />}
-            </button>
-          </div>
 
           <p className="entry-note">
             <Icon name="lock" size={14} />
@@ -3219,7 +3206,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
           <section className="gate-card" aria-labelledby="join-title">
             <div>
               <p className="eyebrow">
-                {isPublicRoom ? '公开房间' : isSoloRoom ? '单人房间' : '房间'} {roomId}
+                {isPublicRoom ? '公开房间' : isSoloRoom ? '私人房间' : '房间'} {roomId}
               </p>
               <h1 id="join-title">
                 {isPublicRoom && roomInfo?.name ? roomInfo.name : '加入放映'}
@@ -3428,10 +3415,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
             </span>
           ) : null}
           {isSoloRoom ? (
-            <span className="room-badge" title="单人房间，只有创建者能进入">单人</span>
-          ) : null}
-          {stage ? (
-            <span className="room-badge stage-badge" title="实验中的手机剧场界面">实验</span>
+            <span className="room-badge" title="私人房间，只有创建者能进入">私人</span>
           ) : null}
           <MembersMenu
             menuRef={membersMenuRef}

@@ -194,11 +194,8 @@ export function useAdminRoom({ account }) {
 
   // ── Room entry actions ───────────────────────────────────────────────────
 
-  async function createRoom(options) {
-    // The stage entry forces a solo room regardless of the picker above it.
-    const stage = options?.stage === true;
-    const roomMode = stage ? 'solo' : mode;
-    const roomIsPublic = roomMode === 'public';
+  async function createRoom() {
+    const roomIsPublic = mode === 'public';
     setBusy(true);
     setError('');
     try {
@@ -209,7 +206,7 @@ export function useAdminRoom({ account }) {
           Authorization: `Bearer ${account.token}`,
         },
         body: JSON.stringify({
-          mode: roomMode,
+          mode,
           ...(roomIsPublic ? { name: publicName.trim() } : {}),
         }),
       });
@@ -245,13 +242,9 @@ export function useAdminRoom({ account }) {
           );
         }
       }
-      if (stage) {
-        location.href = `/s/${data.roomId}#k=${key}`;
-      } else {
-        location.href = roomIsPublic
-          ? `/r/${data.roomId}`
-          : `/r/${data.roomId}#k=${key}`;
-      }
+      location.href = roomIsPublic
+        ? `/r/${data.roomId}`
+        : `/r/${data.roomId}#k=${key}`;
     } catch (err) {
       setError(`创建失败：${err.message}`);
       setBusy(false);
