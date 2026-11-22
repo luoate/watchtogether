@@ -60,6 +60,24 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   .msg { min-height: 20px; margin-top: 10px; font-size: 13px; color: var(--muted); }
   .msg.ok { color: var(--accent); } .msg.err { color: var(--bad); }
   .empty { color: var(--muted); font-size: 13px; }
+  .banner { grid-column: 1 / -1; border-left: 3px solid var(--warn); font-size: 13px; }
+  .banner strong { font-weight: 650; }
+  .hint { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+  .tag { font-size: 11px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--line);
+    color: var(--muted); font-weight: 500; white-space: nowrap; }
+  .tag.hot { color: var(--accent); border-color: var(--accent); }
+  .tag.restart { color: var(--warn); border-color: var(--warn); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px 14px; }
+  .field { display: flex; flex-direction: column; align-items: stretch; gap: 4px; margin: 0;
+    font-size: 12px; color: var(--muted); }
+  .field > span { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .field.full { grid-column: 1 / -1; }
+  .field input, .field select { width: 100%; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 7px; padding: 6px 9px; font: inherit; }
+  details { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 10px; }
+  details summary { cursor: pointer; font-size: 12px; font-weight: 600; letter-spacing: .03em;
+    color: var(--muted); }
+  details[open] summary { margin-bottom: 10px; }
   @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -72,6 +90,10 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   <span id="clock" class="chip"></span>
 </header>
 <main>
+  <section id="restartBanner" class="banner" hidden>
+    <strong>以下修改需重启后台服务后生效：</strong><span id="restartFields"></span>
+  </section>
+
   <section>
     <h2>运行总览</h2>
     <dl>
@@ -118,6 +140,94 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     <label><input id="exploreEnabled" type="checkbox"> 探索推荐</label>
     <div class="row"><button id="btnSaveSettings" class="primary">保存设置</button></div>
     <div id="settingsMsg" class="msg"></div>
+  </section>
+
+  <section class="wide">
+    <h2>本机服务与 X 引擎配置</h2>
+    <p class="hint">保存后写入本机 config.json。标「实时生效」的立即应用；标「需重启」的要重启 wt-daemon。</p>
+    <details open>
+      <summary>代理与电脑端轮询</summary>
+      <div class="grid">
+        <label class="field full"><span>代理地址 <span class="tag hot">实时生效</span></span>
+          <input type="text" data-path="proxy.url" placeholder="http://127.0.0.1:7890（留空表示直连 X）">
+        </label>
+        <label class="field"><span>代理范围</span>
+          <select data-path="proxy.scope">
+            <option value="x-only">仅 X 走代理</option>
+            <option value="all">全部请求走代理</option>
+          </select>
+        </label>
+        <label class="field"><span>在线轮询间隔（毫秒，2000–15000）</span>
+          <input type="number" min="2000" max="15000" step="500" data-path="computer.pollMs">
+        </label>
+        <label class="field"><span>离线重试间隔（毫秒，5000–60000）</span>
+          <input type="number" min="5000" max="60000" step="1000" data-path="computer.retryMs">
+        </label>
+        <label class="field"><span>请求站点超时（毫秒，5000–30000）</span>
+          <input type="number" min="5000" max="30000" step="1000" data-path="computer.apiTimeoutMs">
+        </label>
+      </div>
+    </details>
+    <details open>
+      <summary>X 引擎与限流</summary>
+      <div class="grid">
+        <label class="field"><span>引擎模式</span>
+          <select data-path="x.mode">
+            <option value="auto">自动（直连为主，被拦截时用无头浏览器）</option>
+            <option value="direct">强制直连</option>
+            <option value="browser">强制无头浏览器</option>
+          </select>
+        </label>
+        <label class="field"><span>最大并发（1–4）</span>
+          <input type="number" min="1" max="4" step="1" data-path="x.maxConcurrent">
+        </label>
+        <label class="field"><span>请求最小间隔（毫秒，0–5000）</span>
+          <input type="number" min="0" max="5000" step="50" data-path="x.minIntervalMs">
+        </label>
+        <label class="field"><span>单次请求超时（毫秒，5000–60000）</span>
+          <input type="number" min="5000" max="60000" step="1000" data-path="x.requestTimeoutMs">
+        </label>
+        <label class="field"><span>429 冷却时长（秒，30–1800）</span>
+          <input type="number" min="30" max="1800" step="10" data-path="x.rateLimitCooldownMs" data-scale="1000">
+        </label>
+        <label class="field"><span>页面签名缓存（小时，0.5–24）</span>
+          <input type="number" min="0.5" max="24" step="0.5" data-path="x.shellTtlMs" data-scale="3600000">
+        </label>
+        <label class="field"><span>无头浏览器空闲回收（分钟，1–360）</span>
+          <input type="number" min="1" max="360" step="1" data-path="x.browserIdleMs" data-scale="60000">
+        </label>
+        <label class="field"><span>回切直连探测间隔（分钟，5–1440）</span>
+          <input type="number" min="5" max="1440" step="5" data-path="x.probeIntervalMs" data-scale="60000">
+        </label>
+        <label class="field full"><span>浏览器路径 <span class="tag hot">下次拉起浏览器生效</span></span>
+          <input type="text" data-path="x.browserPath" placeholder="留空自动查找 Chrome → Edge → Brave">
+        </label>
+      </div>
+    </details>
+    <details>
+      <summary>日志与控制台</summary>
+      <div class="grid">
+        <label class="field"><span>日志级别</span>
+          <select data-path="log.level">
+            <option value="debug">debug（最详细）</option>
+            <option value="info">info</option>
+            <option value="warn">warn</option>
+            <option value="error">error</option>
+          </select>
+        </label>
+        <label class="field"><span>日志保留（天，1–90）</span>
+          <input type="number" min="1" max="90" step="1" data-path="log.keepDays">
+        </label>
+        <label class="field"><span>控制台端口（1024–65535）<span class="tag restart">需重启</span></span>
+          <input type="number" min="1024" max="65535" step="1" data-path="adminHttp.port">
+        </label>
+      </div>
+    </details>
+    <div class="row">
+      <button id="btnSaveConfig" class="primary">保存本机配置</button>
+      <button id="btnResetConfig">恢复默认本机参数</button>
+    </div>
+    <div id="configMsg" class="msg"></div>
   </section>
 
   <section>
@@ -207,6 +317,95 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
       $('exploreEnabled').checked = settings.exploreEnabled !== false;
     } catch (error) { say('settingsMsg', '读取设置失败：' + error.message, 'err'); }
   }
+  var CONFIG_LABELS = {
+    'adminHttp.enabled': '控制台开关',
+    'adminHttp.host': '控制台监听地址',
+    'adminHttp.port': '控制台端口'
+  };
+  function pathGet(object, dotted) {
+    var value = object;
+    var parts = dotted.split('.');
+    for (var i = 0; i < parts.length; i += 1) {
+      if (value === null || value === undefined) return undefined;
+      value = value[parts[i]];
+    }
+    return value;
+  }
+  function pathSet(target, dotted, value) {
+    var parts = dotted.split('.');
+    var node = target;
+    for (var i = 0; i < parts.length - 1; i += 1) {
+      if (!node[parts[i]] || typeof node[parts[i]] !== 'object') node[parts[i]] = {};
+      node = node[parts[i]];
+    }
+    node[parts[parts.length - 1]] = value;
+  }
+  function configInputs() { return document.querySelectorAll('[data-path]'); }
+  function showRestart(fields) {
+    var banner = $('restartBanner');
+    if (!fields || !fields.length) {
+      banner.hidden = true;
+      $('restartFields').textContent = '';
+      return;
+    }
+    banner.hidden = false;
+    $('restartFields').textContent = fields.map(function (path) {
+      return CONFIG_LABELS[path] || path;
+    }).join('、');
+  }
+  async function loadConfig() {
+    try {
+      var data = await api('/api/config');
+      Array.prototype.forEach.call(configInputs(), function (el) {
+        var path = el.getAttribute('data-path');
+        var scale = Number(el.getAttribute('data-scale') || 0);
+        var value = pathGet(data.config || {}, path);
+        if (el.tagName === 'SELECT') el.value = value === undefined || value === null ? '' : String(value);
+        else if (scale) el.value = value === undefined || value === null ? '' : String(Math.round((Number(value) / scale) * 1000) / 1000);
+        else el.value = value === undefined || value === null ? '' : String(value);
+      });
+      showRestart(data.restartRequired || []);
+    } catch (error) { say('configMsg', '读取本机配置失败：' + error.message, 'err'); }
+  }
+  function collectConfig() {
+    var payload = {};
+    Array.prototype.forEach.call(configInputs(), function (el) {
+      var dotted = el.getAttribute('data-path');
+      var scale = Number(el.getAttribute('data-scale') || 0);
+      var value;
+      if (el.tagName === 'SELECT') value = el.value;
+      else if (scale) {
+        value = Number(el.value);
+        if (!isFinite(value)) return;
+        value = value * scale;
+      } else value = el.value.trim();
+      pathSet(payload, dotted, value);
+    });
+    return payload;
+  }
+  $('btnSaveConfig').onclick = function () {
+    run(this, 'configMsg', async function () {
+      say('configMsg', '正在保存…');
+      var data = await api('/api/config', { method: 'PUT', body: JSON.stringify(collectConfig()) });
+      var restart = data.restartRequired || [];
+      showRestart(restart);
+      say('configMsg', restart.length ? '已保存；部分修改需重启后台服务后生效' : '已保存，全部立即生效',
+        restart.length ? 'err' : 'ok');
+      await loadConfig();
+      refresh();
+    }).catch(function (error) { say('configMsg', '保存失败：' + error.message, 'err'); });
+  };
+  $('btnResetConfig').onclick = function () {
+    if (!window.confirm('将本机服务与 X 引擎参数恢复默认（保留站点、电脑账号、token 与代理地址），继续？')) return;
+    run(this, 'configMsg', async function () {
+      say('configMsg', '正在恢复…');
+      var data = await api('/api/config/reset', { method: 'POST', body: '{}' });
+      showRestart(data.restartRequired || []);
+      say('configMsg', '已恢复默认参数', 'ok');
+      await loadConfig();
+      refresh();
+    }).catch(function (error) { say('configMsg', '恢复失败：' + error.message, 'err'); });
+  };
   async function loadLogs() {
     try {
       var data = await api('/api/logs?lines=100');
@@ -272,6 +471,7 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   $('btnLogs').onclick = loadLogs;
   refresh();
   loadSettings();
+  loadConfig();
   loadLogs();
   setInterval(refresh, 3000);
   setInterval(loadLogs, 10000);

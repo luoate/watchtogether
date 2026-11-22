@@ -18,6 +18,17 @@ import {
   startAdminServer,
 } from '../apps/daemon/src/admin-http.js';
 import { createClockWatch } from '../apps/daemon/src/clock-watch.js';
+import {
+  CONFIG_LIMITS,
+  DEFAULT_CONFIG,
+  applyConfigPatch,
+  normalizeConfig,
+  redactConfigForAdmin,
+  resetConfigToDefaults,
+  restartRequiredFields,
+} from '../apps/daemon/src/config.js';
+import { Gate, XDirectProvider } from '../apps/daemon/src/x-direct.js';
+import { HybridXProvider } from '../apps/daemon/src/x-hybrid.js';
 import { readRecentLogs } from '../apps/daemon/src/logs.js';
 import { createLogger } from '../apps/daemon/src/logger.js';
 import { createMemoryProbe } from '../apps/daemon/src/process-info.js';
@@ -125,6 +136,12 @@ fs.writeFileSync(
 
 const calls = [];
 const settings = { exploreTopics: ['Cats'], relatedEnabled: true, exploreEnabled: true, autoOpenXTab: true };
+const daemonConfig = normalizeConfig({
+  serverUrl: 'https://example.test',
+  account: { username: 'admin', password: 'secret' },
+  computerToken: 't'.repeat(40),
+  proxy: { url: 'http://127.0.0.1:7890', scope: 'x-only' },
+});
 const stateValue = {
   now: 1,
   serverUrl: 'https://example.test',
@@ -168,6 +185,27 @@ const admin = await startAdminServer({
       calls.push(['save-settings', input]);
       return { ...settings, ...input };
     },
+    getConfig() {
+      calls.push(['get-config']);
+      return {
+        config: redactConfigForAdmin(daemonConfig),
+        defaults: redactConfigForAdmin(DEFAULT_CONFIG),
+        restartRequired: [],
+      };
+    },
+    saveConfig(input) {
+      calls.push(['save-config', input]);
+      const next = applyConfigPatch(daemonConfig, input);
+      return {
+        config: redactConfigForAdmin(next),
+        restartRequired: restartRequiredFields(next, daemonConfig),
+      };
+    },
+    resetConfig() {
+      calls.push(['reset-config']);
+      const next = resetConfigToDefaults(daemonConfig);
+      return { config: redactConfigForAdmin(next), restartRequired: [] };
+    },
   },
 });
 const port = admin.port;
@@ -179,6 +217,7 @@ const port = admin.port;
   assert(/default-src 'none'/.test(page.headers['content-security-policy'] || ''), 'the page sets a restrictive CSP');
   assert(page.body.includes('活跃房间'), 'the page shows the room section');
   assert(page.body.includes('btnReconnect') && page.body.includes('btnLogin'), 'the page has the control buttons');
+  assert(page.body.includes('本机服务与 X 引擎配置') && page.body.includes('btnSaveConfig'), 'the page has the local config section');
   assert(!page.body.includes('auth_token='), 'the page embeds no cookie data');
 
   const state = await jsonRequest({ port, path: '/api/state' });
@@ -194,6 +233,27 @@ const port = admin.port;
   const put = await jsonRequest({ port, path: '/api/settings', method: 'PUT', body: { exploreTopics: ['space'] } });
   assert(put.status === 200 && put.json.settings.exploreTopics[0] === 'space', 'settings are writable');
   assert(calls.some(([name]) => name === 'save-settings'), 'the save action is called');
+
+  const configView = await jsonRequest({ port, path: '/api/config' });
+  assert(configView.status === 200 && configView.json.config.account.username === 'admin', 'the config endpoint returns the console view');
+  assert(configView.json.config.account.password === undefined, 'the config view hides the password');
+  assert(configView.json.config.computerToken === undefined, 'the config view hides the computer token');
+  assert(configView.json.config.hasComputerToken === true, 'the config view reports a stored token');
+  assert(configView.json.defaults && configView.json.defaults.x.maxConcurrent === 2, 'defaults accompany the config view');
+
+  const putConfig = await jsonRequest({
+    port,
+    path: '/api/config',
+    method: 'PUT',
+    body: { x: { maxConcurrent: 3 }, adminHttp: { port: 5000 } },
+  });
+  assert(putConfig.status === 200 && putConfig.json.config.x.maxConcurrent === 3, 'config edits are applied');
+  assert(putConfig.json.restartRequired.includes('adminHttp.port'), 'a port change reports a restart');
+  assert(calls.some(([name, input]) => name === 'save-config' && input.x?.maxConcurrent === 3), 'the config save action is called');
+
+  const resetConfig = await jsonRequest({ port, path: '/api/config/reset', method: 'POST', body: {} });
+  assert(resetConfig.status === 200 && resetConfig.json.config.x.maxConcurrent === 2, 'the reset endpoint returns defaults');
+  assert(calls.some(([name]) => name === 'reset-config'), 'the config reset action is called');
 
   const post = async (requestPath, body = {}) => jsonRequest({ port, path: requestPath, method: 'POST', body });
   assert((await post('/api/reconnect')).json.ok, 'reconnect succeeds');
@@ -271,6 +331,126 @@ const port = admin.port;
 await admin.close();
 
 // ---------------------------------------------------------------------------
+// 3b. Local config model: clamping, whitelist, redaction, reset
+// ---------------------------------------------------------------------------
+
+{
+  const base = normalizeConfig({
+    serverUrl: 'https://a.test/',
+    account: { username: 'u', password: 'p' },
+    computerToken: 'x'.repeat(20),
+  });
+  assert(base.serverUrl === 'https://a.test', 'normalize trims trailing slashes');
+  assert(base.x.rateLimitCooldownMs === 180_000 && base.x.shellTtlMs === 21_600_000, 'new engine defaults exist');
+  assert(base.computer.pollMs === 4_000 && base.computer.retryMs === 10_000, 'computer polling defaults exist');
+  assert(CONFIG_LIMITS['x.maxConcurrent'][1] === 4, 'the limits table is exported for the console');
+
+  const clamped = normalizeConfig({
+    x: { maxConcurrent: 99, minIntervalMs: -5, browserIdleMs: 1_000, rateLimitCooldownMs: 1 },
+    log: { keepDays: 0 },
+    computer: { pollMs: 1 },
+  });
+  assert(clamped.x.maxConcurrent === 4 && clamped.x.minIntervalMs === 0, 'out-of-range values are clamped to the bounds');
+  assert(clamped.x.browserIdleMs === 60_000 && clamped.x.rateLimitCooldownMs === 30_000, 'lower bounds are enforced');
+  assert(clamped.log.keepDays === 1 && clamped.computer.pollMs === 2_000, 'the log window and poll floor are enforced');
+
+  const patched = applyConfigPatch(base, {
+    x: { maxConcurrent: 3, mode: 'direct' },
+    log: { level: 'debug' },
+    account: { username: 'evil' },
+    computerToken: 'evil',
+    serverUrl: 'https://evil.test',
+  });
+  assert(patched.x.maxConcurrent === 3 && patched.x.mode === 'direct' && patched.log.level === 'debug', 'whitelisted edits apply');
+  assert(patched.account.username === 'u' && patched.computerToken === 'x'.repeat(20), 'credentials are not editable');
+  assert(patched.serverUrl === 'https://a.test', 'the site is not editable from the console');
+  assert(applyConfigPatch(base, { x: { mode: 'nope' } }).x.mode === 'auto', 'an unknown enum value is ignored');
+  assert(applyConfigPatch(base, { x: { requestTimeoutMs: 'abc' } }).x.requestTimeoutMs === 20_000, 'a non-numeric edit leaves the value alone');
+  assert(applyConfigPatch(base, { log: { level: 'verbose' } }).log.level === 'info', 'an invalid log level is ignored');
+
+  let badProxy = null;
+  try {
+    applyConfigPatch(base, { proxy: { url: 'ftp://proxy' } });
+  } catch (error) {
+    badProxy = error;
+  }
+  assert(badProxy && badProxy.status === 400, 'an invalid proxy URL is rejected with 400');
+  assert(applyConfigPatch(base, { proxy: { url: 'socks5://127.0.0.1:1080' } }).proxy.url === 'socks5://127.0.0.1:1080', 'socks5 proxies are accepted');
+
+  const moved = restartRequiredFields({ ...base, adminHttp: { ...base.adminHttp, port: 5000 } }, base);
+  assert(moved.length === 1 && moved[0] === 'adminHttp.port', 'only the console port needs a restart');
+  assert(restartRequiredFields(base, base).length === 0, 'an unchanged config needs no restart');
+  assert(restartRequiredFields({ ...base, log: { ...base.log, level: 'debug' } }, base).length === 0, 'a log level change is hot');
+
+  const redacted = redactConfigForAdmin(base);
+  assert(redacted.account.password === undefined && redacted.computerToken === undefined, 'redaction drops both secrets');
+  assert(redacted.account.hasPassword === true && redacted.hasComputerToken === true, 'redaction reports that they exist');
+
+  const reset = resetConfigToDefaults({
+    ...base,
+    proxy: { url: 'http://127.0.0.1:7890', scope: 'all' },
+    x: { ...base.x, maxConcurrent: 4, mode: 'browser' },
+  });
+  assert(reset.x.maxConcurrent === 2 && reset.x.mode === 'auto' && reset.log.level === 'info', 'reset restores the defaults');
+  assert(reset.serverUrl === base.serverUrl && reset.account.username === 'u', 'reset keeps the site and account');
+  assert(reset.computerToken === base.computerToken, 'reset keeps the computer token');
+  assert(reset.proxy.url === 'http://127.0.0.1:7890' && reset.proxy.scope === 'x-only', 'reset keeps the proxy address but restores its scope');
+}
+
+// ---------------------------------------------------------------------------
+// 3c. Hot-update hooks: gate, direct provider, hybrid router
+// ---------------------------------------------------------------------------
+
+{
+  const gate = new Gate({ max: 1, minIntervalMs: 0 });
+  let secondStarted = false;
+  const first = gate.acquire();
+  const second = gate.acquire().then(() => { secondStarted = true; });
+  await delay(10);
+  assert(!secondStarted, 'the gate holds a second request at max=1');
+  gate.update({ max: 2, minIntervalMs: 0 });
+  assert(gate.max === 2, 'the gate accepts a raised concurrency');
+  await Promise.all([first, second]);
+  assert(secondStarted, 'raising the limit releases the queued request');
+  gate.release();
+  gate.release();
+  assert(gate.active === 0, 'releasing returns the gate to idle');
+}
+
+{
+  const config = { x: { ...DEFAULT_CONFIG.x }, proxy: { ...DEFAULT_CONFIG.proxy } };
+  const provider = new XDirectProvider({ config, logger: null, cookies: null, transport: null });
+  assert(provider.shellTtlMs() === 21_600_000, 'the shell cache reads the configured TTL');
+  provider.updateConfig({ ...DEFAULT_CONFIG.x, maxConcurrent: 1, minIntervalMs: 500, shellTtlMs: 3_600_000 });
+  assert(provider.gate.max === 1 && provider.gate.minIntervalMs === 500, 'updateConfig applies to the gate');
+  assert(provider.shellTtlMs() === 3_600_000, 'updateConfig applies to the shell cache');
+}
+
+{
+  let browserClosed = 0;
+  const hybrid = new HybridXProvider({
+    config: { x: { mode: 'auto', probeIntervalMs: 60_000 } },
+    logger: null,
+    direct: { healthCheck: async () => ({ ok: true }) },
+    browser: { close: async () => { browserClosed += 1; } },
+    now: () => 0,
+  });
+  hybrid.degrade(new Error('blocked'), 'fetchRelated');
+  assert(hybrid.state().engine === 'browser', 'a degradable error moves to the browser');
+  assert(hybrid.probeTimer, 'the probe timer is armed while degraded');
+  hybrid.updateConfig({ mode: 'direct', probeIntervalMs: 60_000 });
+  await delay(0);
+  assert(hybrid.state().engine === 'direct' && !hybrid.probeTimer, 'switching to direct clears the probe');
+  assert(browserClosed === 1, 'switching to direct closes the browser');
+  hybrid.updateConfig({ mode: 'browser', probeIntervalMs: 60_000 });
+  assert(hybrid.state().engine === 'browser', 'switching to browser mode takes effect immediately');
+  hybrid.updateConfig({ mode: 'auto', probeIntervalMs: 60_000 });
+  assert(hybrid.state().engine === 'browser' && hybrid.probeTimer, 'returning to auto keeps the fallback and probes again');
+  await hybrid.close();
+  assert(!hybrid.probeTimer, 'close stops the probe timer');
+}
+
+// ---------------------------------------------------------------------------
 // 4. Log writing, redaction and tailing
 // ---------------------------------------------------------------------------
 
@@ -294,6 +474,33 @@ await admin.close();
 
   const missing = readRecentLogs(path.join(tmpRoot, 'no-logs'), { lines: 10 });
   assert(missing.lines.length === 0 && missing.file === '', 'a missing log directory returns nothing');
+}
+
+{
+  const logDir = path.join(tmpRoot, 'loglevel');
+  fs.mkdirSync(logDir, { recursive: true });
+  const logger = createLogger({ dataDir: logDir, level: 'debug', stdout: false });
+  logger.setLevel('error');
+  logger.info('dropped after the level change');
+  logger.error('kept after the level change');
+  logger.close();
+  await delay(80);
+  const tail = readRecentLogs(logDir, { lines: 10 });
+  assert(tail.lines.length === 1 && tail.lines[0].includes('kept'), 'setLevel takes effect on the next line');
+  assert(logger.level && typeof logger.setKeepDays === 'function', 'the running logger exposes both setters');
+
+  const staleName = 'daemon-2000-01-01.log';
+  const staleFile = path.join(logDir, 'logs', staleName);
+  const pruner = createLogger({ dataDir: logDir, level: 'error', keepDays: 30, stdout: false });
+  pruner.error('first line');
+  await delay(40);
+  fs.writeFileSync(staleFile, 'stale\n');
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(staleFile, tenDaysAgo, tenDaysAgo);
+  assert(fs.existsSync(staleFile), 'the stale log file is in place');
+  pruner.setKeepDays(3);
+  assert(!fs.existsSync(staleFile), 'setKeepDays prunes logs older than the new window');
+  pruner.close();
 }
 
 // ---------------------------------------------------------------------------

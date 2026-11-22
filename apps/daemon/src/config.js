@@ -13,6 +13,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   account: Object.freeze({ username: '', password: '' }),
   computerToken: '',
   proxy: Object.freeze({ url: '', scope: 'x-only' }),
+  // How the daemon talks to the WatchTogether server itself (not to X).
+  computer: Object.freeze({ pollMs: 4_000, retryMs: 10_000, apiTimeoutMs: 10_000 }),
   x: Object.freeze({
     mode: 'auto',
     browserPath: '',
@@ -22,11 +24,82 @@ export const DEFAULT_CONFIG = Object.freeze({
     maxConcurrent: 2,
     minIntervalMs: 250,
     requestTimeoutMs: 20_000,
+    rateLimitCooldownMs: 3 * 60 * 1000,
+    shellTtlMs: 6 * 60 * 60 * 1000,
     userAgent: DEFAULT_USER_AGENT,
   }),
   adminHttp: Object.freeze({ enabled: true, host: '127.0.0.1', port: 4319 }),
   log: Object.freeze({ level: 'info', keepDays: 7 }),
 });
+
+// Bounds for every numeric setting. The console renders the same ranges and
+// normalizeConfig clamps to them, so a hand-edited config.json cannot push the
+// daemon outside values that were actually tested.
+export const CONFIG_LIMITS = Object.freeze({
+  'computer.pollMs': Object.freeze([2_000, 15_000]),
+  'computer.retryMs': Object.freeze([5_000, 60_000]),
+  'computer.apiTimeoutMs': Object.freeze([5_000, 30_000]),
+  'x.maxConcurrent': Object.freeze([1, 4]),
+  'x.minIntervalMs': Object.freeze([0, 5_000]),
+  'x.requestTimeoutMs': Object.freeze([5_000, 60_000]),
+  'x.rateLimitCooldownMs': Object.freeze([30_000, 30 * 60_000]),
+  'x.shellTtlMs': Object.freeze([30 * 60_000, 24 * 60 * 60_000]),
+  'x.browserIdleMs': Object.freeze([60_000, 6 * 60 * 60_000]),
+  'x.probeIntervalMs': Object.freeze([5 * 60_000, 24 * 60 * 60_000]),
+  'adminHttp.port': Object.freeze([1024, 65535]),
+  'log.keepDays': Object.freeze([1, 90]),
+});
+
+// Something editable only because `wt-daemon start` already bound the console
+// on the old value. Everything else applies while the process keeps running.
+export const RESTART_CONFIG_PATHS = Object.freeze([
+  'adminHttp.enabled',
+  'adminHttp.host',
+  'adminHttp.port',
+]);
+
+// Fields the loopback console may edit. The server URL, the computer account
+// and the issued token are deliberately absent: changing them means re-running
+// `wt-daemon init`, which also re-registers the computer key.
+export const EDITABLE_CONFIG_PATHS = Object.freeze({
+  'proxy.url': 'string',
+  'proxy.scope': Object.freeze(['x-only', 'all']),
+  'x.mode': Object.freeze(['auto', 'direct', 'browser']),
+  'x.browserPath': 'string',
+  'x.userAgent': 'string',
+  'computer.pollMs': 'number',
+  'computer.retryMs': 'number',
+  'computer.apiTimeoutMs': 'number',
+  'x.maxConcurrent': 'number',
+  'x.minIntervalMs': 'number',
+  'x.requestTimeoutMs': 'number',
+  'x.rateLimitCooldownMs': 'number',
+  'x.shellTtlMs': 'number',
+  'x.browserIdleMs': 'number',
+  'x.probeIntervalMs': 'number',
+  'adminHttp.port': 'number',
+  'log.level': Object.freeze(['debug', 'info', 'warn', 'error']),
+  'log.keepDays': 'number',
+});
+
+export function getConfigPath(value, dotted) {
+  let current = value;
+  for (const key of String(dotted).split('.')) {
+    if (current === null || current === undefined || typeof current !== 'object') return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function setConfigPath(target, dotted, value) {
+  const parts = String(dotted).split('.');
+  let node = target;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (!node[parts[i]] || typeof node[parts[i]] !== 'object') node[parts[i]] = {};
+    node = node[parts[i]];
+  }
+  node[parts[parts.length - 1]] = value;
+}
 
 export function platformDataDir({
   platform = process.platform,
@@ -69,6 +142,11 @@ function clamp(value, min, max, fallback) {
   return Math.min(max, Math.max(min, number));
 }
 
+function bounded(value, dotted, fallback) {
+  const [min, max] = CONFIG_LIMITS[dotted];
+  return clamp(value, min, max, fallback);
+}
+
 export function normalizeConfig(value) {
   const merged = merge(DEFAULT_CONFIG, value);
   return {
@@ -82,27 +160,114 @@ export function normalizeConfig(value) {
       url: String(merged.proxy?.url || '').trim(),
       scope: merged.proxy?.scope === 'all' ? 'all' : 'x-only',
     },
+    computer: {
+      pollMs: bounded(merged.computer?.pollMs, 'computer.pollMs', DEFAULT_CONFIG.computer.pollMs),
+      retryMs: bounded(merged.computer?.retryMs, 'computer.retryMs', DEFAULT_CONFIG.computer.retryMs),
+      apiTimeoutMs: bounded(merged.computer?.apiTimeoutMs, 'computer.apiTimeoutMs', DEFAULT_CONFIG.computer.apiTimeoutMs),
+    },
     x: {
       mode: ['auto', 'direct', 'browser'].includes(merged.x?.mode) ? merged.x.mode : 'auto',
       browserPath: String(merged.x?.browserPath || '').trim(),
       xapiPath: String(merged.x?.xapiPath || '').trim(),
-      browserIdleMs: clamp(merged.x?.browserIdleMs, 60_000, 6 * 60 * 60 * 1000, 10 * 60 * 1000),
-      probeIntervalMs: clamp(merged.x?.probeIntervalMs, 5 * 60 * 1000, 24 * 60 * 60 * 1000, 6 * 60 * 60 * 1000),
-      maxConcurrent: clamp(merged.x?.maxConcurrent, 1, 4, 2),
-      minIntervalMs: clamp(merged.x?.minIntervalMs, 0, 5000, 250),
-      requestTimeoutMs: clamp(merged.x?.requestTimeoutMs, 5000, 60_000, 20_000),
+      browserIdleMs: bounded(merged.x?.browserIdleMs, 'x.browserIdleMs', DEFAULT_CONFIG.x.browserIdleMs),
+      probeIntervalMs: bounded(merged.x?.probeIntervalMs, 'x.probeIntervalMs', DEFAULT_CONFIG.x.probeIntervalMs),
+      maxConcurrent: bounded(merged.x?.maxConcurrent, 'x.maxConcurrent', DEFAULT_CONFIG.x.maxConcurrent),
+      minIntervalMs: bounded(merged.x?.minIntervalMs, 'x.minIntervalMs', DEFAULT_CONFIG.x.minIntervalMs),
+      requestTimeoutMs: bounded(merged.x?.requestTimeoutMs, 'x.requestTimeoutMs', DEFAULT_CONFIG.x.requestTimeoutMs),
+      rateLimitCooldownMs: bounded(merged.x?.rateLimitCooldownMs, 'x.rateLimitCooldownMs', DEFAULT_CONFIG.x.rateLimitCooldownMs),
+      shellTtlMs: bounded(merged.x?.shellTtlMs, 'x.shellTtlMs', DEFAULT_CONFIG.x.shellTtlMs),
       userAgent: String(merged.x?.userAgent || DEFAULT_USER_AGENT).slice(0, 300),
     },
     adminHttp: {
       enabled: merged.adminHttp?.enabled !== false,
       host: String(merged.adminHttp?.host || '127.0.0.1'),
-      port: clamp(merged.adminHttp?.port, 1024, 65535, 4319),
+      port: bounded(merged.adminHttp?.port, 'adminHttp.port', DEFAULT_CONFIG.adminHttp.port),
     },
     log: {
       level: ['debug', 'info', 'warn', 'error'].includes(merged.log?.level) ? merged.log.level : 'info',
-      keepDays: clamp(merged.log?.keepDays, 1, 90, 7),
+      keepDays: bounded(merged.log?.keepDays, 'log.keepDays', DEFAULT_CONFIG.log.keepDays),
     },
   };
+}
+
+/**
+ * Merge an edit from the local console into the running config.
+ *
+ * Only EDITABLE_CONFIG_PATHS are read from `patch`; anything else (the account,
+ * the computer token, the server URL) survives untouched. Values are clamped by
+ * normalizeConfig, so an out-of-range number becomes the nearest valid one
+ * rather than an error the page would have to explain.
+ */
+export function applyConfigPatch(current, patch) {
+  const next = JSON.parse(JSON.stringify(normalizeConfig(current)));
+  for (const [dotted, spec] of Object.entries(EDITABLE_CONFIG_PATHS)) {
+    const raw = getConfigPath(patch, dotted);
+    if (raw === undefined || raw === null) continue;
+    if (Array.isArray(spec)) {
+      const value = String(raw);
+      if (!spec.includes(value)) continue;
+      setConfigPath(next, dotted, value);
+    } else if (spec === 'number') {
+      const value = Number(raw);
+      if (!Number.isFinite(value)) continue;
+      setConfigPath(next, dotted, value);
+    } else {
+      setConfigPath(next, dotted, String(raw).trim());
+    }
+  }
+  if (next.proxy.url) {
+    let parsed = null;
+    try {
+      parsed = new URL(next.proxy.url);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || !['http:', 'https:', 'socks5:', 'socks5h:', 'socks:'].includes(parsed.protocol)) {
+      throw Object.assign(
+        new Error('代理地址无效：请填写 http://、https:// 或 socks5:// 开头的地址'),
+        { status: 400 },
+      );
+    }
+  }
+  return normalizeConfig(next);
+}
+
+/** Field paths whose saved value only takes effect after a restart. */
+export function restartRequiredFields(next, running) {
+  return RESTART_CONFIG_PATHS.filter(
+    (dotted) => getConfigPath(next, dotted) !== getConfigPath(running, dotted),
+  );
+}
+
+/** The config.json shape the console reads: credentials never leave the disk. */
+export function redactConfigForAdmin(config) {
+  const value = normalizeConfig(config);
+  return {
+    serverUrl: value.serverUrl,
+    account: { username: value.account.username, hasPassword: Boolean(value.account.password) },
+    hasComputerToken: Boolean(value.computerToken),
+    proxy: { ...value.proxy },
+    computer: { ...value.computer },
+    x: { ...value.x },
+    adminHttp: { ...value.adminHttp },
+    log: { ...value.log },
+  };
+}
+
+/**
+ * Reset every tunable back to its default while keeping the things that make
+ * this machine "this machine": the site, the computer account, the token and
+ * the local proxy address.
+ */
+export function resetConfigToDefaults(current) {
+  const value = normalizeConfig(current);
+  return normalizeConfig({
+    ...normalizeConfig({}),
+    serverUrl: value.serverUrl,
+    account: value.account,
+    computerToken: value.computerToken,
+    proxy: { url: value.proxy.url, scope: DEFAULT_CONFIG.proxy.scope },
+  });
 }
 
 export function loadConfig(dataDir, env = process.env) {

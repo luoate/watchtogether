@@ -44,11 +44,24 @@ export function createComputerController({
   now = Date.now,
   pollMs = 4_000,
   retryMs = 10_000,
+  apiTimeoutMs = 10_000,
   timers = {},
 } = {}) {
   if (!storage?.local || !storage?.session) throw new Error('createComputerController requires a storage adapter with local and session');
   const setTimeoutImpl = timers.setTimeout || ((fn, ms) => setTimeout(fn, ms));
   const clearTimeoutImpl = timers.clearTimeout || ((timer) => clearTimeout(timer));
+  // Editable while the daemon runs; every tick reads these instead of the
+  // values captured at construction.
+  const bounded = (value, min, max, fallback) => {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.min(max, Math.max(min, number));
+  };
+  const runtime = {
+    pollMs: bounded(pollMs, 2_000, 15_000, 4_000),
+    retryMs: bounded(retryMs, 5_000, 60_000, 10_000),
+    apiTimeoutMs: bounded(apiTimeoutMs, 5_000, 30_000, 10_000),
+  };
   const settingsStore = createSettingsStore({ storage });
   const roomAgentOptions = {
     storage,
@@ -85,7 +98,14 @@ export function createComputerController({
   async function api(path, options = {}) {
     if (!config) throw new Error('computer is not configured');
     const controller = new AbortController();
-    const timeout = setTimeoutImpl(() => controller.abort(), 10_000);
+    // Remember whether we aborted: undici reports our own timeout as
+    // "This operation was aborted", which reads like a network fault.
+    let timedOut = false;
+    const timeoutMs = runtime.apiTimeoutMs;
+    const timeout = setTimeoutImpl(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     try {
       const response = await fetchImpl(new URL(path, config.serverUrl), {
         method: options.method || 'GET',
@@ -111,6 +131,26 @@ export function createComputerController({
         throw error;
       }
       return data;
+    } catch (error) {
+      if (timedOut) {
+        // Our own deadline fired. A late reply is not worth reporting as a
+        // network error; the next tick retries on its own.
+        const timeoutError = new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+        timeoutError.status = 0;
+        timeoutError.timedOut = true;
+        throw timeoutError;
+      }
+      // undici reports every transport problem as "fetch failed" and keeps the
+      // real reason in `cause`; without it the poll log cannot tell a DNS
+      // failure from a refused connection or a blocked proxy.
+      if (!error?.status) {
+        const cause = error?.cause;
+        const detail = cause?.code || cause?.errno || cause?.message || '';
+        if (detail && !String(error.message).includes(String(detail))) {
+          error.message = `${error.message}（${detail}）`;
+        }
+      }
+      throw error;
     } finally {
       clearTimeoutImpl(timeout);
     }
@@ -317,7 +357,7 @@ export function createComputerController({
       await publish();
       if (running) {
         clearTimeoutImpl(timer);
-        timer = setTimeoutImpl(tick, online ? pollMs : retryMs);
+        timer = setTimeoutImpl(tick, online ? runtime.pollMs : runtime.retryMs);
         timer?.unref?.();
       }
     }
@@ -388,6 +428,15 @@ export function createComputerController({
     return shutdown();
   }
 
+  // Called by the daemon's console. Takes effect on the next poll: a tick that
+  // is already in flight finishes first, then reschedules with the new delay.
+  function updateConfig(patch = {}) {
+    runtime.pollMs = bounded(patch.pollMs, 2_000, 15_000, runtime.pollMs);
+    runtime.retryMs = bounded(patch.retryMs, 5_000, 60_000, runtime.retryMs);
+    runtime.apiTimeoutMs = bounded(patch.apiTimeoutMs, 5_000, 30_000, runtime.apiTimeoutMs);
+    return { ...runtime };
+  }
+
   async function forgetComputer() {
     await shutdown();
     running = false;
@@ -436,6 +485,7 @@ export function createComputerController({
     computerState,
     computerSettings,
     saveComputerSettings,
+    updateConfig,
     waitForOnline,
     shutdown,
     statusKey: STATUS_KEY,

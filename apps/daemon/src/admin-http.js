@@ -186,6 +186,23 @@ export async function startAdminServer({
       return sendJson(res, 200, { settings: await actions.getSettings() });
     }
 
+    if (req.method === 'GET' && pathName === '/api/config') {
+      if (!actions.getConfig) return sendJson(res, 501, { error: '本机配置接口不可用' });
+      return sendJson(res, 200, await actions.getConfig());
+    }
+
+    if (req.method === 'PUT' && pathName === '/api/config') {
+      const body = await readJsonBody(req);
+      if (!actions.saveConfig) return sendJson(res, 501, { error: '本机配置接口不可用' });
+      return sendJson(res, 200, { ok: true, ...(await actions.saveConfig(body)) });
+    }
+
+    if (req.method === 'POST' && pathName === '/api/config/reset') {
+      await readJsonBody(req);
+      if (!actions.resetConfig) return sendJson(res, 501, { error: '本机配置接口不可用' });
+      return sendJson(res, 200, { ok: true, ...(await actions.resetConfig()) });
+    }
+
     if (req.method === 'POST' && pathName === '/api/reconnect') {
       await readJsonBody(req);
       if (!actions.reconnect) return sendJson(res, 501, { error: '重连接口不可用' });

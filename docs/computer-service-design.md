@@ -374,3 +374,234 @@ Node 端用零依赖正则 + 校验断言提取（兼容属性顺序与单/双�
 | `README.txt` | 中文使用说明 |
 
 整个文件夹可以直接复制到任意机器运行，不需要源码仓库或安装 Node.js。配置与数据仍然保存在 `%LOCALAPPDATA%\WatchTogether\daemon`，与发布包位置无关；但自启脚本记录的是发布包里 `node.exe` 与 `wt-daemon.mjs` 的绝对路径，移动文件夹后需要重新执行 `service install`。已验证：Bundle 的 `help / status / start` 与本地控制台正常，`service install --startup` 生成的 VBS 指向发布包内的可执行文件，由 `wscript` 拉起后电脑端自动上线。
+
+---
+
+## 十、4319 本地控制台全量参数配置系统设计（阶段 4）
+
+### 10.1 设计目标与两层配置边界
+
+在不改动服务端（Cloudflare Worker / D1 表结构与鉴权边界）的前提下，将原本散落在 `apps/daemon/src/config.js`、`packages/shared/src/{recommendation,follows,protocol,agent-settings}.js`、`packages/agent-core/src/{discovery,agent,follow-feed,computer}.js` 以及 `apps/web/src/room/{useRecommendation,constants}.js` 中的硬编码常量统一收敛到 `http://127.0.0.1:4319` 本地控制台可视化管理。
+
+按参数的作用范围，严格拆分为**两层**：
+
+| 层级 | 存储载体 | 规范化模块 | 作用范围 | 4319 接口 |
+| :--- | :--- | :--- | :--- | :--- |
+| **第一层：本机服务与 X 引擎配置** | `%LOCALAPPDATA%\WatchTogether\daemon\config.json` | `apps/daemon/src/config.js`（`normalizeConfig`） | 仅当前这台电脑上的 `wt-daemon` 进程（代理、X 引擎、并发/限流、轮询心跳、日志、端口） | `GET /api/config`<br>`PUT /api/config`<br>`POST /api/config/reset` |
+| **第二层：账号与房间推荐策略** | 服务端 D1 `users.computer_settings` JSON 列 + 本地 `state.json` 缓存 | `packages/shared/src/agent-settings.js`（`normalizeAgentSettings`） | 绑定当前电脑账号，所有房间、`RoomAgent`、网页端与手机端共用 | `GET /api/settings`<br>`PUT /api/settings`<br>`POST /api/settings/reset` |
+
+---
+
+### 10.2 第一层：本机服务与 X 引擎配置（`config.json`）
+
+在 `apps/daemon/src/config.js` 现有字段基础上补齐风控冷却、Shell 缓存与控制器轮询参数。所有数值均通过 `clamp(val, min, max, fallback)` 强校验：
+
+#### 1. 网络与代理（`proxy` & `computer`）
+
+| 字段路径 | 类型 | 默认值 | 允许范围 / 枚举 | 说明 | 生效方式 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `serverUrl` | `string` | `""` | `http(s)://...` | WatchTogether 站点地址（4319 只读展示，切换站点走 `wt-daemon init`） | 只读 |
+| `proxy.url` | `string` | `""` | `""` 或 `http(s)/socks5://host:port` | 本地代理地址；留空表示直连 | **热重建传输层**（无需重启进程，同时通知无头浏览器下次启动应用新代理） |
+| `proxy.scope` | `string` | `"x-only"` | `"x-only"` \| `"all"` | `x-only`：仅 X / Twimg 走代理，WatchTogether 服务端直连；`all`：全部走代理 | **热重建传输层** |
+| `computer.pollMs` | `number` | `4000` | `2000 – 15000`（毫秒） | 在线时轮询 `/api/computer/rooms` 的间隔 | **立即生效**（下一拍定时器应用） |
+| `computer.retryMs` | `number` | `10000` | `5000 – 60000`（毫秒） | 离线或网络报错时的重试退避间隔 | **立即生效** |
+| `computer.apiTimeoutMs` | `number` | `10000` | `5000 – 30000`（毫秒） | 请求 WatchTogether 服务端的单次 HTTP 超时 | **立即生效** |
+
+#### 2. X 混合引擎与反爬限流（`x`）
+
+| 字段路径 | 类型 | 默认值 | 允许范围 / 枚举 | 说明 | 生效方式 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `x.mode` | `string` | `"auto"` | `"auto"` \| `"direct"` \| `"browser"` | `auto`：纯 Node 直连为主，遇拦截自动降级无头浏览器；`direct`：强制纯 Node；`browser`：强制无头浏览器 | **立即生效**（切到 `direct` 时若无头进程在跑则立即回收） |
+| `x.maxConcurrent` | `number` | `2` | `1 – 4` | 跨所有房间共享的 X GraphQL 最大并发请求数 | **立即生效**（动态更新 `Gate.max`） |
+| `x.minIntervalMs` | `number` | `250` | `0 – 5000`（毫秒） | 连续两次 X 请求之间的最小发车间隔（防瞬时并发触发风控） | **立即生效**（动态更新 `Gate.minIntervalMs`） |
+| `x.requestTimeoutMs` | `number` | `20000` | `5000 – 60000`（毫秒） | 单次 X GraphQL / 页面请求超时 | **立即生效** |
+| `x.rateLimitCooldownMs` | `number` | `180000` | `30000 – 1800000`（0.5–30 分钟，默认 3 分钟） | 收到 X HTTP 429 后的全局冷却保护时长 | **立即生效** |
+| `x.shellTtlMs` | `number` | `21600000` | `1800000 – 86400000`（0.5–24 小时，默认 6 小时） | 直连引擎缓存 `x.com` App Shell 与签名器的有效时长 | **立即生效** |
+| `x.browserIdleMs` | `number` | `600000` | `60000 – 21600000`（1–360 分钟，默认 10 分钟） | 无头兜底浏览器连续无请求后自动关闭释放内存的空闲时长 | **立即生效**（重设 `BrowserXProvider` 空闲计时器） |
+| `x.probeIntervalMs` | `number` | `21600000` | `300000 – 86400000`（5 分钟–24 小时，默认 6 小时） | 处于无头兜底态时，后台自动探测直连是否恢复的间隔 | **立即生效**（重设 `HybridXProvider` 探测定时器） |
+| `x.browserPath` | `string` | `""` | 本地可执行文件路径 | 留空时按 `Chrome → Edge → Brave` 自动探测；可显式指定固定浏览器 | 下次拉起浏览器生效 |
+| `x.userAgent` | `string` | `DEFAULT_USER_AGENT` | 长度 `<= 300` | 直连引擎使用的桌面 Chrome User-Agent | **立即生效** |
+
+#### 3. 控制台与日志（`adminHttp` & `log`）
+
+| 字段路径 | 类型 | 默认值 | 允许范围 / 枚举 | 说明 | 生效方式 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `adminHttp.port` | `number` | `4319` | `1024 – 65535` | 本地控制台监听端口（固定绑定 `127.0.0.1`） | **需重启服务**（页面顶部高亮提示新端口号） |
+| `log.level` | `string` | `"info"` | `"debug"` \| `"info"` \| `"warn"` \| `"error"` | 日志级别；排障时可临时切到 `debug` 查看详细请求链路 | **立即生效**（动态更新 `logger` 过滤阈值） |
+| `log.keepDays` | `number` | `7` | `1 – 90`（天） | `logs/daemon-YYYY-MM-DD.log` 历史日志文件保留天数 | **立即生效** |
+
+> **安全约束**：`GET /api/config` 返回的 JSON 中剔除 `account.password` 与 `computerToken`（仅返回 `account.username` 和 `hasComputerToken: true/false`）；`PUT /api/config` 只合并白名单可编辑字段，绝不覆盖账号密码与 `computerToken`。
+
+---
+
+### 10.3 第二层：账号与房间推荐策略（`computer_settings`）
+
+统一在 `packages/shared/src/agent-settings.js` 的 `DEFAULT_AGENT_SETTINGS` 与 `normalizeAgentSettings()` 中定义与校验。所有旧客户端或缺省字段自动回退到与当前线上完全一致的默认值，保证 100% 向后兼容。
+
+#### 1. 推荐来源、话题与混合权重
+
+| 字段名 | 类型 | 默认值 | 允许范围 / 枚举 | 对应代码位置 | 作用说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `relatedEnabled` | `boolean` | `true` | `true` \| `false` | `agent-settings.js` | 是否允许根据当前播放视频抓「相似推荐」（`ImmersiveMedia`） |
+| `exploreEnabled` | `boolean` | `true` | `true` \| `false` | `agent-settings.js` | 是否允许「探索推荐」与话题搜索 |
+| `exploreTopics` | `string[]` | `[]` | 最多 `30` 个，单个 `<= 40` 字符 | `agent-settings.js` | 自定义探索关键词池；留空时使用内置 18 个通用安全词（`cats`、`music`、`anime` 等） |
+| `defaultRecommendMode` | `string` | `"mixed"` | `"mixed"` \| `"similar"` \| `"explore"` | `useRecommendation.js` | 房间内默认选中的推荐模式（混合 / 偏相似 / 偏探索） |
+| `mixedInterestWeight` | `number` | `40` | `0 – 100` | `recommendation.js` `planRecommendationSources` | 混合模式下「兴趣话题」来源权重（三项权重自动按比例归一化，全 0 时回退 `40:30:30`） |
+| `mixedRelatedWeight` | `number` | `30` | `0 – 100` | `recommendation.js` `planRecommendationSources` | 混合模式下「当前视频相似」来源权重 |
+| `mixedExploreWeight` | `number` | `30` | `0 – 100` | `recommendation.js` `planRecommendationSources` | 混合模式下「随机探索」来源权重 |
+| `searchProduct` | `string` | `"Top"` | `"Top"` \| `"Latest"` | `agent.js` `handleSearch` / `recommendSource` | X 关键词搜索与话题探索的排序方式：`Top`（热门优先）或 `Latest`（最新优先） |
+
+#### 2. 每次推送条数与单次抓取规模
+
+| 字段名 | 类型 | 默认值 | 允许范围 | 对应原常量 | 作用说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `manualLimit` | `number` | `6` | `1 – 20` | `RECOMMEND_MANUAL_LIMIT` | 点击一次「推荐 / 换一批」推入或展示的视频条数 |
+| `autoLimit` | `number` | `6` | `1 – 20` | `RECOMMEND_AUTO_LIMIT` | 播放队列即将耗尽时，自动补充的视频条数 |
+| `exploreNextLimit` | `number` | `6` | `1 – 20` | `RECOMMEND_EXPLORE_NEXT_LIMIT` | 播放栏「探索下一批（插到当前视频后）」单次推送条数 |
+| `initialTopics` | `number` | `3` | `1 – 6` | `RECOMMEND_INITIAL_TOPICS` | 新建空房间首次自动推荐时抽取的话题个数 |
+| `initialPerTopic` | `number` | `3` | `1 – 6` | `RECOMMEND_INITIAL_PER_TOPIC` | 首次推荐每个话题抽取的视频条数（首推总条数 = `initialTopics × initialPerTopic`，默认 `9`，上限 `36`） |
+| `discoveryPageLimit` | `number` | `12` | `4 – 24` | `discovery.js` `LIMIT` | 单次「找相似」或「关键词搜索」从 X 过滤后返回的候选上限 |
+| `discoveryMaxPages` | `number` | `2` | `1 – 4` | `discovery.js` `page < 2` | 当第一页全是已看过的重复视频时，最多自动往后翻几页寻找新视频 |
+
+#### 3. 队列容量、自动补队与预加载
+
+| 字段名 | 类型 | 默认值 | 允许范围 | 对应原常量 / 位置 | 作用说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `autoRecommendDefault` | `boolean` | `true` | `true` \| `false` | `useRecommendation.js` | 进房时「自动续播推荐」开关的默认初始状态 |
+| `autoQueueThreshold` | `number` | `2` | `0 – 15` | `useRecommendation.js:538`（`remaining > 2`） | 队列剩余未播视频 `<= N` 条时自动触发下一批推荐（`0` 表示播到最后一条无待播时才补） |
+| `maxQueueItems` | `number` | `100` | `20 – 200` | `MAX_QUEUE_ITEMS` | 房间播放队列允许容纳的最大视频总条数 |
+| `prefetchTargetSeconds` | `number` | `10` | `0 – 30`（秒） | `PREFETCH_TARGET_SECONDS` | 后台提前缓冲下一条视频的媒体秒数（设为 `0` 关闭下一条预加载） |
+| `prefetchMinStartSeconds` | `number` | `3` | `1 – 15`（秒） | `PREFETCH_MIN_START_SECONDS` | 当前视频播放满多少秒后，才开始在后台预加载下一条视频 |
+
+#### 4. 多样性控制、内容过滤与去重冷却
+
+| 字段名 | 类型 | 默认值 | 允许范围 | 对应原常量 / 位置 | 作用说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `maxPerHandle` | `number` | `2` | `1 – 10` | `RECOMMEND_MAX_PER_HANDLE` | 单次推荐批次中，同一个 X 作者最多允许入选几条视频（防单一账号刷屏） |
+| `filterSensitive` | `boolean` | `false` | `true` \| `false` | `agent.js` `toFeedItem` | 在发现与推荐中自动过滤 X 标记为 `possibly_sensitive` 的敏感视频（不影响用户手动粘贴推文链接解析） |
+| `includeGifs` | `boolean` | `true` | `true` \| `false` | `agent.js` `toFeedItem` | 推荐与搜索结果中是否包含 X 动图（`isGif === true` 的无声短循环视频） |
+| `minDurationSeconds` | `number` | `0` | `0 – 600`（秒） | `agent.js` `toFeedItem` | 推荐/搜索视频最短时长过滤（`0` 为不限制；如设为 `5` 可过滤掉 1–4 秒的超短水帖视频） |
+| `maxDurationSeconds` | `number` | `0` | `0 – 7200`（秒） | `agent.js` `toFeedItem` | 推荐/搜索视频最长时长过滤（`0` 为不限制） |
+| `exposureTtlMinutes` | `number` | `15` | `5 – 240`（分钟） | `RECOMMEND_EXPOSURE_TTL_MS` | 曝光冷却：曾推荐展示但未播放的视频，在多少分钟内不再重复推荐 |
+| `rejectTtlMinutes` | `number` | `120` | `10 – 1440`（分钟） | `RECOMMEND_REJECT_TTL_MS` | 跳过冷却：被手动跳过/切走的视频，在多少分钟内不再重复出现 |
+| `batchTtlMinutes` | `number` | `10` | `3 – 60`（分钟） | `RECOMMEND_BATCH_TTL_MS` | 房间推荐批次有效窗口 |
+| `roomHistoryLimit` | `number` | `1500` | `300 – 5000`（条） | `discovery.js` `HISTORY_LIMIT` | 单个房间会话在电脑端内存中维护的已推送去重 ID / 媒体指纹上限 |
+
+#### 5. 私密关注列表拉取（`follows`）与扩展兼容
+
+| 字段名 | 类型 | 默认值 | 允许范围 | 对应原常量 | 作用说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `followsLimit` | `number` | `50` | `10 – 200` | `FOLLOWS_LIMIT` | 房间关注列表允许保存/同步的最大 X 作者人数 |
+| `followPageSize` | `number` | `10` | `3 – 25` | `FOLLOW_PAGE_SIZE` | 点击刷新单个关注作者时，每次拉取的最新视频条数 |
+| `followMaxPages` | `number` | `4` | `1 – 8` | `FOLLOW_PAGE_MAX_PAGES` | 刷新某个关注作者时，为凑够未看过的视频最多连续向后翻几页时间线 |
+| `autoOpenXTab` | `boolean` | `true` | `true` \| `false` | `agent-settings.js` | 仅对旧 Chrome 扩展生效（无 `x.com` 标签页时自动后台打开）；`wt-daemon` 无需标签页，保留字段兼容 |
+
+---
+
+### 10.4 跨端实时同步机制（推荐方案：复用房间加密 `agent:status`）
+
+#### 1. 为什么走 `agent:status` 而不是改 Worker HTTP 接口？
+- `worker/index.js` 中 `/api/computer/settings` 严格限制了 `computer_only` 角色（网页端用户 Token 访问会返回 403）。
+- 房间内不仅有房主，还有一起看的成员与手机端，他们都需要遵循统一的队列上限（`maxQueueItems`）、预加载参数和推荐批次大小。
+- `RoomAgent` 本来就在进房握手、每次推荐/搜索完成以及状态变更时向房间发送 E2EE 加密的 `agent:status` 消息（`packages/agent-core/src/agent.js` `report()`）。
+
+#### 2. 同步数据流（4 秒内全端热生效）
+
+```text
+[用户在 127.0.0.1:4319 点击保存推荐设置]
+                │
+                ▼
+  PUT /api/settings (admin-http.js)
+                │
+                ▼
+  controller.saveComputerSettings(next)
+  ├── 1. PUT /api/computer/settings 写入 Worker D1 持久化
+  ├── 2. 更新本地 settingsStore 缓存 (state.json)
+  └── 3. 立即触发 controller.broadcastSettings(saved)
+                │
+                ▼
+  遍历当前所有在线 RoomAgent → agent.onSettingsChanged(saved)
+  └── 发送加密消息 { type: 'agent:status', ..., settings: toClientAgentSettings(saved) }
+                │
+                ▼
+  网页端 / 手机端收到 `agent:status`
+  └── 更新房间内 `agentSettings` 状态（立即刷新推荐条数、补队阈值、队列上限、预加载秒数）
+```
+
+- `toClientAgentSettings(settings)` 只挑出客户端 UI 与推荐规划需要的纯配置字段（不含任何凭证或本机路径），体积约 250 字节。
+- 当你在网页端还没连上 `RoomAgent`（或电脑端离线）时，网页端自动回退到 `@wt/shared` 中的 `DEFAULT_AGENT_SETTINGS` 默认常量，行为无缝衔接。
+
+---
+
+### 10.5 `127.0.0.1:4319` 控制台界面与 API 设计
+
+#### 1. 本地 HTTP API 汇总（`apps/daemon/src/admin-http.js`）
+
+所有写接口继续强制校验回环 `Host`、`Origin` 与 `Content-Type: application/json`：
+
+| 方法与路径 | 请求体 | 返回体 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET /api/state` | — | `{ daemon, x, computer, configSummary }` | 运行总览（新增返回当前是否等待重启 `restartRequired` 及原因） |
+| `GET /api/config` | — | `{ config, defaults, restartRequired }` | 获取脱敏后的本机 `config.json` 与默认值对照 |
+| `PUT /api/config` | `Partial<DaemonConfig>` | `{ ok, config, hotApplied, restartRequired }` | 保存 `config.json`；能热更新的立即应用，需重启的在 `restartRequired` 数组返回字段名 |
+| `POST /api/config/reset` | `{}` | `{ ok, config, restartRequired }` | 将本机服务与 X 引擎参数恢复默认（**保留** `serverUrl`、`account`、`computerToken`、`proxy.url`） |
+| `GET /api/settings` | — | `{ settings, defaults }` | 获取当前账号的 `computer_settings` 及默认值对照 |
+| `PUT /api/settings` | `Partial<AgentSettings>` | `{ ok, settings }` | 保存到服务端并立即向所有活跃房间广播 `agent:status` |
+| `POST /api/settings/reset` | `{ keepTopics?: boolean }` | `{ ok, settings }` | 一键将所有推荐与队列参数恢复默认（默认保留已填的探索话题，也可勾选一并清空） |
+
+#### 2. 页面布局（`apps/daemon/src/admin-page.js`）
+
+保持零构建、单文件内联 HTML/CSS/JS，采用**「常用直出 + 高级折叠（`<details>`）+ 状态徽章」**布局，既清爽又能改全部参数：
+
+1. **顶部状态栏**：
+   - 当修改了 `adminHttp.port` 等需重启才生效的字段时，顶部浮动黄色提示条：`已保存配置，以下修改需重启后台服务后生效：控制台端口`。
+2. **卡片一：运行总览** + **卡片二：X 登录态与引擎控制** + **卡片三：活跃房间列表**（保持现有直观布局）。
+3. **卡片四：推荐与房间策略设置（同步到账号与所有房间）**：
+   - **常用设置（默认展开）**：
+     - 相似推荐开关、探索推荐开关、进房默认开启自动续播开关、默认推荐模式（混合 / 相似 / 探索）、搜索排序（热门 `Top` / 最新 `Latest`）；
+     - 每次手动推荐条数（`manualLimit`）、每次自动补队条数（`autoLimit`）、探索下一批条数（`exploreNextLimit`）、自动补队触发阈值（`autoQueueThreshold`）；
+     - 探索话题标签输入区。
+   - **高级推荐参数（`<details>` 折叠面板）**：
+     - **首推与混合权重**：首推话题数（`initialTopics`）× 每话题条数（`initialPerTopic`）、混合权重（兴趣 / 相似 / 探索占比）、单次发现候选上限（`discoveryPageLimit`）与最大翻页数（`discoveryMaxPages`）；
+     - **多样性与内容过滤**：单作者每次最多入选条数（`maxPerHandle`）、最短/最长视频时长（秒）、过滤敏感视频开关、包含 GIF 开关；
+     - **去重冷却与队列**：曝光冷却（分钟）、跳过冷却（分钟）、批次有效期（分钟）、单房间去重历史容量（`roomHistoryLimit`）、房间队列上限（`maxQueueItems`）、下一条预加载目标秒数（`prefetchTargetSeconds`）与起播延迟秒数（`prefetchMinStartSeconds`）；
+     - **私密关注拉取**：关注作者上限（`followsLimit`）、单作者每次刷新条数（`followPageSize`）、单作者最大翻页数（`followMaxPages`）。
+   - **操作栏**：「保存推荐设置」主按钮 + 「恢复默认参数（保留话题）」次按钮。
+4. **卡片五：本机服务与 X 引擎配置（`config.json`）**：
+   - 每个字段旁标注绿标 `实时生效` 或黄标 `需重启`。
+   - 分三组：**代理与服务端轮询**（`proxy.url`、`proxy.scope`、`pollMs`、`retryMs`、`apiTimeoutMs`）、**X 引擎与风控限流**（`x.mode`、`maxConcurrent`、`minIntervalMs`、`requestTimeoutMs`、`rateLimitCooldownMs`、`shellTtlMs`、`browserIdleMs`、`probeIntervalMs`、`browserPath`）、**日志与端口**（`log.level`、`log.keepDays`、`adminHttp.port`）。
+   - **操作栏**：「保存本机配置」主按钮 + 「恢复默认本机参数」次按钮。
+5. **卡片六：最近 100 行脱敏日志**。
+
+---
+
+### 10.6 热更新实现要点（零重启改动落盘即生效）
+
+为了让第一层（`config.json`）绝大多数字段修改后**无需重启 `wt-daemon`**，在 `apps/daemon/src/index.js` 中提供 `applyRuntimeConfig(nextConfig)` 钩子：
+
+1. **`Gate` 与 `DirectXProvider`**：
+   - 将 `Gate.max`、`Gate.minIntervalMs`、`requestTimeoutMs`、`rateLimitCooldownMs`、`shellTtlMs`、`userAgent` 改为从实例 `this.config.x` 动态读取（并提供 `direct.updateConfig(nextConfig.x)` 唤醒可能因 `maxConcurrent` 调大而排队的 `waiters`）。
+2. **`HybridXProvider` 与 `BrowserXProvider`**：
+   - `hybrid.updateConfig(nextConfig.x)`：当 `x.mode` 在 `auto / direct / browser` 之间切换时立即更新 `this.mode` 与 `this.engine`；若切到 `direct` 则立刻调用 `browser.close()` 回收无头进程并停掉 `probeTimer`；若修改了 `probeIntervalMs` 或 `browserIdleMs` 则立即重设定时器。
+3. **代理热切换（`http-transport.js`）**：
+   - 当 `proxy.url` 或 `proxy.scope` 发生变化时，重建内部 `undici` dispatcher 并替换引用；若无头浏览器当前存活，标记在下一次空闲或立即重启无头进程以携带新的 `--proxy-server`。
+4. **日志与控制器轮询**：
+   - `logger.setLevel(nextConfig.log.level)`、`logger.setKeepDays(nextConfig.log.keepDays)` 立即切换；
+   - `controller.updatePolling({ pollMs, retryMs, apiTimeoutMs })` 在下一次 `tick()` 时立即按新周期调度。
+
+---
+
+### 10.7 分步实施与验收计划
+
+1. **阶段 4.1：第一层本机服务配置（`apps/daemon`）**
+   - 扩展 `apps/daemon/src/config.js`，支持新增字段与 `redactConfigForAdmin()`；
+   - 为 `x-direct.js`、`x-browser.js`、`x-hybrid.js`、`http-transport.js`、`logger.js`、`computer.js` 增加 `updateConfig` 热更新支持；
+   - 在 `admin-http.js` 与 `admin-page.js` 中实现 `GET/PUT /api/config`、`POST /api/config/reset` 及「本机服务与 X 引擎配置」面板；
+   - 扩充 `scripts/daemon-admin-check.js` 覆盖本机配置读写、越界 clamp、敏感字段保护与热更新断言。
+2. **阶段 4.2：第二层账号推荐策略与全端联动（`shared` + `agent-core` + `web` + `daemon`）**
+   - 扩展 `packages/shared/src/agent-settings.js`、`recommendation.js`、`follows.js`，让规划、筛选与去重函数支持接收动态 `settings`（缺省回退原常量）；
+   - 更新 `packages/agent-core/src/{agent,discovery,follow-feed,computer}.js`，消费动态设置并通过 `agent:status` 将 `toClientAgentSettings(settings)` 实时广播给房间；
+   - 更新 `apps/web/src/room/useRecommendation.js` 与 `App.jsx`，接收 `agent:status` 中的动态配置（更新手动/自动条数、补队阈值、队列上限、默认模式、预加载秒数）；
+   - 更新 `admin-page.js` 的「推荐与房间策略设置」卡片（常用 + 高级折叠 + 一键恢复默认）；
+   - 执行 `npm run sync:shared`、`npm run build:web`、`npm run daemon:build` 更新扩展端、网页端构建产物与 `dist/daemon` 绿色包，并跑通全套 `*:check` 验收脚本。
+

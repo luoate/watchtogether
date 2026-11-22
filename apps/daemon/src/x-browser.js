@@ -60,6 +60,7 @@ export class XBrowserProvider {
     this.page = null;
     this.starting = null;
     this.idleTimer = null;
+    this.idleMs = 0;
     this.lastCookieSyncAt = 0;
     this.engineLastError = '';
     this.xapiSource = '';
@@ -138,11 +139,20 @@ export class XBrowserProvider {
   touch() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     const idle = Math.max(60_000, this.config.x.browserIdleMs);
+    this.idleMs = idle;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       this.close().catch(() => {});
     }, idle);
     this.idleTimer.unref?.();
+  }
+
+  // Only the idle window is cached; browserPath and the proxy are read when
+  // the next browser is launched.
+  updateConfig(nextX = this.config.x) {
+    if (this.idleTimer && nextX && Number(nextX.browserIdleMs) !== this.idleMs) {
+      this.touch();
+    }
   }
 
   async syncCookies(force = false) {

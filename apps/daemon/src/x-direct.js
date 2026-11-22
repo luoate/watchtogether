@@ -56,7 +56,7 @@ export function createOpStore(localStore) {
 // Limits how many requests reach X at once and how quickly they start. The
 // extension is serial per room; the daemon can serve several rooms, so the
 // limit lives here, below all of them.
-class Gate {
+export class Gate {
   constructor({ max = 2, minIntervalMs = 250 } = {}) {
     this.max = Math.max(1, max);
     this.minIntervalMs = Math.max(0, minIntervalMs);
@@ -64,6 +64,17 @@ class Gate {
     this.waiters = [];
     this.lastStart = 0;
     this.startChain = Promise.resolve();
+  }
+
+  // The console can raise the concurrency while requests are queued. Every
+  // waiting acquire re-checks the limit, so waking them all is safe: whoever
+  // still does not fit simply queues again.
+  update({ max = this.max, minIntervalMs = this.minIntervalMs } = {}) {
+    const nextMax = Math.max(1, Math.floor(Number(max) || this.max));
+    const nextInterval = Math.max(0, Number(minIntervalMs) || 0);
+    this.max = nextMax;
+    this.minIntervalMs = nextInterval;
+    for (const wake of this.waiters.splice(0)) wake();
   }
 
   async acquire() {
@@ -104,10 +115,10 @@ function looksBlocked(response) {
     .test(String(response.body || '').slice(0, 6000));
 }
 
-function parseRateLimitReset(response) {
+function parseRateLimitReset(response, fallbackMs = 3 * 60 * 1000) {
   const reset = Number(response.headers?.['x-rate-limit-reset']);
   if (Number.isFinite(reset) && reset > 0) return reset * 1000;
-  return Date.now() + 3 * 60 * 1000;
+  return Date.now() + fallbackMs;
 }
 
 function authMessage(message) {
@@ -146,6 +157,18 @@ export class XDirectProvider {
     this.rateLimitedUntil = 0;
     this.authExpiredAt = 0;
     this.lastError = '';
+  }
+
+  // The local console edits x.* while requests may be in flight. Everything in
+  // this provider reads this.x at call time except the gate, which caches its
+  // limits for the waiters already queued.
+  updateConfig(nextX = this.config.x) {
+    this.x = nextX;
+    this.gate.update({ max: nextX.maxConcurrent, minIntervalMs: nextX.minIntervalMs });
+  }
+
+  shellTtlMs() {
+    return Number(this.x.shellTtlMs) || SHELL_TTL_MS;
   }
 
   engineState() {
@@ -247,7 +270,7 @@ export class XDirectProvider {
       });
 
       if (response.status === 429) {
-        this.rateLimitedUntil = parseRateLimitReset(response);
+        this.rateLimitedUntil = parseRateLimitReset(response, this.x.rateLimitCooldownMs);
         throw new XError('rate_limited', 'X 触发限流，请稍后再试', { retryAt: this.rateLimitedUntil });
       }
       if (response.status === 401) {
@@ -277,7 +300,7 @@ export class XDirectProvider {
   }
 
   async setShell(force = false) {
-    if (!force && this.shell && this.now() - this.shellAt < SHELL_TTL_MS) return this.shell;
+    if (!force && this.shell && this.now() - this.shellAt < this.shellTtlMs()) return this.shell;
     if (!force && this.shellPromise) return this.shellPromise;
     this.shellPromise = (async () => {
       let firstError = null;
@@ -314,7 +337,7 @@ export class XDirectProvider {
   }
 
   async setSigner(force = false) {
-    if (!force && this.signer && this.now() - this.signerAt < SHELL_TTL_MS) return this.signer;
+    if (!force && this.signer && this.now() - this.signerAt < this.shellTtlMs()) return this.signer;
     if (!force && this.signerPromise) return this.signerPromise;
     this.signerPromise = (async () => {
       const shell = await this.setShell(force);
@@ -482,7 +505,7 @@ export class XDirectProvider {
         throw new XError('auth_expired', 'X 登录态已失效，请更新 Cookie', { status: response.status });
       }
       if (response.status === 429) {
-        this.rateLimitedUntil = parseRateLimitReset(response);
+        this.rateLimitedUntil = parseRateLimitReset(response, this.x.rateLimitCooldownMs);
         throw new XError('rate_limited', 'X 触发限流，请稍后再试', { retryAt: this.rateLimitedUntil });
       }
       throw new XError('x_http', message || `X 返回 HTTP ${response.status}`, { status: response.status });

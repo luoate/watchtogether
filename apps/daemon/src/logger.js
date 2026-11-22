@@ -58,7 +58,8 @@ export function createLogger({
   keepDays = 7,
   stdout = true,
 } = {}) {
-  const threshold = LEVELS[level] ?? LEVELS.info;
+  let threshold = LEVELS[level] ?? LEVELS.info;
+  let keep = Math.max(1, Number(keepDays) || 7);
   let stream = null;
   let streamDate = '';
   let dirChecked = false;
@@ -74,7 +75,7 @@ export function createLogger({
     } catch {
       return;
     }
-    const cutoff = Date.now() - Math.max(1, keepDays) * 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - Math.max(1, keep) * 24 * 60 * 60 * 1000;
     for (const name of names) {
       if (!/^daemon-\d{4}-\d{2}-\d{2}\.log$/.test(name)) continue;
       const file = path.join(dir, name);
@@ -133,6 +134,18 @@ export function createLogger({
     info: (message, meta) => write('info', message, meta),
     warn: (message, meta) => write('warn', message, meta),
     error: (message, meta) => write('error', message, meta),
+    // The console edits these while the daemon runs; the next log line uses
+    // the new threshold.
+    setLevel(nextLevel) {
+      if (!(nextLevel in LEVELS)) return;
+      threshold = LEVELS[nextLevel];
+    },
+    setKeepDays(nextKeepDays) {
+      const value = Number(nextKeepDays);
+      if (!Number.isFinite(value)) return;
+      keep = Math.min(90, Math.max(1, value));
+      if (dataDir) cleanupOldLogs(logDir());
+    },
     close: () => {
       try {
         stream?.end();

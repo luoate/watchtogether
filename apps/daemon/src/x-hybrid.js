@@ -17,6 +17,7 @@ export class HybridXProvider {
     now = Date.now,
   }) {
     this.config = config;
+    this.x = config.x;
     this.logger = logger;
     this.direct = direct;
     this.browser = browser;
@@ -53,11 +54,42 @@ export class HybridXProvider {
 
   startProbe() {
     if (this.probeTimer || this.mode !== 'auto') return;
-    const interval = Math.max(60_000, this.config.x.probeIntervalMs);
+    const interval = Math.max(60_000, this.x.probeIntervalMs);
     this.probeTimer = setInterval(() => {
       this.probe().catch(() => {});
     }, interval);
     this.probeTimer.unref?.();
+  }
+
+  stopProbe() {
+    if (!this.probeTimer) return;
+    clearInterval(this.probeTimer);
+    this.probeTimer = null;
+  }
+
+  // `x.mode`, the probe cadence and the browser process are the only things
+  // this router caches; the engines read their own config on every call.
+  // Switching to `direct` gives the browser's memory back immediately.
+  updateConfig(nextX = this.config.x) {
+    const previousProbe = Number(this.x?.probeIntervalMs) || 0;
+    this.x = nextX;
+    this.mode = nextX.mode;
+    if (this.mode === 'direct') {
+      this.engine = 'direct';
+      this.degradeReason = '';
+      this.stopProbe();
+      this.browser.close?.().catch(() => {});
+    } else if (this.mode === 'browser') {
+      this.engine = 'browser';
+      this.stopProbe();
+    } else if (this.engine === 'browser') {
+      this.startProbe();
+    }
+    if (this.probeTimer && Number(nextX.probeIntervalMs) !== previousProbe) {
+      this.stopProbe();
+      this.startProbe();
+    }
+    return { mode: this.mode, engine: this.engine };
   }
 
   async probe() {
@@ -66,10 +98,7 @@ export class HybridXProvider {
     if (!result.ok) return result;
     this.engine = 'direct';
     this.degradeReason = '';
-    if (this.probeTimer) {
-      clearInterval(this.probeTimer);
-      this.probeTimer = null;
-    }
+    this.stopProbe();
     this.logger?.info('直接引擎已恢复，关闭浏览器兜底');
     this.browser.close?.().catch(() => {});
     return result;
@@ -133,10 +162,7 @@ export class HybridXProvider {
   }
 
   async close() {
-    if (this.probeTimer) {
-      clearInterval(this.probeTimer);
-      this.probeTimer = null;
-    }
+    this.stopProbe();
     await Promise.allSettled([
       Promise.resolve().then(() => this.direct.close?.()),
       Promise.resolve().then(() => this.browser.close?.()),

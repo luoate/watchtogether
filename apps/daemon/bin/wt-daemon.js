@@ -24,7 +24,16 @@ import { XBrowserProvider } from '../src/x-browser.js';
 import { HybridXProvider } from '../src/x-hybrid.js';
 import { runLoginHelper } from '../src/x-login.js';
 import { findBrowserPath } from '../src/cdp-client.js';
-import { loadConfig, resolveDataDir, saveConfig } from '../src/config.js';
+import {
+  DEFAULT_CONFIG,
+  applyConfigPatch,
+  loadConfig,
+  redactConfigForAdmin,
+  resetConfigToDefaults,
+  resolveDataDir,
+  restartRequiredFields,
+  saveConfig,
+} from '../src/config.js';
 import { errorCode, errorMessage, XError } from '../src/x-errors.js';
 import { startAdminServer } from '../src/admin-http.js';
 import { createClockWatch } from '../src/clock-watch.js';
@@ -733,6 +742,32 @@ async function commandStart(flags, runtime) {
     return service.controller;
   };
 
+  // The console may edit config.json while the process runs. Values that only
+  // take effect on restart are reported against the values the process was
+  // actually started with, not against the previous save.
+  const runningForRestart = { adminHttp: { ...config.adminHttp } };
+  const pendingRestart = () => restartRequiredFields(config, runningForRestart);
+  const applyRuntimeConfig = (next) => {
+    const restartRequired = restartRequiredFields(next, runningForRestart);
+    for (const key of Object.keys(runtime.config)) {
+      if (!(key in next)) delete runtime.config[key];
+    }
+    Object.assign(runtime.config, next);
+    direct.updateConfig(runtime.config.x);
+    browser.updateConfig(runtime.config.x);
+    hybrid.updateConfig(runtime.config.x);
+    runtime.logger.setLevel(runtime.config.log.level);
+    runtime.logger.setKeepDays(runtime.config.log.keepDays);
+    if (service) {
+      service.updateConfig({
+        pollMs: runtime.config.computer.pollMs,
+        retryMs: runtime.config.computer.retryMs,
+        apiTimeoutMs: runtime.config.computer.apiTimeoutMs,
+      });
+    }
+    return restartRequired;
+  };
+
   if (flags.once) {
     service = await startService();
     const online = await service.controller.waitForOnline(12_000);
@@ -826,6 +861,25 @@ async function commandStart(flags, runtime) {
     },
     getSettings: () => controller().computerSettings(),
     saveSettings: input => controller().saveComputerSettings(input),
+    getConfig: () => ({
+      config: redactConfigForAdmin(runtime.config),
+      defaults: redactConfigForAdmin(DEFAULT_CONFIG),
+      restartRequired: pendingRestart(),
+    }),
+    saveConfig(input) {
+      const next = applyConfigPatch(runtime.config, input);
+      const saved = saveConfig(runtime.dataDir, next);
+      const restartRequired = applyRuntimeConfig(saved);
+      runtime.logger.info('本机配置已更新', { restartRequired });
+      return { config: redactConfigForAdmin(runtime.config), restartRequired };
+    },
+    resetConfig() {
+      const next = resetConfigToDefaults(runtime.config);
+      const saved = saveConfig(runtime.dataDir, next);
+      const restartRequired = applyRuntimeConfig(saved);
+      runtime.logger.info('本机配置已恢复默认', { restartRequired });
+      return { config: redactConfigForAdmin(runtime.config), restartRequired };
+    },
   };
 
   async function adminState() {
@@ -859,7 +913,11 @@ async function commandStart(flags, runtime) {
         names: cookies.names(),
         screenName: session.screenName,
       },
-      admin: { host: config.adminHttp.host, port: config.adminHttp.port },
+      admin: {
+        host: config.adminHttp.host,
+        port: config.adminHttp.port,
+        restartRequired: pendingRestart(),
+      },
     };
   }
 

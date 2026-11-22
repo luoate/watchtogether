@@ -66,8 +66,9 @@ export async function startRoomService({
   xProvider,
   logger = null,
   fetchImpl = globalThis.fetch,
-  pollMs,
-  retryMs,
+  pollMs = config?.computer?.pollMs,
+  retryMs = config?.computer?.retryMs,
+  apiTimeoutMs = config?.computer?.apiTimeoutMs,
   timers = {},
 }) {
   if (!config.serverUrl) {
@@ -86,6 +87,7 @@ export async function startRoomService({
     logger,
     pollMs,
     retryMs,
+    apiTimeoutMs,
     timers,
   });
   const keyId = await controller.startComputer({
@@ -100,6 +102,7 @@ export async function startRoomService({
   return {
     controller,
     keyId,
+    updateConfig: patch => controller.updateConfig(patch),
     async stop() {
       // PollingAgent sends /leave from close(); the grace period lets those
       // requests leave before the transport and cookie jar are torn down.
