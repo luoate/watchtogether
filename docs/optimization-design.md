@@ -112,24 +112,34 @@
 
 **涉及文件**：`apps/web/src/App.jsx`、`apps/web/src/room/components/Player.jsx`
 
-#### 3.1 记住单人房间的剧场偏好，主页「我的房间」一键直达
-- **问题定位**：
-  `App.jsx:552` 主页「我的房间」卡片固定渲染 `<a href={`/r/${room.roomId}`}>继续观看</a>`。如果用户创建的是手机剧场房间（`/s/:roomId`），从主页再点进来会退回经典房间 `/r/:roomId`。
-- **细化设计**：
-  1. 当进入 `<Room shell={shell} />` 且 `isSoloRoom` 为真时，持久化该房间的壳层偏好：
-     ```js
-     localStorage.setItem(`wt:room-shell:${roomId}`, shell);
-     ```
-     （在主页 `createRoom` 选择「手机剧场（实验）」创建成功时也写入 `'stage'`）。
-  2. 主页「我的房间」列表中，对 `room.mode === 'solo'` 的房间：
-     - 读取 `localStorage.getItem('wt:room-shell:' + room.roomId)`，若为 `'stage'` 则主按钮「继续观看」直接指向 `/s/${room.roomId}`，并在旁边提供次要链接「经典界面」（反之若默认 `/r/`，则提供「手机剧场」快捷入口）。
+自本轮起，**多人房间与公开房间也默认使用剧场（stage）样式**，不再限制单人房间；经典界面作为可随时切回的选项保留。
 
-#### 3.2 房间内「更多操作」一键切换视图（保留密钥）
-- **细化设计**：
-  在 `Player.jsx:560` 的 `.more-popover` 菜单中，当 `isSoloRoom` 为真时增加一项：
-  - 当前在实验房间（`stageMode === true`）：显示 **「切换到经典界面」** → 跳转到 `/r/${roomId}${window.location.hash}`。
-  - 当前在经典单人房间（`stageMode === false`）：显示 **「切换到手机剧场」** → 跳转到 `/s/${roomId}${window.location.hash}`。
-  - 房间密钥已在 `window.location.hash` 或 `sessionStorage.getItem('wt:key:' + roomId)` 中，切换后免重新输入密钥、播放进度与队列无缝延续。
+#### 3.1 壳层解析与偏好记忆
+- **实现**：`readRoomShell(roomId, routeShell)` 依次判断：
+  1. 路由显式指定（`/s/:roomId` → stage）；
+  2. 链接参数 `?view=classic` / `?view=stage`（便于分享与书签强制指定）；
+  3. 本机对该房间的显式选择 `localStorage.getItem('wt:room-view:<roomId>')`；
+  4. 默认 `'stage'`。
+- 主页「我的房间」中，每个房间按同一偏好决定「继续观看」指向 `/s/` 还是 `/r/?view=classic`，并提供一个反方向链接（「经典界面」/「手机剧场」）。
+- 只有用户**显式**切换时才写入 `wt:room-view:<roomId>`，保证新房间与从未切换过的房间始终默认剧场界面。
+
+#### 3.2 房间内一键切换视图（保留密钥与连接）
+- **实现**：`switchShell()` 原地切换，不刷新页面：
+  - `setShellMode(next)` 直接替换壳层，WebSocket、房间密钥、队列与播放进度全部保留；
+  - 通过 `history.replaceState` 把 URL 同步为 `/s/<id>` 或 `/r/<id>?view=classic`，刷新后仍保持同一界面。
+- 入口有两处：
+  - 播放器「更多操作」菜单中的「切换到经典界面 / 切换到手机剧场」（所有房间可见，不再限定单人房间）；
+  - 播放器尚未有视频时的空状态页也提供同一入口，避免无视频时无法切回经典界面。
+
+#### 3.3 多人房间的同步语义（剧场壳层不改变协议）
+剧场壳层只换表现，所有会改变观看状态的动作仍然调用经典界面的同一批函数：
+- 竖滑上/下一条 → `queueNext()` / `queuePrev()` → 发送 `queue:next` / `queue:prev` 加密信封，所有设备同步推进；
+- 横滑进度 → `beginSeek()` / `endSeek()` → 与拖动进度条完全相同的共享进度路径；
+- 长按 2× 倍速仅对 `isSoloRoom` 生效，音量/静音是每台设备本地偏好，不会广播；
+- 队列末尾「继续上滑自动补货」也限定单人房间（`isSoloRoom`），避免某位观众多滑一下就往所有人的队列里塞视频。
+
+#### 3.4 单人房间隐藏同步控件
+单人房间没有其他设备需要跟随，因此 `Player` 在 `isSoloRoom` 时不再渲染右下角的「校准时钟并跟上房间进度」按钮与 `.sync-state` 状态点（多人房间保留）。剧场壳层原本就用顶部胶囊展示连接状态，这一步同时让经典单人房间的右下角更干净。
 
 ---
 
@@ -172,9 +182,58 @@
 
 ---
 
+### 模块 6：多人房间同步机制与协同观看体验深度优化
+
+**涉及文件**：`apps/web/src/App.jsx`、`apps/web/src/room/useRoomLifecycle.js`、`apps/web/src/room/usePlaybackEngine.js`、`apps/web/src/playback-sync.js`、`apps/web/src/room/handlers.js`、`packages/shared/src/polling.js`
+
+当多人房间也默认采用剧场（stage）样式后，交互特征从“长视频静默同看”变成了“高频手动上下滑 + 短视频快速起播 + 随时暂停看细节”。针对这一变化，从首帧对齐、进房耗时、轮询延迟、同伴状态透明度和全员预取 5 个维度进一步优化同步体验：
+
+#### 6.1 手动切歌首帧无感对齐 & 缩短开场免纠偏盲区（高优）
+- **问题定位**：
+  1. `App.jsx:2099-2109` 中的 `eligiblePeers` + `waitRef` 协同起播屏障仅在 `auto = true`（自然播完自动切歌）时生效；用户手动上滑 `queueNext(false)`、`queuePrev()`、`queueJump()` 时直接本地起播并广播 `anchorServerMs = serverNow()`。
+  2. `showItem`（`App.jsx:1481`）为新视频设置了 4 秒免纠偏保护期 `startGraceUntilRef.current = serverNow() + 4000`，而 `playback-sync.js:52` 在 `now < graceUntil` 期间直接跳过一切纠偏。
+  3. 结果：A 本地有预取 0.1s 开播，B 经轮询（0.5~1s）+ 首帧加载（1~2s）后才开播，天然落后 1.5~2.5s；又因为 4 秒保护期不纠偏，8~12 秒的短视频往往播完都没对齐。
+- **细化设计**：
+  1. **首帧起播前一次性精准落点**：在 `<video onLoadedMetadata / onLoadedData>` 首次就绪、尚未真正渲染运动画面前，若 `!isSoloRoom && playbackRef.current` 且目标位置与 `0s` 落差 `> 0.35s`，直接将 `video.currentTime` 定位到 `roomPositionMs(playbackRef.current, serverNow()) / 1000` 再起播。此时画面尚未动，用户完全无感，不会产生播放中的回跳感。
+  2. **缩短 `startGraceUntilRef` 并放开温和倍速追赶**：将硬跳保护期从 `4000ms` 缩短至 `1500ms`；且在 `inGrace` 期间仅禁止硬 `seek`，允许 `±6%` 的 `rate` 倍速微调从第 1 秒就开始平滑收敛。
+
+#### 6.2 进房 / 重连 Recovery 提前结束（Early Exit）与初始进度直达（高优）
+- **问题定位**：
+  1. `useRoomLifecycle.js:313` 中 `requestRecovery()` 固定执行 `await new Promise(r => setTimeout(r, RECOVERY_MS))`（`2000ms`）。哪怕房间里唯一的同伴在 120ms 内就已经回复了 `SYNC_STATE`，新进房间的用户也必须干等满 2 秒才能进入 `connected`。
+  2. `requestRecovery()` 拿到进度后先调 `showItem(items, state.index, { paused: true })` 把视频重置在 `0:00`，随后再靠 `applyPlayback` 跳到目标秒数，导致画面先闪一下 0 秒首帧再跳到当前进度。
+- **细化设计**：
+  1. **收齐即走（Early Exit）**：在 `pending` 对象上挂载 `resolve` 与 `expectedPeers`（当前在线的非电脑端同伴数）。每收到一个有效的 `SYNC_STATE` 就计数；一旦收到所有在线同伴的响应（或收到至少 1 个胜出响应且静默 `220ms`），立即提前结束 `requestRecovery()` 等待，把进房恢复耗时从固定 `2000ms` 压缩到 `200~350ms`。
+  2. **`showItem` 支持 `initialPositionMs`**：`showItem(items, state.index, { paused: state.playback.paused, generation: state.generation, initialPositionMs: roomPositionMs(state.playback, serverNow()) })`，在媒体挂载加载 metadata 时直接设置初始 `currentTime`，彻底消除 0 秒闪回。
+
+#### 6.3 远端暂停帧级对齐 & 交互期动态变频轮询（Burst Polling）（中优）
+- **问题定位**：
+  1. `playback-sync.js:81` 对暂停状态的跳帧阈值设为 `PAUSED_SEEK_MS = 2000ms`。当 A 说“看这一帧”并按下暂停时，B 因为 1 秒轮询延迟往往多播了 0.8~1.5 秒才收到暂停，而 `< 2000ms` 不触发对齐，导致两人停在完全不同的画面上。
+  2. `polling.js:6` 在多人在线时固定 `1000ms` 轮询，连续上滑选片或微调进度时，同伴感知滞后。
+- **细化设计**：
+  1. **收到远端暂停当次精准对齐**：在 `handlers.js` 的 `handlePlayback` 中，当检测到远端发来状态从播放变为暂停（或显式暂停帧）且非迟到老包（`envelopeAge <= 2000`）时，向 `applyPlayback` 传入 `{ pauseAlign: true }`，将单次暂停对齐阈值从 `2000ms` 收紧到 `250ms`，确保大家停在同一画面；之后的常规每秒采样仍保持 `2000ms` 死区不抖动。
+  2. **交互期短暂提速轮询（Burst Polling）**：在 `PollSession.loop()`（`packages/shared/src/polling.js`）中，当 `update.envelopes.length > 0`（房间刚刚发生切歌、暂停、拖动或聊天）时，进入 `burstUntil = Date.now() + 5000` 窗口，窗口内轮询间隔从 `1000ms` 降至 `350ms`，无新消息 5 秒后自动回落到 `1000ms`。平时 D1 读开销零增加，交互期同步响应提速近 3 倍。
+
+#### 6.4 同伴缓冲 / 待交互状态透明化提示（中优）
+- **问题定位**：
+  `publishStatus()`（`useRoomLifecycle.js:374`）已经在广播每位成员的 `buffering`、`gesture`（浏览器拦截自动播放待点击）、`ready` 与 `positionMs`，但界面没有向同伴展示。当自动切歌处于 `waitRef`（最多 2.5s）等待同伴缓冲，或某位同伴被浏览器拦截卡在 0 秒时，其他人毫无感知。
+- **细化设计**：
+  1. **协同起播等待提示**：当 `waitRef.current` 生效（正在等待全屋首帧就绪）超过 `400ms` 时，在同步状态区（`.sync-state` / 顶栏状态）显示 `等待同伴就绪…`，全员起播后立即切回 `已同步`。
+  2. **同伴异常状态轻提示**：在计算 `syncStatus` 与成员列表（`MembersMenu.jsx`）时，消费 `peerStatusRef` 中未过期的同伴状态：
+     - 每个成员行旁显示实时微状态：`播放中` / `缓冲中…` / `待点击开启播放` / `后台标签页`；
+     - 若有在线同伴连续 `buffering` 或 `gesture` 阻塞，同步圆点 tooltip 明确提示「某成员正在缓冲 / 等待点击画面」。
+
+#### 6.5 多人剧场模式全面放开提早预取（`minStartSeconds: 0.8`）（高收益低成本）
+- **问题定位**：
+  `App.jsx:3028` 目前仅在 `stage && isSoloRoom` 时传入 `minStartSeconds: 0.8`，多人房间即使处于剧场模式仍需等当前视频播满 3 秒才开始预取下一条。
+- **细化设计**：
+  将 `minStartSeconds` 条件改为 `stage ? 0.8 : recommendation.settings.prefetchMinStartSeconds`。在多人剧场模式下，所有成员在当前视频首帧出画 0.8 秒后即刻预热下一条视频的前 6 秒数据与 `next + 1` 封面；一旦任意成员上滑切歌，全屋所有设备均命中本地预取缓存，大幅降低切歌首帧等待差。
+
+---
+
 ## 三、实施路线图与验收清单
 
 | 阶段 | 包含内容 | 涉及文件 | 验收标准 |
 |---|---|---|---|
-| **阶段 1：原批次 A 衔接 + 实验房间手势与交互核心** | ① 原批次 A 3 处衔接微调（桌面剧场音量条、抽屉展开自动居中、抽屉点话题自动收起）<br>② 加载中/报错态竖滑切歌解耦<br>③ 竖滑翻页顺向惯性归位过渡<br>④ 队尾上滑自动触发推荐补货<br>⑤ 长按 380ms 临时 2× 倍速 + `StageHud` 胶囊提示<br>⑥ `.now-playing` 推文点击展开/收起<br>⑦ 单人房间 `/s/` ↔ `/r/` 双向切换与主页偏好记忆<br>⑧ 单人剧场提早预取与 `next+1` 封面预热 | `useStageGesture.js`<br>`StageTrack.jsx`<br>`StageHud.jsx`<br>`Player.jsx`<br>`QueuePanel.jsx`<br>`App.jsx`<br>`styles.css` | 1. `npm run build:web` 零报错通过<br>2. 视频未加载完或报错时仍可上下滑切歌<br>3. 上滑翻页顺畅无反向跳帧<br>4. 按住画面 2× 快进、松手恢复原速且不误触暂停<br>5. 桌面端 `/s/:roomId` 可见音量条、手机端展开队列抽屉自动居中当前项<br>6. 单人房间更多菜单与主页可无缝切 `/s/` 与 `/r/` |
-| **阶段 2：刷片补货并发与增量同步** | ① `handleRecommend` 多源受控并发与确定性去重<br>② `follow-feed` 内容过滤对齐<br>③ Library 脏字段增量上传 | `packages/agent-core/src/agent.js`<br>`packages/agent-core/src/follow-feed.js`<br>`apps/web/src/App.jsx` | 1. `npm run agent-core:check` 全部单测通过<br>2. `npm run sync:shared` 同步扩展脚本<br>3. `npm run build:web` & `npm run daemon:build` 构建通过 |
+| **阶段 1：原批次 A 衔接 + 实验房间手势与交互核心（已完成）** | ① 原批次 A 3 处衔接微调（桌面剧场音量条、抽屉展开自动居中、抽屉点话题自动收起）<br>② 加载中/报错态竖滑切歌解耦<br>③ 竖滑翻页顺向惯性归位过渡<br>④ 队尾上滑自动触发推荐补货（限定单人房间）<br>⑤ 长按 380ms 临时 2× 倍速 + `StageHud` 胶囊提示<br>⑥ `.now-playing` 推文点击展开/收起<br>⑦ 全房间默认剧场 `/s/` ↔ `/r/` 双向无缝切换与主页偏好记忆，单人房间隐藏右下角同步按钮<br>⑧ 单人剧场提早预取与 `next+1` 封面预热 | `useStageGesture.js`<br>`StageTrack.jsx`<br>`StageHud.jsx`<br>`Player.jsx`<br>`QueuePanel.jsx`<br>`App.jsx`<br>`styles.css` | 1. `npm run build:web` 零报错通过<br>2. 视频未加载完或报错时仍可上下滑切歌<br>3. 上滑翻页顺畅无反向跳帧<br>4. 按住画面 2× 快进、松手恢复原速且不误触暂停<br>5. 桌面端 `/s/:roomId` 可见音量条、手机端展开队列抽屉自动居中当前项<br>6. 所有房间默认进入剧场并可无缝切回经典界面 |
+| **阶段 2：刷片补货并发与增量同步（已完成）** | ① `handleRecommend` 多源受控并发与确定性去重<br>② `follow-feed` 内容过滤对齐<br>③ Library 脏字段增量上传 | `packages/agent-core/src/agent.js`<br>`packages/agent-core/src/follow-feed.js`<br>`apps/web/src/App.jsx` | 1. `npm run agent-core:check` 全部单测通过<br>2. `npm run sync:shared` 同步扩展脚本<br>3. `npm run build:web` & `npm run daemon:build` 构建通过 |
+| **阶段 3：多人房间同步机制与协同体验优化（待实施）** | ① 手动切歌首帧起播前无感对齐 + 缩短开场 grace 盲区并放开倍速微调<br>② 进房/重连 `requestRecovery` 收齐即走（Early Exit）+ `showItem` 初始进度直达消除 0 秒闪回<br>③ 远端暂停当次 250ms 帧级对齐 + 交互期 350ms 动态变频轮询（Burst Polling）<br>④ 协同等待与同伴缓冲/待点击状态在成员列表及同步指示器透明化展示<br>⑤ 多人剧场模式全面启用 0.8s 提早预取 | `apps/web/src/App.jsx`<br>`apps/web/src/room/useRoomLifecycle.js`<br>`apps/web/src/room/usePlaybackEngine.js`<br>`apps/web/src/playback-sync.js`<br>`apps/web/src/room/handlers.js`<br>`apps/web/src/room/components/MembersMenu.jsx`<br>`packages/shared/src/polling.js` | 1. `npm run room-sync:check`、`npm run playback-sync:check`、`npm run polling:check`、`npm run sync-state:check` 全部通过<br>2. 多人房间中途加入不再闪现 0:00 首帧，进房耗时缩短至 ~300ms<br>3. 一方暂停时双方停在同一画面（误差 ≤ 250ms）<br>4. 手动上滑切歌后首帧即对齐，前 2 秒内平滑收敛<br>5. 同伴缓冲或自动播放受阻时顶栏成员菜单可见明确状态 |

@@ -428,20 +428,24 @@ function Player({
           </span>
 
           <div className="transport-group end">
-            <button
-              type="button"
-              className={`icon-button follow-button${following ? ' following' : ''}`}
-              onClick={() => api.current.followRoom()}
-              disabled={following || roomState !== 'connected' || !localPlaybackEnabled || !currentItem}
-              title={following ? '正在校准时钟…' : '校准时钟并跟上房间进度'}
-              aria-label={following ? '正在校准时钟' : '跟上房间进度'}
-            >
-              <Icon name="refresh" size={17} />
-            </button>
-            <span className={`sync-state ${syncTone}`} title={syncTitle}>
-              <span className={`sync-dot ${syncTone}`} />
-              {syncLabel}
-            </span>
+            {isSoloRoom ? null : (
+              <>
+                <button
+                  type="button"
+                  className={`icon-button follow-button${following ? ' following' : ''}`}
+                  onClick={() => api.current.followRoom()}
+                  disabled={following || roomState !== 'connected' || !localPlaybackEnabled || !currentItem}
+                  title={following ? '正在校准时钟…' : '校准时钟并跟上房间进度'}
+                  aria-label={following ? '正在校准时钟' : '跟上房间进度'}
+                >
+                  <Icon name="refresh" size={17} />
+                </button>
+                <span className={`sync-state ${syncTone}`} title={syncTitle}>
+                  <span className={`sync-dot ${syncTone}`} />
+                  {syncLabel}
+                </span>
+              </>
+            )}
             <button
               type="button"
               className={`icon-button follow-author-icon${followAuthorActive ? ' active' : ''}`}
@@ -572,19 +576,17 @@ function Player({
                       </button>
                     </div>
                   ) : null}
-                  {isSoloRoom ? (
-                    <div className="menu-group">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="menu-item"
-                        onClick={() => api.current.switchShell()}
-                      >
-                        <Icon name={stageMode ? 'panel' : 'film'} size={15} />
-                        <span>{stageMode ? '切换到经典界面' : '切换到手机剧场'}</span>
-                      </button>
-                    </div>
-                  ) : null}
+                  <div className="menu-group">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="menu-item"
+                      onClick={() => api.current.switchShell()}
+                    >
+                      <Icon name={stageMode ? 'panel' : 'film'} size={15} />
+                      <span>{stageMode ? '切换到经典界面' : '切换到手机剧场'}</span>
+                    </button>
+                  </div>
                   <div className="menu-group">
                     <button
                       type="button"

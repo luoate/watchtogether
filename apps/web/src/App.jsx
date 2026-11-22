@@ -168,6 +168,24 @@ function readStageImmersive() {
   }
 }
 
+// The stage shell is the default for every room now. An explicit /s/ route
+// always shows it, /r/ and plain entries follow the per-room preference, and
+// the classic shell stays one menu tap away.
+function readRoomShell(roomId, routeShell) {
+  if (routeShell === 'stage' || routeShell === 'classic') return routeShell;
+  // `?view=classic` lets any link (or a bookmark) ask for the old shell
+  // explicitly without relying on this device's saved preference.
+  try {
+    const view = new URLSearchParams(location.search).get('view');
+    if (view === 'classic' || view === 'stage') return view;
+  } catch { /* Ignore malformed search. */ }
+  try {
+    const saved = localStorage.getItem(`wt:room-view:${roomId}`);
+    if (saved === 'classic' || saved === 'stage') return saved;
+  } catch { /* Storage may be blocked. */ }
+  return 'stage';
+}
+
 function keyFromHash() {
   const raw = location.hash.startsWith('#') ? location.hash.slice(1) : '';
   return new URLSearchParams(raw).get('k') || '';
@@ -497,11 +515,10 @@ function Home({ account, onLogout }) {
 
           <div className="stage-entry">
             <div className="stage-entry-head">
-              <strong>手机剧场</strong>
-              <span className="stage-entry-badge">实验</span>
+              <strong>单人房间</strong>
             </div>
             <p className="entry-note">
-              竖屏滑动的单人房间，只有你能进入。会新建一个私人房间，不影响上面选择的房间类型。
+              只有你能进入的私人房间，会直接以剧场界面打开；随时可以在播放器的「更多」菜单切回经典界面。
             </p>
             <button
               type="button"
@@ -509,7 +526,7 @@ function Home({ account, onLogout }) {
               onClick={() => createRoom({ stage: true })}
               disabled={busy}
             >
-              {busy ? '正在创建' : '创建并进入手机剧场'}
+              {busy ? '正在创建' : '创建单人房间'}
               {busy ? null : <Icon name="arrow-right" size={17} />}
             </button>
           </div>
@@ -538,10 +555,12 @@ function Home({ account, onLogout }) {
           {myRooms.length ? (
             <div className="public-grid">
               {myRooms.map((room) => {
-                const preferStage = room.mode === 'solo' && (() => {
-                  try { return localStorage.getItem(`wt:room-shell:${room.roomId}`) === 'stage'; } catch { return false; }
-                })();
-                const primaryHref = preferStage ? `/s/${room.roomId}` : `/r/${room.roomId}`;
+                // Every room opens in the stage shell by default; a room only
+                // goes back to the classic link once the user chose it.
+                let preferStage = true;
+                try { preferStage = localStorage.getItem(`wt:room-view:${room.roomId}`) !== 'classic'; } catch { /* Ignore. */ }
+                const primaryHref = preferStage ? `/s/${room.roomId}` : `/r/${room.roomId}?view=classic`;
+                const altHref = preferStage ? `/r/${room.roomId}?view=classic` : `/s/${room.roomId}`;
                 return (
                   <article className="public-card" key={room.roomId}>
                     <div className="public-card-copy">
@@ -555,11 +574,9 @@ function Home({ account, onLogout }) {
                       <span className="public-meta"><span>{formatRelativeTime(room.lastActive)}有活动</span></span>
                     </div>
                     <div className="public-card-actions">
-                      {room.mode === 'solo' ? (
-                        <a className="text-button" href={preferStage ? `/r/${room.roomId}` : `/s/${room.roomId}`}>
-                          {preferStage ? '经典界面' : '手机剧场'}
-                        </a>
-                      ) : null}
+                      <a className="text-button" href={altHref}>
+                        {preferStage ? '经典界面' : '手机剧场'}
+                      </a>
                       <button type="button" className="btn primary" onClick={() => { location.href = primaryHref; }}>
                         继续观看
                       </button>
@@ -659,9 +676,10 @@ function Home({ account, onLogout }) {
   );
 }
 
-function Room({ roomId, account, onLogout, shell = 'classic' }) {
+function Room({ roomId, account, onLogout, shell = '' }) {
   const user = account.user;
-  const stage = shell === 'stage';
+  const [shellMode, setShellMode] = useState(() => readRoomShell(roomId, shell));
+  const stage = shellMode === 'stage';
   const accent = stage ? stageAccent(roomId) : undefined;
   // The preset computer account is the resolver; every other account watches.
   const role = user.isComputer ? 'host' : 'viewer';
@@ -2626,17 +2644,18 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     setCaptionExpanded(false);
   }, [currentItem?.id]);
 
-  useEffect(() => {
-    if (!isSoloRoom) return;
-    try { localStorage.setItem(`wt:room-shell:${roomId}`, stage ? 'stage' : 'classic'); } catch { /* Ignore. */ }
-  }, [isSoloRoom, roomId, stage]);
-
   function switchShell() {
     setMoreOpen(false);
-    const nextShell = stage ? 'classic' : 'stage';
-    try { localStorage.setItem(`wt:room-shell:${roomId}`, nextShell); } catch { /* Ignore. */ }
-    const targetPath = stage ? `/r/${roomId}` : `/s/${roomId}`;
-    location.href = `${targetPath}${window.location.hash || ''}`;
+    const next = stage ? 'classic' : 'stage';
+    // Remember only an explicit choice; the stage stays the default otherwise.
+    try { localStorage.setItem(`wt:room-view:${roomId}`, next); } catch { /* Ignore. */ }
+    // Swap the shell in place: the room connection, crypto state and queue all
+    // stay alive, and the URL follows so a refresh or a shared link matches.
+    setShellMode(next);
+    const target = next === 'stage'
+      ? `/s/${roomId}${window.location.hash || ''}`
+      : `/r/${roomId}?view=classic${window.location.hash || ''}`;
+    try { window.history.replaceState(null, '', target); } catch { /* Ignore. */ }
   }
   // Swipes walk the room queue the way a feed does: swiping up pulls the next
   // video in from below, swiping down pulls the previous one back from above.
@@ -2682,7 +2701,10 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
     },
     onBlocked: (direction) => {
       if (direction === 'next') {
-        if (agentConnectedRef.current && !recommendPendingRef.current && !searchPendingRef.current) {
+        // Only a solo room auto-refills: in a shared room a viewer's extra
+        // swipe must not silently add videos to everyone's queue.
+        if (isSoloRoom && agentConnectedRef.current
+          && !recommendPendingRef.current && !searchPendingRef.current) {
           setStatus('已经是最后一条，正在为你补充新视频…');
           requestRecommendation({ origin: 'auto', mode: recommendation.settings.defaultRecommendMode || 'mixed' });
           return;
@@ -3084,38 +3106,6 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
             <p className="panel-note" role="status">
               正在向服务器确认这是公开房间还是私人房间。公开房间会自动准备好密钥。
             </p>
-          </section>
-        </main>
-      </div>
-    );
-  }
-
-  if (stage && roomInfoState === 'ready' && !isSoloRoom) {
-    return (
-      <div className="gate">
-        <header className="entry-top">
-          <Brand />
-          <ThemeToggle theme={theme} onToggle={toggleTheme} />
-        </header>
-        <main className="gate-main">
-          <section className="gate-card" aria-labelledby="stage-blocked-title">
-            <p className="eyebrow">房间 {roomId}</p>
-            <h1 id="stage-blocked-title">手机剧场只支持单人房间</h1>
-            <p className="panel-note">
-              这是一个{isPublicRoom ? '公开房间' : '多人房间'}。手机剧场还在实验阶段，暂时只对只有你能进入的私人房间开放。
-            </p>
-            <div className="gate-actions">
-              <button
-                type="button"
-                className="btn primary block"
-                onClick={() => { location.href = `/r/${roomId}${location.hash}`; }}
-              >用经典界面打开</button>
-              <button
-                type="button"
-                className="btn secondary block"
-                onClick={() => { location.href = '/'; }}
-              >返回主页</button>
-            </div>
           </section>
         </main>
       </div>
@@ -3692,6 +3682,15 @@ function Room({ roomId, account, onLogout, shell = 'classic' }) {
                 </button>
               ) : (
                 <a className="btn secondary" href="/">查看我的房间</a>
+              )}
+              {stage ? (
+                <button type="button" className="text-button" onClick={switchShell}>
+                  切换到经典界面
+                </button>
+              ) : (
+                <button type="button" className="text-button" onClick={switchShell}>
+                  切换到手机剧场
+                </button>
               )}
             </div>
           )}
