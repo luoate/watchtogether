@@ -20,8 +20,10 @@ npm workspaces 单仓库，根目录 `watchtogether-m0`。
 apps/
   web/           React 18 + Vite 前端（房间、播放器、队列、发现、管理台）
   extension/     Chrome MV3 扩展：computer 账号的解析端
+  daemon/        电脑端 Node 后台服务（扩展的替代方案，含本地控制台）
 packages/
   shared/        协议常量、加密、信封校验、轮询传输、共享算法（@wt/shared）
+  agent-core/    房间调度与 computer 控制器（@wt/agent-core），扩展与 daemon 共用
 worker/          Cloudflare Worker 服务端（唯一实现；本地直接跑，托管部署换真 D1）
 drizzle/         D1 迁移 0000–0007
 scripts/         构建、本地 API 与托管模拟、以及一批 *:check 验证脚本
@@ -31,7 +33,7 @@ scripts/         构建、本地 API 与托管模拟、以及一批 *:check 验�
 
 - **服务端只有一套**：`worker/index.js` + `drizzle/`。本地开发用 `scripts/dev-api.js` 直跑 Worker 源码、用 `node:sqlite` 模拟 D1；托管部署换的只是 `env.DB` 和域名。不存在第二套 Node 实现，也就不存在"两边都要改"。
 - **传输也只有一种**：HTTPS 轮询（`packages/shared/src/polling.js`）。网页和扩展都用它，没有 WebSocket / Socket.IO。
-- `packages/shared` 不是唯一真相源——其中 6 个文件会被**逐字复制**进扩展（见 6.1）。改了 shared 必须 `npm run sync:shared`。
+- `packages/shared` 不是唯一真相源——其中 7 个文件会被**逐字复制**进扩展，`packages/agent-core` 也会被复制过去（见 6.1）。改了 shared 必须 `npm run sync:shared`。
 
 ---
 
@@ -128,7 +130,7 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 
 - 校验信封外壳（长度、字符集、序号类型），存进房间日志，按 `seq` 扇出。
 - 按 `senderId + clientSeq` 去重。
-- 每个房间最多保留 `ENVELOPE_LOG_LIMIT = 500` 条，超出丢最旧。
+- 每个房间最多保留 `ENVELOPE_LOG_LIMIT = 1000` 条，超出丢最旧。
 - 房间 30 分钟无活动就销毁（`ROOM_IDLE_MS`）。
 - 新客户端加入时按 `seq` 重放历史（这就是"晚进来也能看到聊天记录和队列"的实现方式）。
 
@@ -291,7 +293,7 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 
 注意：`polling.js` 由 `index.js` 统一再导出，`import { pollingRoom, PollingAgent } from '@wt/shared'` 即可；扩展那边是复制副本，用相对路径 `./polling.js`。
 
-### 6.1 逐字复制到扩展的六个文件
+### 6.1 逐字复制到扩展的七个文件（外加 agent-core）
 
 `scripts/sync-shared.js` 做的是 `fs.copyFileSync`：
 
@@ -300,14 +302,15 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 | `crypto.js` | `apps/extension/src/crypto.js` |
 | `agent-settings.js` | `apps/extension/src/agent-settings.js` |
 | `computer.js` | `apps/extension/src/computer-key.js` ← **改名了** |
+| `follows.js` | `apps/extension/src/follows.js` |
 | `polling.js` | `apps/extension/src/polling.js` |
 | `recommendation.js` | `apps/extension/src/recommendation.js` |
 | `seen.js` | `apps/extension/src/seen.js` |
 
-扩展里**只有相对路径 import，没有 `@wt/shared`**——MV3 的 service worker 不参与 workspace 解析。所以：
+同一脚本还会把 `packages/agent-core/src/*.js` 复制到 `apps/extension/src/agent-core/`，只把 `@wt/shared` 改写成 `../shared.js`。扩展里**只有相对路径 import，没有 `@wt/shared`**——MV3 的 service worker 不参与 workspace 解析。所以：
 
-- 改 shared 之后跑 `npm run sync:shared`。
-- 改 `apps/extension/src/{crypto,agent-settings,computer-key,polling,recommendation,seen}.js` 会被覆盖。
+- 改 shared 或 agent-core 之后跑 `npm run sync:shared`。
+- 改 `apps/extension/src/{crypto,agent-settings,computer-key,follows,polling,recommendation,seen}.js` 或 `src/agent-core/*` 会被覆盖。
 - `scripts/build-sites.js` 会自动调用一次 `sync:shared`，托管构建不会漏。
 
 ---

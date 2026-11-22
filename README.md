@@ -4,7 +4,7 @@
 
 > 跟朋友一起看 X 上的视频 —— 你的电脑负责解析，服务器只为你们当中转加密消息，视频直接从 CDN 流到你手机上。
 
-一个电脑主机 + 任意多台设备，在同一个加密房间里连续观看 X（Twitter）视频。**一台电脑的 Chrome 扩展解析视频流，服务器只加密中继房间消息，所有设备直接播放 CDN 内容。**
+一个电脑主机 + 任意多台设备，在同一个加密房间里连续观看 X（Twitter）视频。**一台电脑上的解析端（Chrome 扩展或 Node 后台服务）解析视频流，服务器只加密中继房间消息，所有设备直接播放 CDN 内容。**
 
 [快速开始](#-快速开始) · [架构](#-架构) · [功能特性](#-功能特性) · [项目结构](#-项目结构) · [测试](#-测试) · [托管部署](#-托管部署) · [协议](#-协议要点)
 
@@ -27,7 +27,7 @@
 
 大部分"一起看"方案都要你把整台机器的屏幕共享出来，或把视频流量经一台服务器转发——又慢又费带宽。WatchTogether 反过来拆掉这条链路：
 
-- **电脑负责解析**：装一个 Chrome 扩展，用你自己的 X 登录态解析视频（含相关视频、关键词搜索），解析结果以加密条目传进房间。
+- **电脑负责解析**：装一个 Chrome 扩展（或跑 `apps/daemon`），用你自己的 X 登录态解析视频（含相关视频、关键词搜索），解析结果以加密条目传进房间。
 - **服务器只当中转**：只负责加密消息的盲中继，**永远看不到明文，也不碰任何 X 视频内容**。
 - **手机直接播放**：每台设备各自向 `video.twimg.com` 直接请求视频流，服务器和电脑都不挡在你和 CDN 中间。
 
@@ -78,7 +78,7 @@ npm run dev:web      # 只启动前端（Vite）
 ### 3. 第一次跑通（两台浏览器起步）
 
 1. 打开 `http://localhost:5173`，点登录页的 **管理员入口**（`admin` / `admin`）以预设的 **电脑端** 账号登录；在管理台先给每位观众建一个普通账号（登录不会自动建号）。
-2. 在主页"电脑端"卡片里填入扩展 ID 完成配对——一次性配对，之后常驻在线、自动接管所有房间。
+2. 在主页"电脑端"卡片里填入扩展 ID 完成配对——一次性配对，之后常驻在线、自动接管所有房间。不想装扩展的话，也可以用 `apps/daemon` 的本地控制台完成同样的配对（见[电脑端后台服务](#-电脑端后台服务可选)）。
 3. 在电脑的 Chrome 里登录一次 <https://x.com/home>（之后不用一直开着，扩展会自动静默打开并按需复用）。
 4. 退出管理员，换成刚建好的普通账号登录，创建房间，粘贴一条推文链接，点 **解析并载入**。
 5. 用另一台浏览器（或手机）打开带密钥的邀请链接，加入一起看。
@@ -95,7 +95,7 @@ flowchart LR
     W["Web 客户端 (React)<br/>加解密 · 队列 · 播放同步"]
   end
   subgraph 电脑主机["一台装着扩展的电脑"]
-    E["Chrome 扩展 (computer)<br/>用 X 登录态解析推文"]
+    E["电脑端解析<br/>Chrome 扩展 或 Node 后台服务"]
   end
   S["盲中继服务器<br/>只存密文 · 按 seq 重放"]
   X["x.com"]
@@ -114,7 +114,7 @@ flowchart LR
 | 层 | 负责 | 不负责 |
 | --- | --- | --- |
 | 浏览器 | 加解密、房间状态、队列、播放同步 | 解析推文 |
-| 电脑扩展 | 解析推文 → 直链，签 GraphQL 请求 | 播放、存消息 |
+| 电脑端（扩展 / daemon） | 解析推文 → 直链，签 GraphQL 请求 | 播放、存消息 |
 | 服务器 | 存/转发不透明信封、房间生命周期、账号 | **任何解密**、视频流量 |
 
 **完整的架构说明（模块划分、事件流、同步算法、改代码该动哪里、陷阱清单）见 [ARCHITECTURE.md](ARCHITECTURE.md)。**
@@ -132,25 +132,63 @@ flowchart LR
 
 ### 📺 三种房间模式
 
-| 模式 | 谁能进 | 是否同步 | 首页列表 | 密钥来源 |
-| --- | --- | --- | --- | --- |
-| `solo` 单人 | 房主 + 电脑端 | 否，一个人看 | 不列出 | 随机，`#k=` |
-| `shared` 一起看 | 持有邀请链接者（最多 3 人） | ✅ | 不列出 | 随机，`#k=` |
-| `public` 公开 | 知道房间号的人 | ✅ | 列出 | 由房间号本地推导 |
+| 创建时的选项 | 内部 `mode` | 谁能进 | 是否同步 | 首页列表 | 密钥来源 |
+| --- | --- | --- | --- | --- | --- |
+| 私人房间 | `solo` | 房主 + 电脑端 | 否，一个人看 | 不列出 | 随机，`#k=` |
+| 一起看 | `shared` | 持有邀请链接者（最多 3 人） | ✅ | 不列出 | 随机，`#k=` |
+| 公开房间 | `public` | 知道房间号的人 | ✅ | 列出 | 由房间号本地推导 |
+
+### 🖥️ 两种房间界面
+
+同一份房间状态，两套外壳，随时切换且不打断播放：
+
+| 界面 | 地址 | 长什么样 |
+| --- | --- | --- |
+| 剧场界面（默认） | `/s/<房间号>` | 手机竖屏是一条可上下滑动的视频流，桌面是播放器 + 队列 dock + 侧栏面板 |
+| 经典界面 | `/r/<房间号>?view=classic` | 播放器在上、面板在下的传统布局 |
+
+- 在播放器「更多」菜单里切换，选择按房间记在 `wt:room-view:<房间号>`；只记住显式选择，没选过的一律是剧场界面。
+- 链接里带 `?view=classic` / `?view=stage` 可以绕过本机偏好，强制某一种界面。
+- 剧场界面在桌面还有**沉浸模式**：隐藏顶栏和侧栏，需要时再临时把侧栏拉出来。
 
 ### 🧩 播放与队列
 
-- **连续观看**：上一条 / 下一条 / 跳转 / 自动连播 / 预取；键盘方向键和按钮都能操作。
+- **连续观看**：上一条 / 下一条 / 跳转 / 自动连播 / 预取；键盘方向键和按钮都能操作。播到队列末尾会停在最后一帧，而不是跳回开头。
 - **搜索即插队**：关键词搜索结果插到当前视频后面，不打断正在播放的内容。
 - **一键入列**：播放控制栏 ✨ 按钮一键拉 6 条探索内容插到当前之后；"随机推荐"支持候选、全部入列；"收藏当队列"整体替换队列。
-- **有界同步**：小偏差靠最多 ±6% 倍速追平，不跳帧不卡顿；超过阈值才硬 seek——目标是"看起来是一起看"，不是每一帧对齐。
-- **常驻控制栏**：播放控制条默认常驻；点视频画面可隐藏/再次点开。全屏与影院模式保留覆盖式控制条。
+- **有界同步**：小偏差靠最多 ±6% 倍速追平，不跳帧不卡顿；超过阈值才硬 seek——目标是"看起来是一起看"，不是每一帧对齐。时钟用多次 `/api/time` 往返里 RTT 最小的一次估算，进房先连发几个 ping 预热，跨网络的设备也能尽快对齐。
+- **后台预热**：下一条视频在当前片子播到一定进度后开始缓冲；网络够快（非 Save-Data、4G 及以上）时再往后多预热一条，连续快进时少等一会儿。
+- **两种全屏**：
+  - **全屏**（四角箭头）：页面全屏并把其他栏收起来；浏览器不允许整页全屏时，退化成只隐藏界面的"影院"覆盖层。桌面和 Android 都走这个。
+  - **系统全屏**（画中画图标，仅 iOS Safari）：调用 `video.webkitEnterFullscreen()`，进入 iOS 原生播放器——这才是切到别的 App 时能出现悬浮小窗的那条路。在系统全屏里按暂停/播放会同步给整个房间。
+- **常驻控制栏**：播放控制条默认常驻；点视频画面可隐藏/再次点开。
+
+### 💬 房间聊天与在线状态
+
+- **加密聊天**：聊天和播放、队列事件走同一条信封通道，服务器看到的同样只有密文。
+- **失败可重发**：消息没发出去时原文保留在输入区上方，点「重发」直接再试一次，不用重新输入。
+- **在线状态**：参与者通过 `status` 信令上报播放/缓冲/静音等状态，成员菜单和顶部胶囊能看出谁在线、谁在缓冲。
 
 ### 🤖 电脑端常驻代理
 
 - **一次配对，服务所有房间**：电脑端登记 P-256 公钥，网页把房间密钥安全包装给它，之后它自动接管一切。
 - **技术栈**：ECDH P-256 + HKDF 派生 + AES-GCM，服务器只保存包装后的密文。
 - **静默工作**：不开抢焦点的标签页，X 登录态按需后台复用；掉线/被回收也能自动恢复。
+
+### 🖧 电脑端后台服务（可选）
+
+Chrome 扩展不是唯一选择：`apps/daemon` 是一个纯 Node 后台服务，做同样的事，但平时不占用浏览器进程。
+
+- **零浏览器常驻**：常规情况直连 X（内存约 40–60 MB），只在登录和遇到风控兜底时才用 CDP 调起系统里的 Chrome / Edge。
+- **一个可执行目录**：`npm run daemon:build` 打包到 `dist/daemon`，内联 `@wt/shared` 与 `@wt/agent-core`，不需要 `node_modules`。
+- **本地控制台**：`127.0.0.1:4319` 上查看配置、Cookie 状态、引擎与日志，支持安装成 Windows 登录自启任务。
+- 与扩展共用 `packages/agent-core` 的房间调度逻辑，服务端协议零改动。
+
+```bash
+npm run daemon:build                 # 打包到 dist/daemon
+node apps/daemon/bin/wt-daemon.js init      # 交互式初始化
+node apps/daemon/bin/wt-daemon.js start     # 前台运行 + 本地控制台
+```
 
 ### 👤 账号与资料库
 
@@ -168,24 +206,31 @@ watchtogether/
 │   ├── web/             React 18 + Vite
 │   │   └── src/
 │   │       ├── App.jsx            登录 / 首页 / 房间外壳
-│   │       ├── room/              hooks + 事件分发 + 面板组件
+│   │       ├── room/              房间状态：hooks、事件分发、播放引擎、面板组件
+│   │       │   ├── useRoomLifecycle.js   连接、轮询、信封重放与恢复
+│   │       │   ├── usePlaybackEngine.js  播放状态、纠偏、暂停/播放
+│   │       │   ├── handlers.js           按 seq 确定性重放各类事件
+│   │       │   └── components/           Player、队列、聊天、设置等面板
+│   │       ├── stage/             剧场界面的滑动、布局与空闲计时
 │   │       ├── playback-sync.js   播放纠偏
 │   │       ├── room-sync.js       同步协议 v2
 │   │       ├── queue.js           队列纯函数
 │   │       └── styles.css
-│   └── extension/       Chrome MV3（computer 账号的解析端）
-│       ├── content/     x.com 内容脚本（ImmersiveMedia / SearchTimeline / xapi.js）
-│       └── src/         agent、computer 控制器、feed/discovery、syndication、polling
+│   ├── extension/       Chrome MV3（computer 账号的解析端）
+│   │   ├── content/     x.com 内容脚本（ImmersiveMedia / SearchTimeline / xapi.js）
+│   │   └── src/         computer 控制器、feed/discovery、syndication、polling
+│   └── daemon/          电脑端 Node 后台服务（扩展的替代方案，本地控制台 + CDP）
 ├── worker/              Cloudflare Worker + D1 盲中继（唯一服务端，本地直接跑）
 ├── drizzle/             D1 迁移 0000–0007
 ├── packages/
-│   └── shared/          信封协议、Web Crypto、computer 密钥、推荐、seen、轮询传输
+│   ├── shared/          信封协议、Web Crypto、computer 密钥、推荐、seen、轮询传输
+│   └── agent-core/      房间调度（RoomAgent / computer 控制器），扩展与 daemon 共用
 ├── scripts/             构建 / 本地 API 与托管模拟 / 验证脚本
 ├── ARCHITECTURE.md      架构说明（改代码前先读）
 └── package.json         npm workspaces
 ```
 
-> 注意：`packages/shared` 里有 6 个文件会被 `npm run sync:shared` **逐字复制**进扩展（`crypto`、`agent-settings`、`computer → computer-key`、`polling`、`recommendation`、`seen`）。改完 shared 记得同步，细节见 ARCHITECTURE.md。
+> 注意：`packages/shared` 里有 7 个文件会被 `npm run sync:shared` **逐字复制**进扩展（`agent-settings`、`computer → computer-key`、`crypto`、`follows`、`polling`、`recommendation`、`seen`），`packages/agent-core` 也会被复制到 `apps/extension/src/agent-core/`（只改写 import 路径）。扩展没有打包器，跑的是副本；daemon 直接用 npm 包，不受影响。改完记得同步，细节见 ARCHITECTURE.md。
 
 ---
 
@@ -239,19 +284,29 @@ npm run signals:check    # 信令身份/限速/TTL（自带进程内 Worker，�
 ### 纯单元测试（不需要服务器）
 
 ```bash
-npm run crypto:check           # 局域网 HTTP 加密回退互解
-npm run queue:check            # 队列插入/锚点/去重/确定性顺序
+npm run crypto:check            # 局域网 HTTP 加密回退互解
+npm run queue:check             # 队列插入/锚点/去重/确定性顺序
 npm run playback-sync:check     # 有界同步纠偏
-npm run room-sync:check        # 同步协议 v2 / 恢复包
-npm run sync-state:check       # 同步状态标签
-npm run polling:check          # 轮询会话生命周期
-npm run recommendation:check   # 推荐去重与计划
-npm run library:check          # 账号资料（收藏/关键词/看过）
-npm run settings:check         # 电脑端设置
+npm run room-sync:check         # 同步协议 v2 / 恢复包
+npm run sync-state:check        # 同步状态标签
+npm run polling:check           # 轮询会话生命周期
+npm run recommendation:check    # 推荐去重与计划
+npm run library:check           # 账号资料（收藏/关键词/看过）
+npm run follows:check           # 关注列表归一化与增量判断
+npm run settings:check          # 电脑端设置
 npm run computer-settings:check
-npm run bridge:check           # x.com 标签页桥自修复
-npm run xapi:check             # queryId 查找耐改版
-npm run m0:syndication         # syndication 解析（直接访问 X，不需要本地服务）
+npm run bridge:check            # x.com 标签页桥自修复
+npm run xapi:check              # queryId 查找耐改版
+npm run m0:syndication          # syndication 解析（直接访问 X，不需要本地服务）
+```
+
+### 电脑端后台服务（daemon / agent-core）
+
+```bash
+npm run agent-core:check     # RoomAgent + 关注流 + 房间服务，跑在假 socket 上
+npm run daemon:check         # Cookie、签名、引擎降级、HTTP 传输
+npm run daemon-admin:check   # 本地控制台、请求防护、日志脱敏、自启任务
+npm run daemon:build         # 打包到 dist/daemon
 ```
 
 ### Worker（自包含，进程内起本地 D1）
@@ -338,9 +393,9 @@ API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
   }
   ```
 - **AAD**：普通历史 `v1|roomId|senderId|clientSeq`；信令为 JSON 数组 `[1, roomId, senderId, clientSeq, "signal", slot, sessionId]`。
-- **中继**：服务器只保存每房间最近 500 个密文信封；新加入者按 `seq` 重放、按 `senderId+clientSeq` 去重；房间连续 30 分钟无活动自动销毁。
+- **中继**：服务器只保存每房间最近 1000 个密文信封（单个 ≤ 64 KB）；新加入者按 `seq` 重放、按 `senderId+clientSeq` 去重；房间连续 30 分钟无活动自动销毁。
 - **信令**：`room:signal` 是独立的临时通道（`status`/`request`/`response` 三槽，TTL 10s，每槽 250ms 限速），不进历史日志。
-- **事件溯源**：`item` / `queue:add` / `queue:set` / `queue:next` / `queue:prev` / `queue:jump` / `queue:edit` / `feed:*` / `search:*` / `recommend:*` / `seen:state` / `sync:*` 全部按 `seq` 确定性重放。
+- **事件溯源**：`chat` / `playback` / `item` / `queue:*` / `feed:*` / `search:*` / `recommend:*` / `follow:*` / `seen:state` / `sync:*` 全部按 `seq` 确定性重放；电脑端解析结果（`agent:*`）也以同样方式回填。
 
 > 完整协议、模块职责与改代码指引见 **[ARCHITECTURE.md](ARCHITECTURE.md)**；改版前的设计说明在 [`README.design-backup.md`](README.design-backup.md)。
 
@@ -348,19 +403,23 @@ API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 
 ## 🛠️ 开发注意事项
 
-1. **只有一份前端构建**：`npm run dev:web`（5173，Vite 热更新，`/api` 代理到 8787）；需要单端口产物时 `npm run build` 生成 `dist/`，用 `npm run dev:sites` 预览。
-2. **shared 会被复制**：改 `packages/shared/src` 后跑 `npm run sync:shared`，否则扩展跑的仍是旧副本；`scripts/build-sites.js` 会自动同步。
+1. **只有一份前端构建**：`npm run dev:web`（5173，Vite 热更新，`/api` 代理到 8787）；需要单端口产物时 `npm run build`（或只构建前端 `npm run build:web`）生成 `dist/`，用 `npm run dev:sites` 预览。
+2. **shared / agent-core 会被复制**：改 `packages/shared/src` 或 `packages/agent-core/src` 后跑 `npm run sync:shared`，否则扩展跑的仍是旧副本；`scripts/build-sites.js` 会自动同步。
 3. **只有一套服务端**：`worker/index.js`。改协议常量/加密在 `packages/shared`；改路由、认证、房间规则只改 Worker 和 D1 迁移，本地与托管同时生效。
 4. **扩展有两份 `BRIDGE_VERSION`**：`src/feed.js` 与 `content/feed.js` 必须同时改。
 5. **不要给播放位置建 React state**：它每秒变化多次，走外部 store；进度条拖动只改 DOM。
 6. **本地房间是轮询的**：消息最多 1 秒延迟，和生产一致，不要按"瞬时"去设计交互。
+7. **剧场界面的样式全部挂在 `.stage-shell` 下**：经典界面复用同一套组件，改样式时先确认作用域，别让两边互相污染。
+8. **播放事件也会反向影响房间**：`<video>` 的 `pause` / `play` 既可能来自我们自己的代码，也可能来自 iOS 系统播放器；判断"这是不是用户意图"要用 `selfPauseAtRef` / `selfPlayAtRef` 时间戳，而不是事件本身。
 
 ---
 
 ## 🚧 M2 已知限制
 
 - 相关视频 / 搜索依赖 X 的私有 GraphQL（`ImmersiveMedia`、`SearchTimeline`）与动态 queryId，X 改版后可能暂时失效。
-- 必须有**一台**电脑在运行扩展、且浏览器里有已登录的 x.com 会话（扩展会自动静默补）。
+- 必须有**一台**电脑在运行解析端：装了扩展的浏览器里要有已登录的 x.com 会话（扩展会自动静默补），或者跑着 daemon 并保存了 Cookie。
+- **系统全屏只在 iOS Safari 出现**：其他浏览器没有这条 API，只能走页面全屏（隐藏界面），也不会出现系统级的悬浮小窗。
+- 页面全屏被拒时的「影院」覆盖层只是页面内的效果，不是浏览器全屏；它照样收起其他栏，按 Esc 或再点一次即可退出。
 - 公开房间**没有保密性**：知道房间号就能解密，仅供明确想要公开分享的场景使用。
 - 账号**没有密码**：任何人输入同一个用户名都进入同一账号。用户名只用于标记，不是身份凭证。
 - 账号与房间存在 D1；本地开发用的是 `.sites-local/watchtogether.sqlite`，删掉即可重置。
@@ -377,7 +436,8 @@ API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 - 服务器侧限流、消息大小/频率统计；
 - 密钥轮换、成员移除、可选 HMAC join proof；
 - 生产 TLS 反向代理与 Docker Compose；
-- 手机实机、跨网络、长时播放 / 直链过期 / MV3 保活验证。
+- 手机实机、跨网络、长时播放 / 直链过期 / MV3 保活验证；
+- iOS 系统全屏切到后台时的暂停语义（目前系统暂停会被当成用户暂停同步给房间）。
 
 ---
 
