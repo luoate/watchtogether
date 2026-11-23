@@ -530,4 +530,69 @@ function fakeSocket() {
   await new Promise(resolve => server.close(resolve));
 }
 
+// 4. RoomAgent handles like:set (success, already favorited idempotency, error).
+{
+  const roomId = 'LIK123';
+  const roomKey = generateRoomKey();
+  const cipher = await createCipher(roomKey, roomId);
+  const keyPair = await generateComputerKeyPair();
+  const socket = fakeSocket();
+  const likesCalled = [];
+  let mode = 'ok';
+
+  const agent = new RoomAgent({
+    serverUrl: 'http://127.0.0.1:8787',
+    roomId,
+    roomToken: 'rt-like-1234567890',
+    roomKey,
+  }, {
+    computerPrivateKey: keyPair.privateKey,
+    storage: createMemoryStorage(),
+    createSocket: () => socket,
+    xProvider: {
+      setLike: async ({ tweetId, liked }) => {
+        likesCalled.push({ tweetId, liked });
+        if (mode === 'already') throw new Error('You have already favorited this status.');
+        if (mode === 'fail') throw new Error('rate limited');
+        return { tweetId, liked };
+      },
+    },
+  });
+
+  await agent.start();
+  socket.open();
+  await waitFor(() => agent.isConnected(), 'agent connected', 2_000);
+  const sendLike = async (requestId, tweetId, liked) => {
+    const env = await cipher.seal('u-viewer', 1, {
+      type: 'like:set',
+      requestId,
+      tweetId,
+      liked,
+    });
+    await agent.onEnvelope({ ...env, serverTime: Date.now() });
+  };
+
+  await sendLike('l-1', '123456789', true);
+  await sendLike('l-1', '123456789', true); // duplicate requestId is ignored
+  mode = 'already';
+  await sendLike('l-2', '123456789', true);
+  mode = 'fail';
+  await sendLike('l-3', '123456789', false);
+
+  check(likesCalled.length === 3, 'duplicate like:set requestId is deduplicated');
+  const results = [];
+  for (const msg of socket.sent) {
+    if (msg?.type === 'agent:msg') {
+      const opened = await cipher.open(msg.envelope);
+      if (opened.type === 'like:result') results.push(opened);
+    }
+  }
+  check(results.length === 3, 'agent replies with like:result for each unique request');
+  check(results[0]?.ok === true && results[0]?.liked === true, 'like:result reports ok on success');
+  check(results[1]?.ok === true, 'already favorited error is treated as idempotent success');
+  check(results[2]?.ok === false && /rate limited/.test(results[2]?.error || ''), 'like:result forwards failure error');
+
+  await agent.stop();
+}
+
 console.log(`agent-core-check: ${passed} assertions passed`);

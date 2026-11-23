@@ -410,6 +410,10 @@ export function dispatchRoomEvent(envelope, event, ctx) {
       ctx.handleFollowItemsEvent?.(event);
       break;
 
+    case ctx.MSG.LIKE_RESULT:
+      ctx.handleLikeResultEvent?.(event);
+      break;
+
     default:
       return;
   }

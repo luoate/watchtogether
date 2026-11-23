@@ -23,7 +23,7 @@ const MAX_TABS = 8;
 // tabs that still run an older content script.
 // Keep in sync with content/feed.js. Bumping this makes the worker re-inject
 // tabs that still run an older content script.
-export const BRIDGE_VERSION = 4;
+export const BRIDGE_VERSION = 5;
 const CONTENT_FILES = ['content/xapi.js', 'content/feed.js'];
 const X_HOME_URL = 'https://x.com/home';
 // Loading x.com cold (HTML, JS chunks, session restore) is slower than a
@@ -73,6 +73,7 @@ async function pingTab(tabId) {
         hasUserMedia: Boolean(reply.hasUserMedia),
         hasFeed: Boolean(reply.hasFeed),
         hasTweet: Boolean(reply.hasTweet),
+        hasLike: Boolean(reply.hasLike),
       };
     }
   } catch {
@@ -87,6 +88,7 @@ function supports(bridge, capability) {
   if (capability === 'userMedia') return bridge.hasUserMedia;
   if (capability === 'feed') return bridge.hasFeed;
   if (capability === 'tweet') return bridge.hasTweet;
+  if (capability === 'like') return bridge.hasLike;
   return true;
 }
 
@@ -383,6 +385,18 @@ export async function fetchTweetFromTab({ tweetId }) {
   return reply.tweet;
 }
 
+export async function setLikeFromTab({ tweetId, liked = true }) {
+  const reply = await askXTabs(
+    { type: 'wt-like', tweetId, liked: Boolean(liked) },
+    '同步喜欢状态到 x.com',
+    'like',
+  );
+  return {
+    tweetId: String(tweetId || ''),
+    liked: Boolean(reply?.liked ?? liked),
+  };
+}
+
 // The XProvider interface consumed by packages/agent-core, backed by the
 // logged-in x.com tab bridge above.
 export function createTabXProvider() {
@@ -391,5 +405,6 @@ export function createTabXProvider() {
     searchVideos: input => searchVideosFromTab(input),
     userMedia: input => userMediaFromTab(input),
     fetchTweet: input => fetchTweetFromTab(input),
+    setLike: input => setLikeFromTab(input),
   };
 }

@@ -153,6 +153,10 @@ export class HybridXProvider {
     return this.call('fetchTweet', input);
   }
 
+  setLike(input) {
+    return this.call('setLike', input);
+  }
+
   async healthCheck() {
     if (this.mode === 'browser' || this.engine === 'browser') {
       const browserResult = await this.browser.healthCheck();

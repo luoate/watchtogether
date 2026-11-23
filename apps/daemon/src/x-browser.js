@@ -260,6 +260,13 @@ export class XBrowserProvider {
     return item;
   }
 
+  async setLike({ tweetId, liked = true } = {}) {
+    const id = String(tweetId || '');
+    if (!/^\d{5,25}$/.test(id)) throw new XError('bad_tweet_id', '推文 ID 无效');
+    await this.callRaw('setLike', [id, Boolean(liked)]);
+    return { tweetId: id, liked: Boolean(liked) };
+  }
+
   async healthCheck() {
     const started = this.now();
     try {

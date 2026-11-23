@@ -1603,6 +1603,41 @@ function Room({ roomId, account, onLogout, shell = '' }) {
       : '关键词已删除，但浏览器不允许保存，刷新后可能恢复');
   }
 
+  const likeRequestsRef = useRef(new Map());
+
+  function syncLikeToX(tweetId, liked) {
+    const id = String(tweetId || '');
+    if (!/^\d{5,25}$/.test(id)) return;
+    if (!joined || roomClosed || !agentConnectedRef.current) return;
+    const requestId = randomId('l-');
+    likeRequestsRef.current.set(requestId, { tweetId: id, liked: Boolean(liked) });
+    if (likeRequestsRef.current.size > 100) {
+      const oldest = likeRequestsRef.current.keys().next().value;
+      likeRequestsRef.current.delete(oldest);
+    }
+    sendEvent({
+      type: MSG.LIKE_SET,
+      requestId,
+      tweetId: id,
+      liked: Boolean(liked),
+    }).catch(() => {});
+  }
+
+  function handleLikeResultEvent(event) {
+    const requestId = String(event?.requestId || '');
+    if (!requestId || !likeRequestsRef.current.has(requestId)) return;
+    const pending = likeRequestsRef.current.get(requestId);
+    likeRequestsRef.current.delete(requestId);
+    if (event.ok) {
+      setStatus(pending.liked ? '已收藏并同步到 X 喜欢' : '已取消收藏并同步取消 X 喜欢');
+      return;
+    }
+    const reason = String(event.error || '未知错误').slice(0, 120);
+    setStatus(pending.liked
+      ? `已本地收藏，但同步 X 喜欢失败：${reason}`
+      : `已本地取消收藏，但取消 X 喜欢失败：${reason}`);
+  }
+
   function toggleFavoriteItem(item) {
     if (!item) {
       setStatus('先播放一条视频，再收藏');
@@ -1615,6 +1650,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     }
     const saved = persistFavorites(user.id, result.favorites);
     setFavorites(result.favorites);
+    syncLikeToX(item.id, result.added);
     if (!saved) {
       setStatus('收藏已更新，但浏览器本地存储不可写，刷新后会丢失');
       return;
@@ -1633,6 +1669,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
     if (next.length === favorites.length) return;
     const saved = persistFavorites(user.id, next);
     setFavorites(next);
+    syncLikeToX(id, false);
     setStatus(saved
       ? '已从收藏移除'
       : '已从收藏移除，但浏览器本地存储不可写，刷新后可能恢复');
@@ -2222,6 +2259,7 @@ function Room({ roomId, account, onLogout, shell = '' }) {
       maxQueueItems: recommendation.settings.maxQueueItems,
       handleFollowItemsEvent: (followEvent) => followsFeed.handleRoomEvent(followEvent),
       handleFollowErrorEvent: (errorEvent) => followsFeed.handleRoomError(errorEvent),
+      handleLikeResultEvent,
       eventFields, acceptIntent,
       isSoloRoom,
       onReresolvedItem,

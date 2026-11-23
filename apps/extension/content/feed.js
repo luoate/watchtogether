@@ -13,7 +13,7 @@
     // The old context may be gone; there is nothing to remove then.
   }
   globalThis.__wtFeedBridgeInstalled = true;
-  globalThis.__wtFeedBridgeVersion = 4;
+  globalThis.__wtFeedBridgeVersion = 5;
 
   function sendResponseSafe(sendResponse, payload) {
     try {
@@ -52,8 +52,33 @@
         hasUserMedia: Boolean(api?.userMedia),
         hasFeed: Boolean(api?.relatedVideos),
         hasTweet: Boolean(api?.tweet),
+        hasLike: Boolean(api?.setLike),
       });
       return false;
+    }
+
+    if (message?.type === 'wt-like') {
+      const api = apiOrError(sendResponse, 'setLike');
+      if (!api?.setLike) return false;
+
+      const tweetId = String(message.tweetId || '');
+      if (!/^\d{5,25}$/.test(tweetId)) {
+        sendResponseSafe(sendResponse, { ok: false, error: 'invalid tweet id' });
+        return false;
+      }
+
+      const liked = Boolean(message.liked);
+      api.setLike(tweetId, liked)
+        .then(() => {
+          sendResponseSafe(sendResponse, { ok: true, tweetId, liked });
+        })
+        .catch((error) => {
+          sendResponseSafe(sendResponse, {
+            ok: false,
+            error: String(error?.message || error).slice(0, 400),
+          });
+        });
+      return true;
     }
 
     if (message?.type === 'wt-tweet') {

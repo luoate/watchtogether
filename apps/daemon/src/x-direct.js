@@ -619,6 +619,13 @@ export class XDirectProvider {
     return item;
   }
 
+  async setLike({ tweetId, liked = true } = {}) {
+    const id = String(tweetId || '');
+    if (!/^\d{5,25}$/.test(id)) throw new XError('bad_tweet_id', '推文 ID 无效');
+    await this.gql(liked ? 'FavoriteTweet' : 'UnfavoriteTweet', { tweet_id: id });
+    return { tweetId: id, liked: Boolean(liked) };
+  }
+
   // A signed viewer query is the reliable check: x.com's legacy
   // account/settings.json endpoint now answers 403/HTML for the same session.
   async accountCheck() {

@@ -31,6 +31,7 @@ function bridgeReply(bridge) {
     hasUserMedia: bridge.userMedia,
     hasFeed: bridge.feed,
     hasTweet: bridge.tweet,
+    hasLike: bridge.like,
   };
 }
 
@@ -133,7 +134,7 @@ function reset() {
 
 function healthy(tabId, extra = {}) {
   state.bridges.set(tabId, {
-    version: BRIDGE_VERSION, search: true, userMedia: true, feed: true, tweet: true, ...extra,
+    version: BRIDGE_VERSION, search: true, userMedia: true, feed: true, tweet: true, like: true, ...extra,
   });
 }
 

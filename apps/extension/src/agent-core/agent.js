@@ -185,6 +185,8 @@ export class RoomAgent {
     this.discoveryChain = Promise.resolve();
     this.searchChain = Promise.resolve();
     this.followChain = Promise.resolve();
+    this.likeChain = Promise.resolve();
+    this.seenLikeRequests = new Set();
     this.recommendRequests = new Set();
     this.stopped = false;
     this.status = { connected: false, roomId: this.cfg.roomId };
@@ -980,6 +982,92 @@ export class RoomAgent {
       // x.com at once. Manual search keeps its own chain and stays available.
       this.discoveryChain = this.discoveryChain.then(() => this.handleRecommend(event)).catch(() => {});
       await this.discoveryChain;
+      return;
+    }
+    if (event?.type === 'like:set') {
+      this.likeChain = this.likeChain.then(() => this.handleLikeSet(event, envelope)).catch(() => {});
+      await this.likeChain;
+    }
+  }
+
+  async handleLikeSet(event, envelope) {
+    const requestId = String(event.requestId || '');
+    const tweetId = String(event.tweetId || '');
+    const liked = Boolean(event.liked);
+
+    // Never replay stale like mutations on reconnect.
+    if (Number.isFinite(envelope?.serverTime) && this.now() - envelope.serverTime > 120_000) {
+      return;
+    }
+    if (requestId) {
+      if (this.seenLikeRequests.has(requestId)) return;
+      this.seenLikeRequests.add(requestId);
+      if (this.seenLikeRequests.size > 500) {
+        const oldest = this.seenLikeRequests.values().next().value;
+        this.seenLikeRequests.delete(oldest);
+      }
+    }
+
+    if (!/^\d{5,25}$/.test(tweetId)) {
+      await this.reply({
+        type: 'like:result',
+        requestId,
+        tweetId,
+        liked,
+        ok: false,
+        error: 'invalid tweet id',
+      });
+      return;
+    }
+
+    try {
+      const provider = this.requireProvider();
+      if (typeof provider.setLike !== 'function') {
+        throw new Error('当前电脑端不支持写回 X 喜欢');
+      }
+      await provider.setLike({ tweetId, liked });
+      await this.reply({
+        type: 'like:result',
+        requestId,
+        tweetId,
+        liked,
+        ok: true,
+      });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: this.now(),
+        lastLikeAt: this.now(),
+        lastLikeTweetId: tweetId,
+        lastLikeOn: liked,
+        lastLikeError: '',
+      });
+    } catch (error) {
+      const message = String(error?.message || error || 'unknown').slice(0, 300);
+      // X returns "You have already favorited this status" when liking an
+      // already-liked tweet; treat that as idempotent success.
+      const alreadyLiked = liked && /already favorited/i.test(message);
+      if (alreadyLiked) {
+        await this.reply({ type: 'like:result', requestId, tweetId, liked, ok: true });
+        return;
+      }
+      await this.reply({
+        type: 'like:result',
+        requestId,
+        tweetId,
+        liked,
+        ok: false,
+        error: message,
+      });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: this.now(),
+        lastLikeAt: this.now(),
+        lastLikeTweetId: tweetId,
+        lastLikeOn: liked,
+        lastLikeError: message,
+      });
     }
   }
 }

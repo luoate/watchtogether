@@ -101,6 +101,7 @@ globalThis.chrome = {
           hasSearch: true,
           hasFeed: true,
           hasTweet: true,
+          hasLike: true,
         });
         return;
       }
