@@ -2,13 +2,13 @@
 
 写给要在这个仓库里改代码的人。README 讲"怎么用"，这里讲"代码是怎么搭起来的、改一个功能该动哪里"。
 
-先读第 2、3 节（运行时拓扑 + 加密信封），那是理解其余部分的前提。第 9 节是速查表，改东西之前可以先翻。
+先读第 2、3 节（运行时拓扑 + 加密信封），那是理解其余部分的前提。第 10 节是速查表，改东西之前可以先翻。
 
 ---
 
 ## 0. 一句话版本
 
-一个**端到端加密的盲中继**：浏览器用 URL `#` 片段里的 32 字节房间密钥把消息加密，服务器只按 `seq` 存储和转发不透明信封、从不解密。视频不经过服务器——Chrome 扩展用 `x.com` 的会话帮房间把推文解析成直链，播放器直接拉 `video.twimg.com`。
+一个**端到端加密的盲中继**：浏览器用 URL `#` 片段里的 32 字节房间密钥把消息加密，服务器只按 `seq` 存储和转发不透明信封、从不解密。视频不经过服务器——一台电脑上的解析端（Chrome 扩展，或可选的 Node 后台服务）用 X 的登录态帮房间把推文解析成直链，播放器直接拉 `video.twimg.com`。
 
 ---
 
@@ -533,7 +533,137 @@ MV3，`minimum_chrome_version: 116`。**它代表 `computer` 账号**，不是�
 
 ---
 
-## 9. "我要改 X" 速查
+## 9. 电脑端后台服务（`apps/daemon`）
+
+Chrome 扩展之外的第二条解析端：一个纯 Node 进程，平时不启动浏览器。两者共用同一套房间调度（`packages/agent-core`）和同一套服务端协议，**服务端零改动**。
+
+### 9.1 为什么有两个解析端
+
+扩展的瓶颈在浏览器：MV3 service worker 会被回收，必须维持一个 x.com 标签页，内存随浏览器走。daemon 把与浏览器无关的部分（房间通道、解析请求、推荐/关注/去重）抽到 `packages/agent-core`，再给 daemon 配一套自己的存储和 X 访问方式：
+
+| | Chrome 扩展 | daemon |
+|---|---|---|
+| 房间调度 | `apps/extension/src/agent-core/`（同步副本） | `packages/agent-core`（npm 包） |
+| 存储 | `chrome.storage.local/session` | `state.json` + 进程内存 |
+| X 访问 | 标签页里的内容脚本（`content/xapi.js`） | 直连 HTTPS 为主，无头浏览器兜底 |
+| 登录态 | 用户现有的 x.com 会话 | 自维护的 Cookie 罐 |
+| 常驻形态 | 浏览器后台 service worker | Node 进程 + 本地控制台 |
+
+### 9.2 目录与职责
+
+```
+apps/daemon/
+├── bin/wt-daemon.js      CLI：init / login-x / set-cookie / test-x / status / start / service
+└── src/
+    ├── index.js          房间服务装配：电脑账号登录 → 每个房间一个 RoomAgent
+    ├── config.js         config.json、默认值、范围钳制、可编辑字段
+    ├── storage.js        JsonFileStore（state.json）+ 内存 MemoryStore → chrome.storage 子集
+    ├── logger.js         写日志文件
+    ├── logs.js           给控制台读最近若干行
+    ├── admin-http.js     仅回环的控制台 HTTP 服务（防护见 9.7）
+    ├── admin-page.js     控制台单页（配置、Cookie、引擎、日志）
+    ├── service.js        Windows 任务计划程序自启（生成 VBS 启动器）
+    ├── clock-watch.js    休眠/时钟跳跃检测
+    ├── process-info.js   内存占用采样
+    ├── x-hybrid.js       引擎路由：直连 ⇄ 浏览器兜底
+    ├── x-direct.js       直连引擎（无浏览器）
+    ├── x-browser.js      无头浏览器兜底（CDP）
+    ├── x-sign.js         请求签名、app shell 解析、queryId 发现、时间线归一化
+    ├── x-login.js        一次性登录助手（弹出可见窗口抓 Cookie）
+    ├── x-errors.js       XError 与"能否降级"的错误码表
+    ├── cookie-jar.js     四种 Cookie 格式导入、重放、ct0 回写
+    ├── http-transport.js node:https HTTP/1.1，CONNECT 隧道 + SOCKS5，按跳重放 Cookie
+    └── cdp-client.js     原生 CDP 客户端，复用系统 Chrome / Edge
+```
+
+`packages/agent-core/src`：`computer.js`（常驻控制器）、`agent.js`（单房间 `RoomAgent`）、`discovery.js`、`follow-feed.js`、`settings.js`、`syndication.js`、`storage.js`（内存 StorageAdapter）。
+
+### 9.3 启动链路
+
+```
+1. wt-daemon start
+2. ensureComputerToken：config.json 里的 token → state.json 里的旧 token → 用 account 调 /api/auth/admin-login
+3. createComputerController：生成/复用 ECDH P-256 密钥对，公钥 POST /api/computer/key
+4. 轮询 GET /api/computer/rooms（默认 4s）→ 拿到房间列表
+5. 每个房间：GET room snapshot → 用私钥解包房间密钥 → 起一个 RoomAgent
+6. RoomAgent 走轮询通道收 agent:fetch / search:request / feed:request / recommend:request，
+   经 XProvider 解析后把 item / *:items 事件加密回传
+7. 控制台 127.0.0.1:4319 同时启动（可用 --no-admin 关闭）
+```
+
+`RoomAgent` 与扩展里跑的是**同一份代码**，差别只在注入的存储和 XProvider（见 `agent.js` 顶部注释）。
+
+### 9.4 XProvider 抽象与混合路由
+
+两个引擎实现同一个接口，`HybridXProvider` 按 `x.mode` 决定用哪个：
+
+| 模式 | 行为 |
+|---|---|
+| `auto`（默认） | 从直连开始；只有**可降级**错误才切到浏览器，之后按 `probeIntervalMs`（默认 6h）探测直连是否恢复 |
+| `direct` | 永远直连，失败就报错 |
+| `browser` | 永远走无头浏览器 |
+
+可降级的只有三种：`x_blocked`、`shell_parse_failed`、`browser_required`。登录失效（401）和限流（429）**不降级**——浏览器看到的是同一个答案，降级只会多开一个浏览器。错误码是路由唯一依赖的字段（`x-errors.js`）。
+
+浏览器进程按需拉起，空闲 `browserIdleMs`（默认 10 分钟）后关闭，内存还给系统。
+
+### 9.5 直连引擎（`x-direct.js` + `x-sign.js`）
+
+不启动浏览器，但仍是"像浏览器一样"访问 X：
+
+1. 抓 x.com 的 app shell（15s 超时），从中解析 bearer、feature flags、ondemand 资源哈希和 chunk 地址。
+2. 在 X 自己的 bundle 里扫当前 GraphQL `queryId`（最多 12 个 chunk、6s 预算）；结果按 `wtOp:<Name>` 缓存 14 天，shell 本身缓存 6 小时。
+3. 复现 `x-client-transaction-id` 签名。
+4. 调用与内容脚本相同的操作：`TweetResultByRestId`、`ImmersiveMedia`、`SearchTimeline`、`UserByScreenName` / `UserMedia`、`Viewer`、`CreateBookmark` / `DeleteBookmark`。
+
+传输走 `node:https` 的 HTTP/1.1：支持 gzip/deflate/br、HTTP(S) CONNECT 隧道与 SOCKS5（`proxy.url` / `proxy.scope`），重定向时每一跳都重放 Cookie。**没有第三方 HTTP 依赖。**
+
+### 9.6 浏览器兜底（`x-browser.js` + `cdp-client.js`）
+
+被 X 风控或页面结构变化挡住时，用原生 CDP 启动系统的 Chrome（找不到用 Edge），在真实页面里加载**扩展同款的 `content/xapi.js`**——TLS 指纹、HTTP/2、X 自己的 JS 全都和真人浏览器一致。Cookie 每分钟最多同步一次，空闲后关闭进程。
+
+### 9.7 本地控制台
+
+daemon 手里有电脑账号 token、房间密钥和 X Cookie，所以这个 HTTP 服务刻意收得很窄：
+
+- 只绑 `127.0.0.1`（默认 4319）。
+- `Host` 必须是回环名，挡 DNS rebinding；写请求的 `Origin` 必须是控制台自己（无 Origin 的 CLI/curl 放行）。
+- 只接受 JSON body，上限 64 KB——跨站表单无法触发操作。
+- 可编辑字段白名单在 `EDITABLE_CONFIG_PATHS`；`serverUrl`、`account`、`computerToken` 不在其中，要改必须重跑 `wt-daemon init`（会重新登记公钥）。
+- 只有 `adminHttp.{enabled,host,port}` 需要重启，其余改动运行时生效；数值统一由 `CONFIG_LIMITS` 钳制。
+
+### 9.8 数据目录
+
+默认位置：Windows `%LOCALAPPDATA%\WatchTogether\daemon`，macOS `~/Library/Application Support/WatchTogether/daemon`，Linux `$XDG_CONFIG_HOME/watchtogether-daemon`；可用 `--data-dir` 或 `WT_DATA_DIR` 覆盖。
+
+| 文件 | 内容 |
+|---|---|
+| `config.json` | 配置（写入时 `0600`），含电脑账号密码与签发的 token |
+| `state.json` | 持久状态：电脑 token 与 P-256 密钥对（`wtComputer`）、房间密钥、`wtOp:*` queryId 缓存（同样 `0600`） |
+| `x-cookies.json` | X Cookie 罐（`ct0` 轮换会回写，`0600`） |
+| `logs/` | 按天滚动的日志，保留 `log.keepDays` 天 |
+| `browser-login-profile/` | `login-x` 用的独立浏览器配置目录 |
+| `browser-profile/` | 兜底无头浏览器用的配置目录 |
+
+`state.json` 损坏时会被改名成 `.corrupt-<时间戳>` 并从空状态启动，不会直接覆盖掉现场。
+
+### 9.9 休眠、自启与自检
+
+- **休眠/时钟跳跃**：`clock-watch.js` 每 30s 检查一次，定时器迟到超过 90s 就判定为休眠，主动重连并丢弃缓存（服务器连接和 CDP socket 这时都已经失效）。
+- **Windows 自启**：`service install` 默认写任务计划程序条目，登录后 20s 用隐藏窗口的 VBS 启动 `wt-daemon start`，进程活着任务就是 Running，崩溃后由 RestartOnFailure 拉起。权限不够时退回启动文件夹方式（同样隐藏窗口，但没有崩溃自动拉起）。跑在用户交互会话里，所以 `%LOCALAPPDATA%`、代理设置和 `login-x`/兜底用的浏览器都可用。
+- **自检**：`wt-daemon status --check` 看配置、Cookie、引擎与控制台状态；`test-x` 分别测直连与浏览器兜底（`--skip-direct` / `--skip-browser` 可跳过）。
+
+```bash
+node apps/daemon/bin/wt-daemon.js init --server-url https://… --username computer
+node apps/daemon/bin/wt-daemon.js login-x        # 或 set-cookie 导入
+node apps/daemon/bin/wt-daemon.js test-x
+node apps/daemon/bin/wt-daemon.js start
+npm run daemon:build                              # dist/daemon，内联 shared + agent-core
+```
+
+---
+
+## 10. "我要改 X" 速查
 
 | 想做的事 | 主要文件 | 别忘 |
 |---|---|---|
@@ -543,17 +673,20 @@ MV3，`minimum_chrome_version: 116`。**它代表 `computer` 账号**，不是�
 | 改进度条/控制条 | `room/components/Player.jsx` + `room/useSeek.js` + `styles.css` | 一条 track、非受控 input、不要引入 overlay |
 | 改房间/加入流程 | `App.jsx` + `RoomDialog.jsx` + `room/useRoomLifecycle.js` | 服务端看 `worker/index.js` 的 join/poll |
 | 改加密/信封 | `packages/shared/src/crypto.js` | `npm run sync:shared`；`crypto:check`；AAD 改了就破坏兼容 |
-| 改推文解析 | `apps/extension/src/agent.js` / `xapi.js` / `syndication.js` | `xapi:check`、`m0:syndication` |
+| 改推文解析（扩展） | `apps/extension/src/agent.js` / `xapi.js` / `syndication.js` | `xapi:check`、`m0:syndication` |
+| 改房间调度（两端共用） | `packages/agent-core/src/agent.js`、`computer.js` | `npm run sync:shared`（扩展跑的是副本）；`agent-core:check` |
+| 改 daemon 的 X 访问 | `apps/daemon/src/x-hybrid.js` → `x-direct.js` / `x-browser.js` / `x-sign.js` | 降级只认 `x-errors.js` 的三个码；`daemon:check` |
+| 改 daemon 控制台/配置 | `apps/daemon/src/admin-http.js`、`admin-page.js`、`config.js` | `EDITABLE_CONFIG_PATHS` 白名单；`daemon-admin:check` |
 | 改服务端 | `worker/index.js` + `drizzle/`（新迁移） | `sites:check`、`signals:check` |
 | 改账号/资料库 | `worker/index.js`、`apps/web/src/library-sync.js` | `library:check`、`sites:check` |
 | 改样式/主题 | `apps/web/src/styles.css`、`theme.js` | 看 5173；单端口产物要 `npm run build` 后 `dev:sites` |
 
 ---
 
-## 10. 陷阱
+## 11. 陷阱
 
 1. **本地是轮询，不是实时。** 消息最多 1 秒延迟，和生产一致；别按"瞬时"去设计交互或写测试断言。
-2. **共享文件被复制，不是被引用。** 改 `packages/shared/src/{crypto,computer,agent-settings,polling,recommendation,seen}.js` 之后必须 `npm run sync:shared`，否则扩展跑的是旧代码。注意 `computer.js → computer-key.js` 改过名。
+2. **共享文件被复制，不是被引用。** 改 `packages/shared/src/{crypto,computer,agent-settings,follows,polling,recommendation,seen}.js` 之后必须 `npm run sync:shared`，否则扩展跑的是旧代码。注意 `computer.js → computer-key.js` 改过名。
 3. **服务端只有一份。** 路由、认证、租约、限速都在 `worker/index.js`；本地 `dev:api` 跑的就是它，改完立即对本地和托管同时生效。
 4. **服务器看不到消息类型。** 不要试图在服务端做业务校验；那会要求服务器解密，破坏整个模型。校验放 `sanitize.js`（客户端，输入不可信）。
 5. **不要给播放位置建 React state。** 它每秒变化多次；用外部 store。同理，进度条拖动只改 DOM。
@@ -563,10 +696,12 @@ MV3，`minimum_chrome_version: 116`。**它代表 `computer` 账号**，不是�
 9. **`public` 房间没有秘密。** 密钥由房间号推导；别把私密内容放进公开房。
 10. **不要提交 `apps/extension/src/{crypto,computer-key,polling,...}.js` 的手工改动**——它们会被同步覆盖。
 11. **房间关闭没有墓碑。** 客户端只能从轮询 `404` 得知，所以文案统一为"已过期或被销毁"。
+12. **`packages/agent-core` 也是复制的。** 扩展里跑 `apps/extension/src/agent-core/` 的副本（只改写 import），daemon 直接用 npm 包；改完公共调度必须 `sync:shared`，否则扩展和 daemon 行为不一致。
+13. **daemon 的控制台只绑回环。** 新增路由要同时满足 `Host`/`Origin` 检查和可编辑字段白名单；`serverUrl`、`account`、`computerToken` 故意不可热改（改服务器要重新登记公钥）。
 
 ---
 
-## 11. 验证脚本
+## 12. 验证脚本
 
 不需要浏览器，直接跑（根目录）：
 
@@ -581,7 +716,16 @@ npm run m2:check
 npm run sites:check
 ```
 
-其余：`polling:check`、`bridge:check`、`xapi:check`、`recommendation:check`、`settings:check`、`computer-settings:check`、`library:check`、`m0:extension`、`m0:syndication`、`signals:check`。
+其余：`polling:check`、`bridge:check`、`xapi:check`、`recommendation:check`、`settings:check`、`computer-settings:check`、`library:check`、`follows:check`、`m0:extension`、`m0:syndication`、`signals:check`。
+
+daemon / agent-core（不需要服务端，也不启动浏览器）：
+
+```bash
+npm run agent-core:check     # RoomAgent + 关注流 + 房间服务（假 socket）
+npm run daemon:check         # Cookie、签名、引擎降级、HTTP 传输
+npm run daemon-admin:check   # 控制台、请求防护、日志脱敏、自启任务
+npm run daemon:build         # 打包到 dist/daemon
+```
 
 需要服务端的脚本默认连 `http://127.0.0.1:8787`（先 `npm run dev:api`），可用 `BASE_URL` 覆盖；`signals:check` 自带进程内 Worker，不需要先起 API：
 
