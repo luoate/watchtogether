@@ -482,38 +482,39 @@ export class RoomAgent {
     const mode = event.mode === 'append' ? 'append' : 'play';
     try {
       let item = null;
-      let syndicationError = null;
+      let graphQLError = null;
       try {
-        item = await resolveTweet(tweetId, { fetch: this.fetch });
+        // The logged-in provider is the primary path: it can read
+        // age-restricted and sensitive posts, which syndication tombstones.
+        const provider = this.requireProvider();
+        const tweet = await provider.fetchTweet({ tweetId });
+        const resolved = toFeedItem(tweet);
+        if (!resolved) throw new Error('x.com 返回的数据里没有 video.twimg.com 变体');
+        item = {
+          ...resolved,
+          name: String(tweet.name || '').slice(0, 80),
+          avatar: String(tweet.avatar || '').startsWith('https://pbs.twimg.com/')
+            ? String(tweet.avatar)
+            : '',
+          aspect: Array.isArray(tweet.video?.aspect) ? tweet.video.aspect : undefined,
+          durationMs: Number(tweet.video?.durationMs) || undefined,
+          isGif: Boolean(tweet.video?.isGif),
+          sensitive: Boolean(tweet.sensitive),
+          resolvedAt: this.now(),
+          source: 'x-graphql',
+        };
       } catch (error) {
-        syndicationError = error;
+        graphQLError = error;
       }
 
-      // Syndication returns TweetTombstone for age-restricted, sensitive, or
-      // otherwise non-public posts. Fall back to the logged-in X provider,
-      // which can read the same GraphQL data yt-dlp uses with cookies.
+      // The public, cookie-less endpoint. Keep it as the fallback for machines
+      // without a logged-in session, or when X rejects the GraphQL call.
       if (!item) {
         try {
-          const provider = this.requireProvider();
-          const tweet = await provider.fetchTweet({ tweetId });
-          item = toFeedItem(tweet);
-          if (!item) throw new Error('x.com 返回的数据里没有 video.twimg.com 变体');
-          item = {
-            ...item,
-            name: String(tweet.name || '').slice(0, 80),
-            avatar: String(tweet.avatar || '').startsWith('https://pbs.twimg.com/')
-              ? String(tweet.avatar)
-              : '',
-            aspect: Array.isArray(tweet.video?.aspect) ? tweet.video.aspect : undefined,
-            durationMs: Number(tweet.video?.durationMs) || undefined,
-            isGif: Boolean(tweet.video?.isGif),
-            sensitive: Boolean(tweet.sensitive),
-            resolvedAt: this.now(),
-            source: 'x-graphql',
-          };
+          item = await resolveTweet(tweetId, { fetch: this.fetch });
         } catch (fallbackError) {
-          const primary = syndicationError?.message || 'syndication 没有返回视频';
-          throw new Error(`公开接口无法解析（${primary}），登录态解析也失败：${fallbackError?.message || fallbackError}`);
+          const primary = graphQLError?.message || '登录态解析没有返回视频';
+          throw new Error(`登录态解析失败（${primary}），公开接口也无法解析：${fallbackError?.message || fallbackError}`);
         }
       }
 

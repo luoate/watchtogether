@@ -496,7 +496,7 @@ MV3，`minimum_chrome_version: 116`。**它代表 `computer` 账号**，不是�
 | `src/feed.js` | service worker 侧：维护 x.com 标签页、注入/修复内容脚本、跨标签页请求 |
 | `content/xapi.js` | 页面世界里的 GraphQL 客户端 + 请求签名 |
 | `content/feed.js` | 内容脚本，把 `XRF_API` 暴露给 worker |
-| `src/syndication.js` | 公共 syndication 接口（无需登录，优先） |
+| `src/syndication.js` | 公共 syndication 接口（无需登录，作为兜底） |
 | `status.html/js` | 工具栏弹窗，显示状态、改设置 |
 
 ### 8.2 解析一条推文的完整链路
@@ -505,7 +505,7 @@ MV3，`minimum_chrome_version: 116`。**它代表 `computer` 账号**，不是�
 1. Web 房间发 agent:fetch { requestId, tweetId, mode }（加密信封）
 2. 服务器 append + fanout → agent:msg → RoomAgent.onmessage
 3. cipher.open 解密 → handleFetch
-4. 先试 syndication（无 cookie）；失败/无视频 → fetchTweetFromTab
+4. 先走 fetchTweetFromTab（登录态，能解年龄限制/敏感内容）；失败 → syndication
 5. fetchTweetFromTab → askXTabs → ensureXTab（必要时自动开一个 inactive 的 x.com 标签页）
 6. 内容脚本收到 wt-tweet → XRF_API.tweet → GraphQL TweetResultByRestId（带签名）
 7. 回包归一化成 feed item（变体、海报、宽高比）

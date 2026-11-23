@@ -258,7 +258,7 @@ watchtogether/
 https://x.com/xxx/status/1111111111111111111/video/1
 ```
 
-带 `/video/1` 后缀、分享出来的 `?s=20` 参数都能识别。扩展先走公开 syndication 接口；遇到游客不可见的推文（年龄限制、敏感内容等）会自动切到已登录的 x.com 标签页，走 `TweetResultByRestId` GraphQL 解析。
+带 `/video/1` 后缀、分享出来的 `?s=20` 参数都能识别。扩展优先用已登录的 x.com 标签页走 `TweetResultByRestId` GraphQL 解析；标签页不可用或被 X 拒绝时，再回退到公开的 syndication 接口。
 
 ### 批量加入
 

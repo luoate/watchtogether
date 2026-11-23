@@ -423,8 +423,8 @@ async function main() {
   assert(searchStatus?.lastSearchError === '', 'successful search should clear lastSearchError');
   console.log('[ok] keyword search sanitized, deduped, and relayed with placement');
 
-  // Tweets that are tombstoned for anonymous visitors (age-restricted,
-  // sensitive, deleted for guests) must fall back to the logged-in tab.
+  // Ordinary tweets resolve through the logged-in tab first; the public
+  // syndication endpoint is only a fallback when the tab refuses or is down.
   const itemRequestId = randomId('t-');
   const itemPromise = waitForDecrypted(
     socket,
@@ -451,7 +451,7 @@ async function main() {
   assert(itemEvent.item.variants[0].bitrate === 2_176_000, 'fallback variants not sorted');
   assert(itemEvent.item.poster === rawTweet.video.poster, 'fallback poster mismatch');
   assert(itemEvent.item.source === 'x-graphql', 'fallback source mismatch');
-  console.log('[ok] syndication failure falls back to the logged-in x.com tab');
+  console.log('[ok] item resolution prefers the logged-in x.com tab');
 
   // An empty feed must still reply with rawCount and clear the previous error,
   // so the popup can distinguish "X returned nothing" from "the request failed".

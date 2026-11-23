@@ -147,6 +147,7 @@ function fakeSocket() {
   const storage = createMemoryStorage();
   const keyPair = await generateComputerKeyPair();
 
+  const resolutionOrder = [];
   const provider = {
     async fetchRelated() {
       return {
@@ -166,6 +167,7 @@ function fakeSocket() {
       return { items: [rawItem('2120867174654918733', 'carol')], cursor: '' };
     },
     async fetchTweet() {
+      resolutionOrder.push('graphql');
       return rawItem('2120867174654918744', 'dave');
     },
   };
@@ -180,7 +182,10 @@ function fakeSocket() {
     xProvider: provider,
     computerPrivateKey: keyPair.privateKey,
     createSocket: () => socket,
-    fetch: async () => { throw new Error('offline'); },
+    fetch: async () => {
+      resolutionOrder.push('syndication');
+      throw new Error('offline');
+    },
   });
 
   await agent.start();
@@ -232,8 +237,9 @@ function fakeSocket() {
 
   await send({ type: 'agent:fetch', requestId: 'fetch-1', tweetId: '2120867174654918744' });
   const fetchReply = await replyFor('fetch-1');
-  check(fetchReply.type === 'item', 'agent:fetch falls back to the provider');
+  check(fetchReply.type === 'item', 'agent:fetch prefers the provider');
   check(fetchReply.item.handle === 'dave', 'provider tweet is converted to a feed item');
+  check(resolutionOrder.join(',') === 'graphql', 'provider resolution does not touch syndication');
 
   const requestId = 'follow-1';
   const replyKey = randomBytes(32);
@@ -266,6 +272,109 @@ function fakeSocket() {
 
   agent.stop('done');
   check(!agent.isConnected(), 'stop closes the agent');
+}
+
+// ---------------------------------------------------------------------------
+// agent:fetch falls back to syndication when the provider fails
+// ---------------------------------------------------------------------------
+{
+  const roomId = 'DEF456';
+  const roomKey = generateRoomKey();
+  const peerCipher = await createCipher(roomKey, roomId);
+  const socket = fakeSocket();
+  const storage = createMemoryStorage();
+  const keyPair = await generateComputerKeyPair();
+  const calls = [];
+  const tweetId = '2120867174654918755';
+
+  const agent = new RoomAgent({
+    serverUrl: 'http://127.0.0.1:9',
+    roomId,
+    roomToken: 'room-token-for-the-agent-456',
+    roomKey,
+  }, {
+    storage,
+    xProvider: {
+      async fetchRelated() { return { items: [], cursor: '' }; },
+      async searchVideos() { return { items: [], cursor: '' }; },
+      async userMedia() { return { items: [], cursor: '' }; },
+      async fetchTweet() {
+        calls.push('graphql');
+        throw new Error('x.com 拒绝解析');
+      },
+    },
+    computerPrivateKey: keyPair.privateKey,
+    createSocket: () => socket,
+    fetch: async (url) => {
+      calls.push('syndication');
+      check(String(url).includes(tweetId), 'syndication receives the requested tweet id');
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            id_str: tweetId,
+            user: {
+              screen_name: 'erin',
+              name: 'Erin',
+              profile_image_url_https: 'https://pbs.twimg.com/erin.jpg',
+            },
+            text: 'public video',
+            mediaDetails: [{
+              type: 'video',
+              media_url_https: 'https://pbs.twimg.com/erin.jpg',
+              original_info: { width: 1280, height: 720 },
+              video_info: {
+                duration_millis: 12_000,
+                variants: [
+                  { content_type: 'video/mp4', url: `https://video.twimg.com/${tweetId}-360.mp4`, bitrate: 600_000 },
+                  { content_type: 'video/mp4', url: `https://video.twimg.com/${tweetId}-720.mp4`, bitrate: 2_000_000 },
+                  { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/playlist.m3u8' },
+                ],
+              },
+            }],
+          };
+        },
+      };
+    },
+  });
+
+  await agent.start();
+  socket.open();
+  await waitFor(() => agent.isConnected(), 'fallback agent connects', 1_000);
+
+  let clientSeq = 0;
+  const send = async (event) => {
+    clientSeq += 1;
+    socket.emit(await peerCipher.seal('web-client', clientSeq, event));
+  };
+  const replyFor = async (requestId) => {
+    let found = null;
+    await waitFor(() => {
+      for (const message of socket.sent) {
+        if (message.type !== 'agent:msg') continue;
+        found = message.envelope;
+        if (found) return true;
+      }
+      return false;
+    }, `reply for ${requestId}`, 2_000);
+    const event = await peerCipher.open(found);
+    socket.sent.length = 0;
+    return event;
+  };
+
+  const initial = await replyFor('settings-0');
+  check(initial.type === 'agent:settings', 'fallback agent announces settings');
+
+  await send({ type: 'agent:fetch', requestId: 'fetch-2', tweetId });
+  const reply = await replyFor('fetch-2');
+  check(reply.type === 'item', 'syndication resolves the tweet after the provider fails');
+  check(reply.item.source === 'syndication', 'fallback item carries the syndication source');
+  check(reply.item.id === tweetId, 'fallback item id matches the request');
+  check(reply.item.variants.length === 2, 'fallback item keeps only MP4 variants');
+  check(calls.join(',') === 'graphql,syndication', 'provider is tried before syndication');
+
+  agent.stop('done');
 }
 
 // ---------------------------------------------------------------------------
