@@ -94,16 +94,21 @@ node.exe），也不需要源码仓库。
 
      schtasks /Run /TN WatchTogetherDaemon
 
-  停止计划任务方式的运行：
+  停止正在运行的服务（推荐）：
 
-     schtasks /End /TN WatchTogetherDaemon
+     .\\wt-daemon.cmd stop
 
-  启动文件夹方式没有 schtasks 命令可用，请在任务管理器的「详细信息」里
-  找到命令行含 wt-daemon.mjs 的 node.exe，右键结束任务。
+  它会通过本地控制台通知进程先离开所有房间，再正常退出；计划任务
+  方式下任务也会随之结束。等待期间 4319 暂时无响应是正常的。
+
+  不要用 schtasks /End /TN WatchTogetherDaemon：它只结束计划任务的
+  wscript.exe，node.exe 会变成孤儿继续运行，4319 仍然能打开。启动
+  文件夹方式也一样，用上面的 stop 即可。
+
+  如果 stop 提示「未发现运行中的服务」但 4319 仍能打开，说明还有一份
+  用 --no-admin 启动的实例（或别的程序占用了该端口）。请在任务管理器
+  的「详细信息」里找到命令行含 wt-daemon.mjs 的 node.exe 结束任务。
   不要用 taskkill /IM node.exe，那会把这台机器上所有 Node 程序一起结束。
-
-  如果停止后 4319 仍能打开，说明还有另一份在跑（例如前台窗口），
-  同样在任务管理器里按命令行找到并结束。
 
   取消自启（以后登录不再自动启动）：
 
@@ -148,6 +153,7 @@ node.exe），也不需要源码仓库。
      .\\wt-daemon.cmd login-x        弹出浏览器登录 X，自动保存 Cookie
      .\\wt-daemon.cmd set-cookie     手动导入 X Cookie
      .\\wt-daemon.cmd test-x         测试 X 直连与浏览器兜底引擎
+     .\\wt-daemon.cmd stop           停止正在运行的服务（先离开房间再退出）
      .\\wt-daemon.cmd help           查看全部参数
 
   更新 X 登录态最方便的方式：打开 http://127.0.0.1:4319 ，
@@ -172,6 +178,12 @@ node.exe），也不需要源码仓库。
 问：提示「端口 127.0.0.1:4319 已被占用」？
 答：同一个电脑账号只能跑一个实例。先确认没有第二个窗口在跑
     .\\wt-daemon.cmd start，或在任务管理器里结束旧的 node.exe。
+
+问：执行了 schtasks /End，为什么 4319 还开着？
+答：/End 只结束了计划任务里的 wscript.exe，node.exe 会变成孤儿进程
+    继续运行。正确做法是 .\\wt-daemon.cmd stop。如果现在已经成了孤儿
+    （stop 提示未发现运行中的服务），在任务管理器里结束命令行含
+    wt-daemon.mjs 的 node.exe。
 
 问：日志里出现「检测到休眠或时钟跳跃」？
 答：电脑睡眠过。唤醒后会自动重连并重新加入当前房间，无需操作。

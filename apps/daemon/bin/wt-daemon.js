@@ -8,6 +8,7 @@
 //   test-x      check the direct engine and the headless fallback separately
 //   status      show local configuration, engine state and the live console
 //   start       foreground room service plus the loopback control console
+//   stop        ask the running instance to leave its rooms and exit
 //   service     install / uninstall / status of the Windows logon task
 
 import fs from 'node:fs';
@@ -59,6 +60,7 @@ const USAGE = `wt-daemon — WatchTogether 电脑端后台服务
                                               分别测试直连与浏览器兜底引擎
   wt-daemon status [--check]                  查看配置、Cookie、引擎与控制台状态
   wt-daemon start [--once] [--no-admin]       启动房间服务与本地控制台（127.0.0.1:4319）
+  wt-daemon stop                              停止本机正在运行的服务（经由本地控制台，先离开房间再退出）
   wt-daemon service install|uninstall|status  注册/卸载 Windows 登录自启任务（${TASK_NAME}）
 
 通用参数:
@@ -71,7 +73,7 @@ const USAGE = `wt-daemon — WatchTogether 电脑端后台服务
   --verbose          输出调试日志
   --skip-direct      跳过直连引擎测试
   --skip-browser     跳过浏览器兜底测试
-  --no-admin         本次启动不开启本地控制台
+  --no-admin         本次启动不开启本地控制台（该实例无法用 stop 停止，请在窗口按 Ctrl+C）
   --no-login         初始化时不询问登录 X
   --no-service       初始化时不询问安装开机自启
 `;
@@ -725,6 +727,11 @@ async function commandStart(flags, runtime) {
   };
   const memoryProbe = createMemoryProbe();
 
+  // `wt-daemon stop` reaches the process through the loopback console; this
+  // promise lets that request take the same exit path as Ctrl+C.
+  let requestStop = () => {};
+  const stopRequested = new Promise((resolve) => { requestStop = resolve; });
+
   let service = null;
   let admin = null;
   let clock = null;
@@ -859,6 +866,12 @@ async function commandStart(flags, runtime) {
         reason: result?.reason || result?.code || '',
       };
     },
+    shutdown() {
+      // Give the HTTP reply a moment to reach `wt-daemon stop` before finish()
+      // closes the console.
+      setTimeout(() => requestStop('admin'), 100);
+      return { ok: true };
+    },
     getSettings: () => ({
       settings: controller().computerSettings(),
       defaults: controller().computerDefaults(),
@@ -972,25 +985,90 @@ async function commandStart(flags, runtime) {
   }
 
   // The controller unrefs its poll timer and a pending promise does not keep
-  // Node alive, so hold the event loop open until a signal arrives.
+  // Node alive, so hold the event loop open until a signal or a console stop
+  // request arrives.
   const keepAlive = setInterval(() => {}, 60_000);
   let reason;
   try {
     reason = await new Promise((resolve) => {
-      const stop = (signal) => {
+      const stop = (trigger) => {
         process.off('SIGINT', stop);
         process.off('SIGTERM', stop);
-        resolve(signal);
+        resolve(trigger);
       };
       process.on('SIGINT', () => stop('SIGINT'));
       process.on('SIGTERM', () => stop('SIGTERM'));
+      stopRequested.then(stop);
     });
   } finally {
     clearInterval(keepAlive);
   }
-  runtime.logger.info('收到退出信号', { signal: reason });
+  runtime.logger.info('收到退出请求', { trigger: reason });
   await finish();
   return 0;
+}
+
+async function commandStop(flags, runtime) {
+  const { config } = runtime;
+  if (!config.adminHttp.enabled) {
+    throw new Error(
+      '配置里已关闭本地控制台（adminHttp.enabled=false），无法通知进程退出；'
+      + '请在前台窗口按 Ctrl+C，或在任务管理器结束命令行含 wt-daemon 的 node.exe',
+    );
+  }
+  const host = config.adminHttp.host === 'localhost' ? '127.0.0.1' : config.adminHttp.host;
+  const base = `http://${host}:${config.adminHttp.port}`;
+
+  const live = await fetchAdminState(config);
+  if (!live) {
+    print(flags, `未发现运行中的服务（${base} 无响应）`);
+    print(flags, '若它是以 --no-admin 启动的，请在那个窗口按 Ctrl+C');
+    if (flags.json) process.stdout.write(`${JSON.stringify({ ok: true, running: false }, null, 2)}\n`);
+    return 0;
+  }
+  if (!live.computer || !live.dataDir) {
+    throw new Error(`${base} 上响应的不是 wt-daemon（/api/state 结构不符），未执行停止`);
+  }
+  const sameDir = (a, b) => (process.platform === 'win32'
+    ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+    : path.resolve(a) === path.resolve(b));
+  if (!sameDir(live.dataDir, runtime.dataDir)) {
+    throw new Error(
+      `正在运行的服务使用另一个数据目录（${live.dataDir}），`
+      + '请加上 --data-dir 指定它后再停止',
+    );
+  }
+
+  let response;
+  try {
+    response = await fetch(`${base}/api/shutdown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (error) {
+    throw new Error(`无法通知本地控制台：${error?.message || error}`);
+  }
+  if (response.status === 404) {
+    throw new Error('正在运行的服务是旧版本（没有停止接口），请先手动结束它，再用新版本启动');
+  }
+  if (!response.ok) {
+    throw new Error(`本地控制台拒绝了停止请求（HTTP ${response.status}）`);
+  }
+
+  // finish() says goodbye to every room before the process exits, so wait for
+  // the console to disappear rather than reporting success immediately.
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (!(await fetchAdminState(config))) {
+      print(flags, `已停止 ${base} 上的服务`);
+      if (flags.json) process.stdout.write(`${JSON.stringify({ ok: true, running: false, stopped: true }, null, 2)}\n`);
+      return 0;
+    }
+  }
+  throw new Error('停止请求已发出，但 15 秒内控制台仍在响应；请查看日志或稍后重试');
 }
 
 async function main() {
@@ -1007,7 +1085,7 @@ async function main() {
     process.stdout.write(USAGE);
     return command === 'help' ? 0 : 2;
   }
-  if (!['init', 'login-x', 'set-cookie', 'test-x', 'status', 'start', 'service'].includes(command)) {
+  if (!['init', 'login-x', 'set-cookie', 'test-x', 'status', 'start', 'stop', 'service'].includes(command)) {
     process.stderr.write(`未知命令：${command}\n\n${USAGE}`);
     return 2;
   }
@@ -1028,6 +1106,7 @@ async function main() {
     else if (command === 'test-x') code = await commandTestX(flags, runtime);
     else if (command === 'status') code = await commandStatus(flags, runtime);
     else if (command === 'start') code = await commandStart(flags, runtime);
+    else if (command === 'stop') code = await commandStop(flags, runtime);
     else if (command === 'service') code = await commandService(flags, runtime);
   } catch (error) {
     runtime.logger.error(`${command} 失败`, { code: errorCode(error), message: errorMessage(error) });

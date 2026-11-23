@@ -177,6 +177,10 @@ const admin = await startAdminServer({
       calls.push(['direct']);
       return { ok: true, engine: 'direct' };
     },
+    shutdown() {
+      calls.push(['shutdown']);
+      return { ok: true };
+    },
     getSettings() {
       calls.push(['get-settings']);
       return { settings, defaults: { ...settings, exploreTopics: [] } };
@@ -279,6 +283,8 @@ const port = admin.port;
   assert(calls.some(([name, text]) => name === 'cookie' && text.includes('auth_token=aaa')), 'cookie text reaches the action');
   assert((await post('/api/x/test')).json.ok, 'connectivity test succeeds');
   assert((await post('/api/x/direct')).json.engine === 'direct', 'switching engines returns the state');
+  assert((await post('/api/shutdown')).json.ok, 'the shutdown route acknowledges the stop request');
+  assert(calls.some(([name]) => name === 'shutdown'), 'the shutdown action is called');
   assert((await post('/api/x/cookie', { text: '   ' })).status === 400, 'an empty cookie text is rejected');
   assert((await jsonRequest({ port, path: '/api/nope' })).status === 404, 'unknown routes are 404');
 }
@@ -787,6 +793,69 @@ await admin.close();
 
   const missing = await run(['init', '--json', '--data-dir', path.join(tmpRoot, 'init-missing')]);
   assert(missing.code !== 0, 'init fails without a server URL in non-interactive mode');
+}
+
+// ---------------------------------------------------------------------------
+// 9. `wt-daemon stop` through the loopback console
+// ---------------------------------------------------------------------------
+
+{
+  const stopDir = path.join(tmpRoot, 'stop');
+  fs.mkdirSync(stopDir, { recursive: true });
+  let shutdownHits = 0;
+  const server = http.createServer((req, res) => {
+    const send = (status, data) => {
+      const body = JSON.stringify(data);
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+    };
+    if (req.method === 'GET' && req.url === '/api/state') {
+      return send(200, { dataDir: stopDir, computer: { online: true, rooms: [] }, admin: { port: 0 } });
+    }
+    if (req.method === 'POST' && req.url === '/api/shutdown') {
+      shutdownHits += 1;
+      req.resume();
+      req.on('end', () => {
+        // Acknowledge first, then disappear like the real daemon does.
+        res.on('finish', () => {
+          server.close();
+          server.closeAllConnections?.();
+        });
+        send(200, { ok: true });
+      });
+      return;
+    }
+    send(404, { error: 'not found' });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  fs.writeFileSync(
+    path.join(stopDir, 'config.json'),
+    JSON.stringify({
+      serverUrl: 'https://example.test',
+      adminHttp: { enabled: true, host: '127.0.0.1', port },
+    }),
+  );
+
+  const run = args => new Promise((resolve) => {
+    execFile(process.execPath, [scriptPath, ...args], {
+      cwd: root,
+      timeout: 60_000,
+      windowsHide: true,
+    }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout: String(stdout), stderr: String(stderr) }));
+  });
+
+  const result = await run(['stop', '--json', '--data-dir', stopDir]);
+  assert(result.code === 0, `stop exits 0 (stderr: ${result.stderr.trim()})`);
+  assert(shutdownHits === 1, 'stop posts to the console shutdown route');
+
+  let report = null;
+  try {
+    report = JSON.parse(result.stdout);
+  } catch {
+    report = null;
+  }
+  assert(report && report.stopped === true && report.running === false, 'stop reports the stopped instance as JSON');
 }
 
 // ---------------------------------------------------------------------------

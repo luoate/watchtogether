@@ -593,6 +593,8 @@ apps/daemon/
 
 `RoomAgent` 与扩展里跑的是**同一份代码**，差别只在注入的存储和 XProvider（见 `agent.js` 顶部注释）。
 
+`wt-daemon stop` 不直接杀进程：先读 `config.json` 找到控制台地址，`GET /api/state` 确认 `dataDir` 是同一个，再 `POST /api/shutdown`；进程收到后走和 Ctrl+C 相同的退出路径（`service.stop()` 离开所有房间 → 关控制台 → 落盘），计划任务方式下 `wscript.exe` 也会随之正常结束。控制台被关闭（`adminHttp.enabled=false` 或 `--no-admin`）时 stop 会明确报错，而不是盲杀 `node.exe`。
+
 ### 9.4 XProvider 抽象与混合路由
 
 两个引擎实现同一个接口，`HybridXProvider` 按 `x.mode` 决定用哪个：
@@ -629,6 +631,7 @@ daemon 手里有电脑账号 token、房间密钥和 X Cookie，所以这个 HTT
 - 只绑 `127.0.0.1`（默认 4319）。
 - `Host` 必须是回环名，挡 DNS rebinding；写请求的 `Origin` 必须是控制台自己（无 Origin 的 CLI/curl 放行）。
 - 只接受 JSON body，上限 64 KB——跨站表单无法触发操作。
+- 路由见 `admin-http.js`：`/api/state`、`/api/logs`、`/api/settings`、`/api/config`、`/api/reconnect`、`/api/x/*`、`/api/shutdown`。`shutdown` 先回 200，再延迟触发退出，避免请求方拿不到响应。
 - 可编辑字段白名单在 `EDITABLE_CONFIG_PATHS`；`serverUrl`、`account`、`computerToken` 不在其中，要改必须重跑 `wt-daemon init`（会重新登记公钥）。
 - 只有 `adminHttp.{enabled,host,port}` 需要重启，其余改动运行时生效；数值统一由 `CONFIG_LIMITS` 钳制。
 
@@ -658,6 +661,7 @@ node apps/daemon/bin/wt-daemon.js init --server-url https://… --username compu
 node apps/daemon/bin/wt-daemon.js login-x        # 或 set-cookie 导入
 node apps/daemon/bin/wt-daemon.js test-x
 node apps/daemon/bin/wt-daemon.js start
+node apps/daemon/bin/wt-daemon.js stop         # 经控制台通知退出；不要用 schtasks /End
 npm run daemon:build                              # dist/daemon，内联 shared + agent-core
 ```
 

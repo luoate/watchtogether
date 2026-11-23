@@ -188,6 +188,7 @@ Chrome 扩展不是唯一选择：`apps/daemon` 是一个纯 Node 后台服务�
 npm run daemon:build                 # 打包到 dist/daemon
 node apps/daemon/bin/wt-daemon.js init      # 交互式初始化
 node apps/daemon/bin/wt-daemon.js start     # 前台运行 + 本地控制台
+node apps/daemon/bin/wt-daemon.js stop      # 经本地控制台停止正在运行的实例
 ```
 
 ### 👤 账号与资料库

@@ -239,6 +239,15 @@ export async function startAdminServer({
       return sendJson(res, 200, await actions.switchDirect());
     }
 
+    // `wt-daemon stop` arrives here. The action only schedules the shutdown:
+    // the reply has to flush before the console closes.
+    if (req.method === 'POST' && pathName === '/api/shutdown') {
+      await readJsonBody(req);
+      if (!actions.shutdown) return sendJson(res, 501, { error: '停止接口不可用' });
+      const value = await actions.shutdown();
+      return sendJson(res, 200, { ok: true, ...(value || {}) });
+    }
+
     if (req.method === 'PUT' && pathName === '/api/settings') {
       const body = await readJsonBody(req);
       if (!actions.saveSettings) return sendJson(res, 501, { error: '设置接口不可用' });
