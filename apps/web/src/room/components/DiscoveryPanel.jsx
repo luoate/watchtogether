@@ -95,7 +95,7 @@ function DiscoveryPanel({
             type="button"
             onClick={randomSearch}
             disabled={!agentConnected || searchBusy}
-            title={`随机挑一个话题，从 ${platform === 'youtube' ? 'YouTube' : 'x.com'} 搜视频并插到当前视频后面`}
+            title={`随机挑一个话题，从 ${platform === 'youtube' ? 'YouTube' : platform === 'mixed' ? 'X 与 YouTube' : 'x.com'} 搜视频并插到当前视频后面`}
           >
             <Icon name="shuffle" size={16} />
             随便看看

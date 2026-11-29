@@ -410,6 +410,7 @@ export function useRecommendation(deps) {
       topics: topicsRef.current,
       seed,
       count: settings.initialTopics,
+      platform: depsRef.current.platformRef?.current || 'x',
     });
     if (!sources.length) return false;
 

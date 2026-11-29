@@ -694,12 +694,19 @@ export class RoomAgent {
       await this.replyError(requestId, 'empty search query');
       return;
     }
-    // Cross-platform: the page's source switcher picks the engine. Anything
-    // but 'youtube' stays on X, so an old page keeps its behavior.
-    const platform = event.platform === 'youtube' ? 'youtube' : 'x';
-    this.requireDiscovery(platform);
+    // Cross-platform: the page's source switcher picks 'x', 'youtube', or 'mixed'.
+    const platform = event.platform === 'youtube'
+      ? 'youtube'
+      : event.platform === 'mixed'
+        ? 'mixed'
+        : 'x';
+    if (platform !== 'mixed') {
+      this.requireDiscovery(platform);
+    } else {
+      this.requireDiscovery('x');
+    }
 
-    const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
+    const insertAfterId = isValidItemId(String(event.insertAfterId || ''))
       ? String(event.insertAfterId)
       : '';
     const autoPlay = Boolean(event.autoPlay);
@@ -707,17 +714,47 @@ export class RoomAgent {
     try {
       const settings = await this.settings.load();
       const filters = contentFilters(settings);
-      const result = await this.discoverForRoom(event, `search:${query.toLowerCase()}`,
-        cursor => this.searchPage(platform, { query, cursor, filters, settings }),
-        '', {
-          // YouTube results arrive pre-converted to the shared shape; X still
-          // goes through the tweet-shaped toFeedItem.
-          convert: platform === 'youtube'
-            ? raw => raw
-            : raw => toFeedItem(raw, filters),
-          discovery: discoveryOptions(settings),
-        });
-      const items = result.items;
+      let items;
+      let rawCount = 0;
+      let cursor = '';
+      if (platform === 'mixed') {
+        const [xRes, ytRes] = await Promise.allSettled([
+          this.discoverForRoom(event, `search:${query.toLowerCase()}`,
+            c => this.searchPage('x', { query, cursor: c, filters, settings }),
+            '', { convert: raw => toFeedItem(raw, filters), discovery: discoveryOptions(settings) }),
+          this.discoverForRoom(event, `search:yt:${query.toLowerCase()}`,
+            c => this.searchPage('youtube', { query, cursor: c, filters, settings }),
+            '', { convert: raw => raw, discovery: discoveryOptions(settings) }),
+        ]);
+        if (xRes.status !== 'fulfilled' && ytRes.status !== 'fulfilled') {
+          throw xRes.reason || ytRes.reason;
+        }
+        const xItems = xRes.status === 'fulfilled' ? xRes.value.items : [];
+        const ytItems = ytRes.status === 'fulfilled' ? ytRes.value.items : [];
+        rawCount = (xRes.status === 'fulfilled' ? xRes.value.rawCount : 0)
+          + (ytRes.status === 'fulfilled' ? ytRes.value.rawCount : 0);
+        const interleaved = [];
+        const maxLen = Math.max(xItems.length, ytItems.length);
+        for (let i = 0; i < maxLen; i += 1) {
+          if (i < xItems.length) interleaved.push(xItems[i]);
+          if (i < ytItems.length) interleaved.push(ytItems[i]);
+        }
+        items = interleaved.slice(0, Math.max(xItems.length, ytItems.length));
+      } else {
+        const result = await this.discoverForRoom(event, `search:${query.toLowerCase()}`,
+          c => this.searchPage(platform, { query, cursor: c, filters, settings }),
+          '', {
+            // YouTube results arrive pre-converted to the shared shape; X still
+            // goes through the tweet-shaped toFeedItem.
+            convert: platform === 'youtube'
+              ? raw => raw
+              : raw => toFeedItem(raw, filters),
+            discovery: discoveryOptions(settings),
+          });
+        items = result.items;
+        rawCount = result.rawCount;
+        cursor = result.cursor || '';
+      }
 
       await this.reply({
         type: 'search:items',
@@ -725,8 +762,8 @@ export class RoomAgent {
         query,
         platform,
         items,
-        rawCount: result.rawCount,
-        cursor: result.cursor || '',
+        rawCount,
+        cursor,
         insertAfterId,
         autoPlay,
       });
@@ -736,7 +773,7 @@ export class RoomAgent {
         at: this.now(),
         lastSearchAt: this.now(),
         lastSearchQuery: query,
-        lastSearchRawCount: result.rawCount,
+        lastSearchRawCount: rawCount,
         lastSearchCount: items.length,
         lastSearchError: '',
       });

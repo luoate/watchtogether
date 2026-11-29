@@ -4,7 +4,7 @@
 // lookups; the shared code only decides which sources to ask and how to turn
 // their result pools into one balanced, deduplicated list.
 import { mediaKey, seenKeysForItem } from './seen.js';
-import { parseItemId } from './media.js';
+import { isValidItemId, parseItemId } from './media.js';
 
 export const RECOMMEND_MANUAL_LIMIT = 6;
 // The playback bar's explore shortcut asks for one explicit explore batch and
@@ -159,11 +159,26 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
       ? { interest: 20, related: 20, explore: 60 }
       : normaliseMixedWeights(weights);
 
-  const interestPlatform = platform === 'youtube' ? 'youtube' : seedPlatform;
+  const interestPlatform = platform === 'youtube'
+    ? 'youtube'
+    : platform === 'mixed'
+      ? (random() < 0.5 ? 'x' : 'youtube')
+      : seedPlatform;
+  const explorePlatform = platform === 'youtube'
+    ? 'youtube'
+    : platform === 'mixed'
+      ? (interestPlatform === 'x' ? 'youtube' : 'x')
+      : 'x';
   const available = [];
-  if (interestTopics.length) available.push({ kind: 'interest', queries: interestTopics, platform: interestPlatform, weight: base.interest });
+  if (platform === 'mixed' && interestTopics.length >= 2 && !related) {
+    const half = Math.floor(base.interest / 2);
+    available.push({ kind: 'interest', queries: [interestTopics[0]], platform: interestPlatform, weight: half });
+    available.push({ kind: 'interest', queries: [interestTopics[1]], platform: explorePlatform, weight: base.interest - half });
+  } else if (interestTopics.length) {
+    available.push({ kind: 'interest', queries: interestTopics, platform: interestPlatform, weight: base.interest });
+  }
   if (related) available.push({ ...related, weight: base.related });
-  available.push({ kind: 'explore', queries: exploreTopics, platform: platform === 'youtube' ? 'youtube' : 'x', weight: base.explore });
+  available.push({ kind: 'explore', queries: exploreTopics, platform: explorePlatform, weight: base.explore });
   const shares = largestRemainder(available.map(source => source.weight), 100);
   return available
     .map((source, index) => ({ ...source, weight: shares[index] }))
@@ -175,7 +190,7 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
 // keyword, then let the caller shuffle the combined batch before it enqueues
 // it. Only saved keywords are used: an account with no keyword buttons keeps
 // its previous empty-room start rather than receiving unrelated content.
-export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS } = {}) {
+export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS, platform = 'x' } = {}) {
   const clean = cleanRecommendationTopics(topics);
   const wanted = Number.isFinite(Number(count))
     ? Math.max(0, Math.floor(Number(count)))
@@ -188,6 +203,11 @@ export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_IN
     kind: 'interest',
     topic,
     queries: [topic],
+    platform: platform === 'youtube'
+      ? 'youtube'
+      : platform === 'mixed'
+        ? (index % 2 === 0 ? 'x' : 'youtube')
+        : 'x',
     weight: base + (index < extra ? 1 : 0),
   }));
 }
@@ -207,7 +227,7 @@ function cleanPool(pool, index, seed) {
   const items = [];
   for (const item of recommendationShuffle(pool?.items, random)) {
     const id = String(item?.id || '');
-    if (!/^\d{5,25}$/.test(id) || seen.has(id)) continue;
+    if (!isValidItemId(id) || seen.has(id)) continue;
     seen.add(id);
     items.push(item);
   }

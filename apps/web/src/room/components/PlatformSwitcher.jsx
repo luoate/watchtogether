@@ -1,4 +1,4 @@
-// The resident playback-source segmented switcher, `[ X | YouTube ]`.
+// The resident playback-source segmented switcher, `[ X | YouTube | 混合 ]`.
 // Selecting a source only aims discovery and bare-id parsing at that
 // platform; it never clears the (mixed-platform) queue.
 export default function PlatformSwitcher({ platform, onChange, className = '' }) {
@@ -21,6 +21,15 @@ export default function PlatformSwitcher({ platform, onChange, className = '' })
         onClick={() => onChange('youtube')}
       >
         YouTube
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={platform === 'mixed'}
+        className={`platform-switch-option${platform === 'mixed' ? ' active' : ''}`}
+        onClick={() => onChange('mixed')}
+      >
+        混合
       </button>
     </div>
   );

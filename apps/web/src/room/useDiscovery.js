@@ -172,7 +172,14 @@ export function useDiscovery(deps) {
     searchPendingRef.current = true;
     setSearchBusy(true);
     const current = currentItemRef.current;
-    const source = platform === 'youtube' || platformRef?.current === 'youtube' ? 'youtube' : 'x';
+    const rawPlatform = platform === 'youtube' || platform === 'mixed'
+      ? platform
+      : platformRef?.current;
+    const source = rawPlatform === 'youtube'
+      ? 'youtube'
+      : rawPlatform === 'mixed'
+        ? 'mixed'
+        : 'x';
     const anchorId = isValidItemId(String(insertAfterId || ''))
       ? String(insertAfterId)
       : current?.id || '';
@@ -197,7 +204,9 @@ export function useDiscovery(deps) {
     }
     setStatus(source === 'youtube'
       ? `正在通过电脑端在 YouTube 搜索“${text}”`
-      : `正在通过电脑端在 x.com 搜索“${text}”`);
+      : source === 'mixed'
+        ? `正在通过电脑端在 X 与 YouTube 混合搜索“${text}”`
+        : `正在通过电脑端在 x.com 搜索“${text}”`);
     clearTimeout(searchTimeoutRef.current);
     searchTimeoutRef.current = setTimeout(() => {
       if (searchRequestIdRef.current !== requestId) return;
