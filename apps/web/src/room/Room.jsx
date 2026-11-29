@@ -467,6 +467,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   // Swap videoRef.current between the real <video> element (X) and the
   // YouTube shim (yt:*). Every consumer of the ref — sync loop, seek, status
   // publishing — reads the same property surface, so nothing else changes.
+  const ytActive = isYouTubeItem(currentItem);
   const ytItemId = ytActive ? String(currentItem?.id || '') : '';
   useEffect(() => {
     if (!ytItemId || !localPlaybackEnabled) {
@@ -828,7 +829,6 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const variant = currentItem?.variants?.[variantIndex] || null;
-  const ytActive = isYouTubeItem(currentItem);
   // X items must match the variant URL exactly; the shim matches by its own
   // currentSrc marker so mediaReady() can distinguish them.
   expectedSourceRef.current = ytActive
