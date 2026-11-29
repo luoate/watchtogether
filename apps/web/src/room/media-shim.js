@@ -51,7 +51,17 @@ function ytStateToFlags(state) {
 // (webkitEnterFullscreen, videoWidth) are gated behind `isYouTubeShim` checks
 // at their call sites.
 export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onStateChange }) {
-  const listeners = { timeupdate: new Set(), pause: new Set(), play: new Set(), ended: new Set(), seeking: new Set(), seeked: new Set() };
+  const listeners = {
+    timeupdate: new Set(),
+    pause: new Set(),
+    play: new Set(),
+    playing: new Set(),
+    ended: new Set(),
+    seeking: new Set(),
+    seeked: new Set(),
+    loadedmetadata: new Set(),
+    canplay: new Set(),
+  };
   let player = null;
   let disposed = false;
   let ready = false;
@@ -157,9 +167,9 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
     pause() { if (player && ready) { try { player.pauseVideo(); } catch { /* Ignore. */ } } },
     // "Reload source": tear the player down and build it again (retry button).
     load() {
-      if (!ready && !player) return;
       if (player) { try { player.destroy(); } catch { /* Ignore. */ } player = null; }
       ready = false;
+      if (!window.YT?.Player) apiPromise = null;
       this.mount();
     },
     removeAttribute(name) {
@@ -181,7 +191,12 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
       if (disposed || player) return;
       const target = mountTarget || document.querySelector('.yt-frame-mount');
       void loadIframeApi().then((YT) => {
-        if (disposed || !YT?.Player || !target?.isConnected) return;
+        if (disposed || !target?.isConnected) return;
+        if (!YT?.Player) {
+          errorText = 'api_load_failed';
+          onError?.('api_load_failed');
+          return;
+        }
         player = new YT.Player(target, {
           videoId: String(itemId).slice(3),
           host: 'https://www.youtube-nocookie.com',

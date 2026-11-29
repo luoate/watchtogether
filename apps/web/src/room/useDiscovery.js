@@ -223,7 +223,11 @@ export function useDiscovery(deps) {
   }
 
   function randomSearch() {
-    const topic = EXPLORE_TOPICS[Math.floor(Math.random() * EXPLORE_TOPICS.length)];
+    const customTopics = depsRef.current.settingsRef?.current?.exploreTopics;
+    const pool = Array.isArray(customTopics) && customTopics.length > 0
+      ? customTopics
+      : EXPLORE_TOPICS;
+    const topic = pool[Math.floor(Math.random() * pool.length)];
     setSearchQuery(topic);
     requestSearch({
       query: topic,

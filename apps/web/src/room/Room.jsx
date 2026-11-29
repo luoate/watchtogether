@@ -226,6 +226,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     queueRef, currentItemRef, userSeenRef, peerSeenRef, watchProgressRef,
     recordSeenItem,
     platformRef,
+    settingsRef,
   });
 
   const {
@@ -464,6 +465,18 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const ytShimRef = useRef(null);
   const [ytError, setYtError] = useState('');
 
+  // Keep videoRef.current pointing at the real <video> element whenever a
+  // YouTube shim is not active. Without this callback, Player binding
+  // videoElementRef left videoRef.current null for X videos!
+  const bindVideoElement = useCallback((el) => {
+    videoElementRef.current = el;
+    if (el) {
+      if (!ytShimRef.current) videoRef.current = el;
+    } else if (videoRef.current !== ytShimRef.current) {
+      videoRef.current = null;
+    }
+  }, []);
+
   // Swap videoRef.current between the real <video> element (X) and the
   // YouTube shim (yt:*). Every consumer of the ref — sync loop, seek, status
   // publishing — reads the same property surface, so nothing else changes.
@@ -486,16 +499,56 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     const shim = createYouTubeShim({
       host: 'https://www.youtube-nocookie.com',
       itemId: ytItemId,
+      onReady: () => {
+        if (ytShimRef.current !== shim) return;
+        setYtError('');
+        setMediaError('');
+        setLoading(false);
+        bufferingRef.current = false;
+        setBuffering(false);
+        const d = Number(shim.duration);
+        if (Number.isFinite(d) && d > 0) setDuration(d);
+        applyPlayback(playbackRef.current);
+      },
+      onStateChange: (flags) => {
+        if (ytShimRef.current !== shim) return;
+        if (flags.playing) {
+          startGraceUntilRef.current = Math.max(startGraceUntilRef.current, serverNow() + START_GRACE_MS);
+          setYtError('');
+          setMediaError('');
+          setLoading(false);
+          bufferingRef.current = false;
+          setBuffering(false);
+          const d = Number(shim.duration);
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+          sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef });
+        } else if (flags.buffering) {
+          bufferingRef.current = true;
+          setBuffering(true);
+        } else if (flags.paused) {
+          bufferingRef.current = false;
+          setBuffering(false);
+          sampleMedia({ serverNow, roomPositionMs, debugVisibleRef, clockRttRef });
+        }
+      },
       onError: (code) => {
+        if (ytShimRef.current !== shim) return;
+        setLoading(false);
+        bufferingRef.current = false;
+        setBuffering(false);
         const reasons = {
           2: '视频 ID 无效',
           5: 'HTML5 播放器异常，可重试一次',
           100: '视频已被删除或设为私享',
           101: '作者禁止在外部网站嵌入播放',
           150: '作者禁止在外部网站嵌入播放',
+          api_load_failed: '无法加载 YouTube 播放器脚本，请检查网络',
         };
-        setYtError(`${reasons[code] || `播放器错误 ${code}`}（YouTube ${code}）`);
-        setMediaError(`${reasons[code] || `播放器错误 ${code}`}（YouTube ${code}）`);
+        const msg = code === 'api_load_failed'
+          ? reasons.api_load_failed
+          : `${reasons[code] || `播放器错误 ${code}`}（YouTube ${code}）`;
+        setYtError(msg);
+        setMediaError(msg);
       },
     });
     ytShimRef.current = shim;
@@ -517,11 +570,14 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   // handlers, which otherwise bind to the real <video> element in Player.jsx.
   useEffect(() => {
     if (!ytItemId || !localPlaybackEnabled) return undefined;
+    const shim = ytShimRef.current;
     let raf = 0;
     const onTimeUpdate = () => {
       const video = videoRef.current;
       if (!video) return;
       notePlaybackProgress(video);
+      const d = Number(video.duration);
+      if (Number.isFinite(d) && d > 0) setDuration((prev) => (prev > 0 ? prev : d));
       const ms = video.currentTime * 1000;
       setPositionMs(Math.floor(ms / 1000) * 1000 === ms ? ms : Math.round(ms));
     };
@@ -533,17 +589,23 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     };
     raf = requestAnimationFrame(mirror);
     const onEnded = () => {
-      // Mirror Player.jsx's onEnded: the elected peer advances the room.
+      // Mirror Player.jsx's onEnded: advance the room when the video finishes.
       const video = videoRef.current;
       if (!video || seekingRef.current) return;
       const current = playbackRef.current;
       if (!current || current.paused) return;
       queueNext(true);
     };
-    const onPlay = () => setMediaError('');
+    const onPlay = () => {
+      setMediaError('');
+      setLoading(false);
+    };
+    shim?.addEventListener('ended', onEnded);
+    shim?.addEventListener('play', onPlay);
     return () => {
       cancelAnimationFrame(raf);
-      void onEnded; void onPlay;
+      shim?.removeEventListener('ended', onEnded);
+      shim?.removeEventListener('play', onPlay);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ytItemId, localPlaybackEnabled]);
@@ -972,7 +1034,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
           {currentItem ? (
             <>
               <Player
-                videoRef={videoElementRef}
+                videoRef={videoRef}
+                onVideoRef={bindVideoElement}
                 playerRef={playerRef}
                 seekInputRef={seekInputRef}
                 moreMenuRef={moreMenuRef}

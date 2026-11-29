@@ -12,7 +12,7 @@ import { formatTime } from '../../utils/time.js';
 
 function Player({
   // Stable refs
-  videoRef, playerRef, seekInputRef, moreMenuRef, watchProgressRef,
+  videoRef, onVideoRef, playerRef, seekInputRef, moreMenuRef, watchProgressRef,
   currentItemRef, playbackRef, seekingRef, localPlaybackEnabledRef,
   socketRef, participantsRef, peerStatusRef, clientIdRef, sessionIdRef,
   queueRef, queueCursorRef, bufferingRef, startGraceUntilRef,
@@ -114,7 +114,7 @@ function Player({
     ) : (
     <video
       key={isSoloRoom ? undefined : generation}
-      ref={videoRef}
+      ref={onVideoRef || videoRef}
       data-item-id={currentItem.id}
       src={variant?.url || ''}
       poster={currentItem.poster || undefined}
