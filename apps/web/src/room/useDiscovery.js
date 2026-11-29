@@ -3,7 +3,6 @@
 // Room keeps the socket, queue and status line; the hook is handed them.
 import { useEffect, useRef, useState } from 'react';
 import {
-  EXPLORE_TOPICS,
   MSG,
   buildSeenBloom,
   isValidItemId,
@@ -158,7 +157,7 @@ export function useDiscovery(deps) {
       .trim()
       .slice(0, MAX_SEARCH_QUERY);
     if (!text) {
-      setStatus('先输入一个关键词，或点“随便看看”');
+      setStatus('先输入一个关键词，或点下方「换一批」获取推荐');
       return;
     }
     if (!agentConnectedRef.current) {
@@ -222,20 +221,6 @@ export function useDiscovery(deps) {
     }, SEARCH_TIMEOUT_MS);
   }
 
-  function randomSearch() {
-    const customTopics = depsRef.current.settingsRef?.current?.exploreTopics;
-    const pool = Array.isArray(customTopics) && customTopics.length > 0
-      ? customTopics
-      : EXPLORE_TOPICS;
-    const topic = pool[Math.floor(Math.random() * pool.length)];
-    setSearchQuery(topic);
-    requestSearch({
-      query: topic,
-      autoPlay: !depsRef.current.currentItemRef.current,
-      platform: depsRef.current.platformRef?.current || 'x',
-    });
-  }
-
   function searchTopic(topic) {
     const text = normalizeTopic(topic);
     if (!text) return;
@@ -266,7 +251,6 @@ export function useDiscovery(deps) {
     retryDiscovery,
     clearSearchPending,
     requestSearch,
-    randomSearch,
     searchTopic,
   };
 }

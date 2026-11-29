@@ -218,7 +218,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     searchPendingRef, searchRequestIdRef, discoveryRequestsRef, ignoredDiscoveryRef,
     seenRequestFields, scheduleSeenBroadcast, notePlaybackProgress,
     canRequestDiscovery, retryDiscovery, clearSearchPending,
-    requestSearch, randomSearch, searchTopic,
+    requestSearch, searchTopic,
   } = useDiscovery({
     user, socketRef, cipherRef, roomClosedRef, agentConnectedRef,
     sendEvent: (event, validate) => roomLifecycleRef.current.sendEvent(event, validate),
@@ -226,7 +226,6 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     queueRef, currentItemRef, userSeenRef, peerSeenRef, watchProgressRef,
     recordSeenItem,
     platformRef,
-    settingsRef,
   });
 
   const {
@@ -819,7 +818,6 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
   // Stable identities for the memoized side panels.
   const requestSearchStable = useEvent(requestSearch);
-  const randomSearchStable = useEvent(randomSearch);
   const onSelectTab = useEvent(openSideTab);
   const onCloseDrawer = useEvent(() => setDrawerOpen(false));
   const onToggleManaging = useEvent(() => setQueueManaging((value) => !value));
@@ -857,8 +855,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   });
   const search = useMemo(() => ({
     searchQuery, setSearchQuery, searchBusy,
-    requestSearch: requestSearchStable, randomSearch: randomSearchStable,
-  }), [searchQuery, searchBusy, requestSearchStable, randomSearchStable]);
+    requestSearch: requestSearchStable,
+  }), [searchQuery, searchBusy, requestSearchStable]);
 
   if (!roomKey || roomClosed || !joined) {
     return (
