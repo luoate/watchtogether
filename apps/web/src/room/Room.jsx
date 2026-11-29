@@ -13,6 +13,7 @@ import { useRoomClock } from './useRoomClock.js';
 import { useRoomKeyboard } from './useRoomKeyboard.js';
 import { useRoomBootstrap } from './useRoomBootstrap.js';
 import { useRoomCollections } from './useRoomCollections.js';
+import { useRoomPlatform } from './useRoomPlatform.js';
 import { useQueueActions } from './useQueueActions.js';
 import { usePlayerControls } from './usePlayerControls.js';
 import { useStageMode } from './useStageMode.js';
@@ -20,6 +21,7 @@ import { createValueStore } from './position-store.js';
 import { createEnvelopeLog } from './envelope-log.js';
 import { useEvent } from './useEvent.js';
 import { dispatchRoomEvent } from './handlers.js';
+import { createYouTubeShim, isYouTubeItem } from './media-shim.js';
 import Player from './components/Player.jsx';
 import MobileTabs from './components/MobileTabs.jsx';
 import QueuePanel, { TopicStrip } from './components/QueuePanel.jsx';
@@ -93,9 +95,17 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const membersMenuRef = useRef(null);
   const cipherRef = useRef(null);
   const videoRef = useRef(null);
+  // The real <video> element registers here (Player binds its ref to this);
+  // videoRef.current points at either this element or the YouTube shim.
+  const videoElementRef = useRef(null);
   const playerRef = useRef(null);
   const currentItemRef = useRef(null);
   const replayingRef = useRef(false);
+  // Playback source for discovery + bare-id parsing. Kept in a ref too so
+  // non-reactive consumers (useQueueActions closures) read the live value.
+  const { platform, setPlatform: selectPlatform, isYouTube: platformIsYouTube } = useRoomPlatform();
+  const platformRef = useRef(platform);
+  platformRef.current = platform;
   const moreMenuRef = useRef(null);
   const stageMenuRef = useRef(null);
   const seenRef = useRef(new Set());
@@ -445,7 +455,95 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     waitRef, agentConnectedRef, roleRef,
     maxQueueItems: recommendation.settings.maxQueueItems,
     serverNow, stampIntent, sendEvent, showItem, setStatus,
+    defaultPlatform: platformRef.current,
   });
+
+  const ytMountRef = useRef(null);
+  const ytShimRef = useRef(null);
+  const [ytError, setYtError] = useState('');
+
+  // Swap videoRef.current between the real <video> element (X) and the
+  // YouTube shim (yt:*). Every consumer of the ref — sync loop, seek, status
+  // publishing — reads the same property surface, so nothing else changes.
+  const ytItemId = ytActive ? String(currentItem?.id || '') : '';
+  useEffect(() => {
+    if (!ytItemId || !localPlaybackEnabled) {
+      // Back to the real element; destroy any leftover shim.
+      if (ytShimRef.current) {
+        if (videoRef.current === ytShimRef.current) videoRef.current = videoElementRef.current;
+        ytShimRef.current.destroy();
+        ytShimRef.current = null;
+      }
+      setYtError('');
+      return undefined;
+    }
+    if (ytShimRef.current && videoRef.current === ytShimRef.current
+      && ytShimRef.current.dataset.itemId === ytItemId) return undefined;
+    if (ytShimRef.current) ytShimRef.current.destroy();
+    const shim = createYouTubeShim({
+      host: 'https://www.youtube-nocookie.com',
+      itemId: ytItemId,
+      onError: (code) => {
+        const reasons = {
+          2: '视频 ID 无效',
+          5: 'HTML5 播放器异常，可重试一次',
+          100: '视频已被删除或设为私享',
+          101: '作者禁止在外部网站嵌入播放',
+          150: '作者禁止在外部网站嵌入播放',
+        };
+        setYtError(`${reasons[code] || `播放器错误 ${code}`}（YouTube ${code}）`);
+        setMediaError(`${reasons[code] || `播放器错误 ${code}`}（YouTube ${code}）`);
+      },
+    });
+    ytShimRef.current = shim;
+    videoRef.current = shim;
+    setYtError('');
+    // Mounting needs the host div, which Player renders one commit later.
+    const timer = setInterval(() => {
+      if (ytMountRef.current?.isConnected) {
+        clearInterval(timer);
+        shim.mount({ hostEl: ytMountRef.current.querySelector('.yt-frame-mount') || ytMountRef.current });
+      }
+    }, 50);
+    setTimeout(() => clearInterval(timer), 10000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ytItemId, localPlaybackEnabled]);
+
+  // Bridge the YouTube shim's synthetic events into the room's media-event
+  // handlers, which otherwise bind to the real <video> element in Player.jsx.
+  useEffect(() => {
+    if (!ytItemId || !localPlaybackEnabled) return undefined;
+    let raf = 0;
+    const onTimeUpdate = () => {
+      const video = videoRef.current;
+      if (!video) return;
+      notePlaybackProgress(video);
+      const ms = video.currentTime * 1000;
+      setPositionMs(Math.floor(ms / 1000) * 1000 === ms ? ms : Math.round(ms));
+    };
+    // The shim has no native timeupdate cadence guarantees beyond its 250ms
+    // poll; a rAF-throttled mirror keeps the progress bar as smooth as X's.
+    const mirror = () => {
+      raf = requestAnimationFrame(mirror);
+      onTimeUpdate();
+    };
+    raf = requestAnimationFrame(mirror);
+    const onEnded = () => {
+      // Mirror Player.jsx's onEnded: the elected peer advances the room.
+      const video = videoRef.current;
+      if (!video || seekingRef.current) return;
+      const current = playbackRef.current;
+      if (!current || current.paused) return;
+      queueNext(true);
+    };
+    const onPlay = () => setMediaError('');
+    return () => {
+      cancelAnimationFrame(raf);
+      void onEnded; void onPlay;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ytItemId, localPlaybackEnabled]);
 
   function beginSeek() {
     hookBeginSeek();
@@ -728,7 +826,12 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const variant = currentItem?.variants?.[variantIndex] || null;
-  expectedSourceRef.current = variant?.url ? new URL(variant.url, location.href).href : '';
+  const ytActive = isYouTubeItem(currentItem);
+  // X items must match the variant URL exactly; the shim matches by its own
+  // currentSrc marker so mediaReady() can distinguish them.
+  expectedSourceRef.current = ytActive
+    ? `youtube:${currentItem?.id || ''}`
+    : variant?.url ? new URL(variant.url, location.href).href : '';
   const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
   const playbackState = localPlaybackState({
     enabled: localPlaybackEnabled,
@@ -867,7 +970,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
           {currentItem ? (
             <>
               <Player
-                videoRef={videoRef}
+                videoRef={videoElementRef}
                 playerRef={playerRef}
                 seekInputRef={seekInputRef}
                 moreMenuRef={moreMenuRef}
@@ -897,6 +1000,9 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 stageNextItem={stageQueueNext}
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
+                isYouTube={ytActive}
+                onHostRef={(el) => { if (el) ytMountRef.current = el.parentElement; }}
+                ytError={ytError}
                 generation={roomSyncRef.current.generation}
                 preloadAuto={isSoloRoom || waitRef.current?.generation === roomSyncRef.current.generation}
                 playbackPaused={playback?.paused !== false}
@@ -1058,6 +1164,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
           agentConnected={agentConnected}
           requestFeedback={requestFeedback}
           onRetryDiscovery={retryDiscovery}
+          platform={platform}
+          onPlatformChange={selectPlatform}
           search={search}
           topics={topics}
           topicsEditing={topicsEditing}

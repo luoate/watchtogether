@@ -12,6 +12,10 @@
 import { createTransport } from './http-transport.js';
 
 const X_HOST = /(^|\.)(x\.com|twitter\.com|twimg\.com)$/i;
+// YouTube metadata hosts follow the same proxy policy as X: on the networks
+// where X needs the proxy, YouTube is equally unreachable directly.
+const YT_HOST = /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be|ytimg\.com|ggpht\.com)$/i;
+const RESTRICTED_HOST = new RegExp(`${X_HOST.source}|${YT_HOST.source}`, 'i');
 
 function normalizeHeaders(headers) {
   if (!headers) return {};
@@ -68,7 +72,7 @@ export function createProxiedFetch({ config = null, timeoutMs = 20_000, logger =
 
     const scope = config?.proxy?.scope === 'all' ? 'all' : 'x-only';
     const host = url.hostname.toLowerCase();
-    if (scope === 'all' || X_HOST.test(host)) return toResponse(await request(url, init, proxyUrl), url);
+    if (scope === 'all' || RESTRICTED_HOST.test(host)) return toResponse(await request(url, init, proxyUrl), url);
 
     if (proxiedHosts.has(host)) {
       try {

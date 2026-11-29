@@ -2,6 +2,12 @@
 // and the room protocol. A Bloom filter is compact enough to broadcast to the
 // other viewers in a room, while the local set keeps the most recent 1000
 // entries in exact form for the user's own exclusions.
+//
+// Keys are platform-aware item ids ("189…" for X, "yt:<videoId>" for YouTube —
+// see media.js). Media-URL keys only exist for X CDN paths; a YouTube id is
+// unique across every surface it appears on, so it needs no secondary key.
+import { isValidItemId, parseItemId } from './media.js';
+
 export const SEEN_HISTORY_LIMIT = 1000;
 export const SEEN_ID_LIMIT = 2500;
 export const SEEN_BLOOM_BITS = 16384;
@@ -18,8 +24,8 @@ export function mediaKey(item) {
 
 export function seenKeysForItem(item) {
   const keys = [];
-  const id = item?.id == null ? '' : String(item.id);
-  if (/^\d{5,25}$/.test(id)) keys.push(id);
+  const id = String(item?.id ?? '');
+  if (isValidItemId(id)) keys.push(id);
   const media = mediaKey(item);
   if (media) keys.push(`m:${media}`);
   return keys;
@@ -107,13 +113,21 @@ export function buildSeenBloom(values) {
   return filter;
 }
 
-export function seenExclusionIds(values, extra = []) {
+export function seenExclusionIds(values, extra = [], { platform = null } = {}) {
   const ids = [];
   for (const value of values || []) {
-    if (typeof value === 'string' && /^\d{5,25}$/.test(value)) ids.push(value);
+    if (typeof value !== 'string') continue;
+    const parsed = parseItemId(value);
+    if (!parsed) continue;
+    if (platform && parsed.platform !== platform) continue;
+    ids.push(value);
   }
   for (const value of extra || []) {
-    if (typeof value === 'string' && /^\d{5,25}$/.test(value)) ids.push(value);
+    if (typeof value !== 'string') continue;
+    const parsed = parseItemId(value);
+    if (!parsed) continue;
+    if (platform && parsed.platform !== platform) continue;
+    ids.push(value);
   }
   return [...new Set(ids)].slice(-SEEN_ID_LIMIT);
 }

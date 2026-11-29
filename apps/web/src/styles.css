@@ -452,6 +452,38 @@ textarea.input {
   gap: 12px;
 }
 
+/* Playback-source segmented switcher, `[ X | YouTube ]`. */
+.platform-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--muted, #888) 8%, transparent);
+}
+
+.platform-switch-option {
+  padding: 7px 0;
+  border: 0;
+  border-radius: calc(var(--r-sm) - 2px);
+  background: transparent;
+  color: var(--text-2, inherit);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.platform-switch-option.active {
+  background: var(--accent, #3b82f6);
+  color: #fff;
+}
+
+.platform-switch-option:focus-visible {
+  outline: 2px solid var(--accent, #3b82f6);
+  outline-offset: 1px;
+}
+
 .button-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1277,6 +1309,43 @@ textarea.input {
 
 .video-frame video::-webkit-media-controls {
   display: none !important;
+}
+
+/* ---------- YouTube iframe host ----------
+   The iframe plays through the YouTube IFrame API (nocookie host). The gesture
+   shield sits above it so stage swipes and taps reach the room; it drops away
+   whenever the viewer must reach YouTube's own controls (autoplay gate, error). */
+.yt-frame-host {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  background: var(--video-bg);
+}
+
+.yt-frame-mount,
+.yt-frame-host iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  pointer-events: none;
+}
+
+.stage-yt-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.yt-frame-host.allow-native .yt-frame-mount,
+.yt-frame-host.allow-native iframe {
+  pointer-events: auto;
+}
+
+.yt-frame-host.allow-native .stage-yt-shield {
+  pointer-events: none;
 }
 
 /* ---------- fullscreen ----------

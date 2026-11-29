@@ -5,3 +5,4 @@ export * from './follow-feed.js';
 export * from './settings.js';
 export * from './storage.js';
 export * from './syndication.js';
+export * from './youtube.js';

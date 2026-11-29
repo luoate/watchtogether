@@ -26,6 +26,8 @@ export default function RoomSideDrawer({
   agentConnected,
   requestFeedback,
   onRetryDiscovery,
+  platform,
+  onPlatformChange,
   search,
   topics,
   topicsEditing,
@@ -121,6 +123,8 @@ export default function RoomSideDrawer({
           active={sideTab === 'discover'}
           isPublicRoom={isPublicRoom}
           agentConnected={agentConnected}
+          platform={platform}
+          onPlatformChange={onPlatformChange}
           search={search}
           topics={topics}
           topicsEditing={topicsEditing}
@@ -201,6 +205,8 @@ export default function RoomSideDrawer({
           isSoloRoom={isSoloRoom}
           hostPlayback={hostPlayback}
           onChangeHostPlayback={onChangeHostPlayback}
+          platform={platform}
+          onPlatformChange={onPlatformChange}
           user={user}
           ownerToken={ownerToken}
           computerDelivery={computerDelivery}

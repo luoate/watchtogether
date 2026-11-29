@@ -6,11 +6,14 @@ import { Icon } from '../../icons.jsx';
 import { MAX_SEARCH_QUERY } from '../sanitize.js';
 import { TOPIC_MAX_LENGTH } from '../../topics.js';
 import { RecommendationPanel } from '../../RecommendationPanel.jsx';
+import PlatformSwitcher from './PlatformSwitcher.jsx';
 
 function DiscoveryPanel({
   active,
   isPublicRoom,
   agentConnected,
+  platform,
+  onPlatformChange,
   search,
   topics,
   topicsEditing,
@@ -54,6 +57,7 @@ function DiscoveryPanel({
         <h2 id="discover-title">发现</h2>
         <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
       </div>
+      <PlatformSwitcher platform={platform} onChange={onPlatformChange} />
       <form
         className="form-stack"
         onSubmit={(event) => {
@@ -71,7 +75,7 @@ function DiscoveryPanel({
             className="input"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder="例如 猫、街舞、宇宙"
+            placeholder={platform === 'youtube' ? '例如 猫、街舞、宇宙' : '例如 猫、街舞、宇宙'}
             maxLength={MAX_SEARCH_QUERY}
             autoComplete="off"
             spellCheck={false}
@@ -91,7 +95,7 @@ function DiscoveryPanel({
             type="button"
             onClick={randomSearch}
             disabled={!agentConnected || searchBusy}
-            title="随机挑一个话题，从 x.com 搜视频并插到当前视频后面"
+            title={`随机挑一个话题，从 ${platform === 'youtube' ? 'YouTube' : 'x.com'} 搜视频并插到当前视频后面`}
           >
             <Icon name="shuffle" size={16} />
             随便看看

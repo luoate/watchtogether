@@ -60,28 +60,9 @@ function cleanText(value, max) {
     .slice(0, max);
 }
 
-// Post text keeps its line breaks: the first line is the card's title and the
-// rest is its description.
-function cleanMultiline(value, max) {
-  return String(value || '')
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ')
-    .trim()
-    .slice(0, max);
-}
-
 function timestamp(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-
-// X gives post times as strings ("Wed Oct 10 20:19:24 +0000 2018"). Numbers are
-// accepted as milliseconds, or seconds when they are clearly too small.
-function createdAtMs(value) {
-  const n = Number(value);
-  if (Number.isFinite(n) && n > 0) return Math.floor(n > 1e11 ? n : n * 1000);
-  const parsed = Date.parse(String(value || ''));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 function itemId(value) {
@@ -296,57 +277,10 @@ export function followPageRequest(pager) {
   return { restart: false, cursor, exclude };
 }
 
-function isHttpsHost(url, hostname) {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' && parsed.hostname === hostname;
-  } catch {
-    return false;
-  }
-}
-
-function aspectRatio(raw) {
-  if (!Array.isArray(raw) || raw.length !== 2) return 0;
-  const width = Number(raw[0]);
-  const height = Number(raw[1]);
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return 0;
-  return Math.min(3, Math.max(0.33, width / height));
-}
-
-// A video item reduced to the fields the queue protocol uses. Only direct X CDN
-// URLs are accepted, so a hostile search result cannot point the player
-// elsewhere. Shared so the page, the extension and the cached feed agree.
-export function cleanFeedItem(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const id = itemId(raw.id);
-  if (!id) return null;
-  const seen = new Set();
-  const variants = (Array.isArray(raw.variants) ? raw.variants : [])
-    .filter((variant) => typeof variant?.url === 'string' && isHttpsHost(variant.url, 'video.twimg.com'))
-    .filter((variant) => {
-      if (seen.has(variant.url)) return false;
-      seen.add(variant.url);
-      return true;
-    })
-    .slice(0, 8)
-    .map((variant) => ({
-      url: variant.url,
-      bitrate: Number(variant.bitrate) || 0,
-      contentType: 'video/mp4',
-    }))
-    .sort((a, b) => b.bitrate - a.bitrate);
-  if (!variants.length) return null;
-  const poster = String(raw.poster || '');
-  return {
-    id,
-    handle: String(raw.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30),
-    text: cleanMultiline(raw.text, 300),
-    poster: isHttpsHost(poster, 'pbs.twimg.com') ? poster : '',
-    aspect: aspectRatio(raw.aspect),
-    createdAt: createdAtMs(raw.createdAt),
-    variants,
-  };
-}
+// Feed-item cleaning now lives in media.js (cross-platform). Re-exported here
+// so existing `from './follows.js'` importers keep working.
+import { cleanFeedItem } from './media.js';
+export { cleanFeedItem };
 
 // ---------------------------------------------------------------------------
 // Refresh cache. Only a device that runs the extension can ask X, so it writes

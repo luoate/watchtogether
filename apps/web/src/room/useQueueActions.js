@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { MSG, randomId } from '@wt/shared';
-import { extractTweetIds } from './sanitize.js';
+import { extractMediaTargets } from '@wt/shared';
 import { favoriteQueueBatch } from '../favorites.js';
 import { confirmationStillValid, queueAdmission } from '../interaction.js';
 import { READY_MS, eligiblePeers, generationOf } from '../room-sync.js';
@@ -28,6 +28,7 @@ export function useQueueActions({
   sendEvent,
   showItem,
   setStatus,
+  defaultPlatform = 'x',
 }) {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -215,9 +216,9 @@ export function useQueueActions({
 
   function resolveTweet(event) {
     event?.preventDefault();
-    const id = extractTweetIds(tweetId)[0];
-    if (!id) {
-      setStatus('没有识别到推文，请粘贴 /status/<id> 形式的 X 链接');
+    const target = extractMediaTargets(tweetId, { defaultPlatform })[0];
+    if (!target) {
+      setStatus('没有识别到视频链接，支持 X 推文链接和 YouTube 链接');
       return;
     }
     if (!agentConnectedRef.current) {
@@ -227,37 +228,45 @@ export function useQueueActions({
     sendEvent({
       type: MSG.AGENT_FETCH,
       requestId: randomId('r-'),
-      tweetId: id,
+      // New clients send itemId (cross-platform); older agents key on tweetId.
+      itemId: target.id,
+      tweetId: target.platform === 'x' ? target.rawId : '',
       mode: 'play',
     });
     setStatus(
       roleRef.current === 'viewer'
-        ? '已把链接交给电脑端解析'
-        : '已请求扩展解析',
+        ? `已把${target.platform === 'youtube' ? ' YouTube 视频' : '链接'}交给电脑端解析`
+        : target.platform === 'youtube' ? '已请求电脑端解析 YouTube 视频' : '已请求扩展解析',
     );
   }
 
   async function addLinksToQueue() {
     if (actionBusyRef.current) return;
-    const ids = extractTweetIds(bulkLinks);
-    if (!ids.length) { setDialogError('没有识别到推文链接或 ID，请检查输入'); return; }
+    const targets = extractMediaTargets(bulkLinks, { defaultPlatform });
+    if (!targets.length) { setDialogError('没有识别到视频链接，支持 X 推文链接和 YouTube 链接'); return; }
     if (!agentConnectedRef.current) { setDialogError('电脑端解析端不在线，请先连接扩展'); return; }
     actionBusyRef.current = true;
     setBulkBusy(true);
     setDialogError('');
     let sent = 0;
     try {
-      for (const tweetIdValue of ids) {
-        const result = await sendEvent({ type: MSG.AGENT_FETCH, requestId: randomId('r-'), tweetId: tweetIdValue, mode: 'append' });
+      for (const target of targets) {
+        const result = await sendEvent({
+          type: MSG.AGENT_FETCH,
+          requestId: randomId('r-'),
+          itemId: target.id,
+          tweetId: target.platform === 'x' ? target.rawId : '',
+          mode: 'append',
+        });
         if (!result.ok) break;
         sent++;
       }
-      if (sent === ids.length) {
+      if (sent === targets.length) {
         setBulkLinks('');
         setBulkOpen(false);
         setStatus(`已发送 ${sent} 条解析请求，成功解析后会加入队列`);
       } else {
-        setBulkLinks(ids.slice(sent).join('\n'));
+        setBulkLinks(targets.slice(sent).map(t => t.rawId).join('\n'));
         setDialogError(`已发送 ${sent} 条，其余请求未发出；输入已保留，可恢复连接后重试`);
       }
     } finally {

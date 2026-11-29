@@ -20,6 +20,7 @@ function Player({
   positionStore, api,
   // Item
   currentItem, variant, isSoloRoom, localPlaybackEnabled, generation, preloadAuto,
+  isYouTube, onHostRef, ytError,
   // Stage rail
   stageMode, stageFill, stageImmersive, stageTrackRef, stagePrevItem, stageNextItem,
   // Playback state
@@ -93,7 +94,24 @@ function Player({
 
   // The picture itself. In stage mode it is slotted into the middle card of
   // the rail, so only the current item ever owns a decoder.
+  // YouTube items play through an iframe backed by the media shim: the host
+  // div replaces the <video> element and videoRef.current points at the shim,
+  // which exposes the same property surface to the sync loop.
   const media = localPlaybackEnabled ? (
+    isYouTube ? (
+      <div
+        key={generation}
+        className={`yt-frame-host${(autoplayBlocked || mediaError) ? ' allow-native' : ''}`}
+        ref={(el) => onHostRef?.(el)}
+      >
+        <div className="yt-frame-mount" />
+        <div
+          className="stage-yt-shield"
+          onPointerDown={stageMode ? (event) => api.current.stagePointerDown(event) : undefined}
+          onClick={(event) => api.current.onVideoClick(event)}
+        />
+      </div>
+    ) : (
     <video
       key={isSoloRoom ? undefined : generation}
       ref={videoRef}
@@ -237,6 +255,7 @@ function Player({
       }}
       onError={() => api.current.onVideoError()}
     />
+    )
   ) : (
     <div className="local-playback-off" role="status">
       <Icon name="monitor" size={32} />
@@ -257,7 +276,7 @@ function Player({
         className="video-frame"
         style={{ '--aspect': videoAspect || 16 / 9 }}
         onPointerDown={stageMode ? (event) => api.current.stagePointerDown(event) : undefined}
-        onClick={(event) => api.current.onVideoClick(event)}
+        onClick={isYouTube ? undefined : (event) => api.current.onVideoClick(event)}
       >
         {stageMode ? (
           <StageTrack
@@ -323,15 +342,22 @@ function Player({
             <span className="media-error-icon"><Icon name="alert" size={22} /></span>
             <strong>视频无法播放</strong>
             <p>{mediaError}</p>
-            <p className="media-error-hint">
-              电脑能播、手机黑屏时，通常是手机网络无法访问 X 的 CDN
-              （video.twimg.com）。本应用只转发加密链接，不代理视频。
-            </p>
+            {!isYouTube ? (
+              <p className="media-error-hint">
+                电脑能播、手机黑屏时，通常是手机网络无法访问 X 的 CDN
+                （video.twimg.com）。本应用只转发加密链接，不代理视频。
+              </p>
+            ) : null}
             <div className="media-error-actions">
               <button type="button" className="btn primary" onClick={() => api.current.retryVideo()}>
                 重试
               </button>
-              {variant?.url ? (
+              {isYouTube ? (
+                <a href={`https://www.youtube.com/watch?v=${String(currentItem?.id || '').slice(3)}`} target="_blank" rel="noreferrer">
+                  在 YouTube 打开
+                  <Icon name="external" size={14} />
+                </a>
+              ) : variant?.url ? (
                 <a href={variant.url} target="_blank" rel="noreferrer">
                   打开直链
                   <Icon name="external" size={14} />

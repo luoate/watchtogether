@@ -1,0 +1,17 @@
+{
+  "name": "hls-extractor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Generic Puppeteer-based HLS (.m3u8) stream extractor with anti-bot handling and SSRF protection.",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "test": "node --test test/hls-extractor.test.js"
+  },
+  "dependencies": {
+    "puppeteer": "^24.0.0"
+  }
+}

@@ -1,4 +1,5 @@
-// Parse tab: paste an X link and let the paired computer resolve it.
+// Parse tab: paste an X or YouTube link and let the paired computer resolve it.
+import PlatformSwitcher from './PlatformSwitcher.jsx';
 
 export default function ParsePanel({
   visible,
@@ -7,6 +8,8 @@ export default function ParsePanel({
   isSoloRoom,
   hostPlayback,
   onChangeHostPlayback,
+  platform,
+  onPlatformChange,
   user,
   ownerToken,
   computerDelivery,
@@ -53,14 +56,18 @@ export default function ParsePanel({
         </p>
       ) : null}
 
+      <PlatformSwitcher platform={platform} onChange={onPlatformChange} />
+
       <form className="form-stack" onSubmit={onResolve}>
         <label className="field">
-          <span>X 视频链接</span>
+          <span>视频链接（X 或 YouTube）</span>
           <input
             className="input"
             value={tweetId}
             onChange={(event) => onTweetId(event.target.value)}
-            placeholder="https://x.com/xxx/status/1111111111111111111/video/1"
+            placeholder={platform === 'youtube'
+              ? 'youtube.com/watch?v=… 或 youtu.be/…（11 位视频 ID 也可）'
+              : 'x.com/xxx/status/111…（纯推文 ID 也可）'}
             autoComplete="off"
             spellCheck={false}
           />

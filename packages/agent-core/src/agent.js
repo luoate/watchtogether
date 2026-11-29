@@ -8,7 +8,9 @@ import {
   RECOMMEND_REQUEST_TTL_MS,
   cleanFollowRequest,
   createCipher,
+  isValidItemId,
   openFollowRequest,
+  parseItemId,
   randomId,
   recommendationRandom,
   recommendationSeed,
@@ -21,6 +23,7 @@ import { createFollowFeed } from './follow-feed.js';
 import { applyRecommendationSettings, createSettingsStore } from './settings.js';
 import { resolveTweet } from './syndication.js';
 import { createMemoryStorage } from './storage.js';
+import { youTubeProviderEnabled, resolveYouTubeItem } from './youtube.js';
 
 const CONFIG_KEY = 'wtAgent';
 const STATUS_KEY = 'wtAgentStatus';
@@ -448,7 +451,7 @@ export class RoomAgent {
     const stored = area ? await area.get(key) : {};
     const state = stored[key] || {};
     const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
-      .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id)).slice(-2500);
+      .filter(isValidItemId).slice(-2500);
     const excludeFilters = (Array.isArray(event.excludeFilters) ? event.excludeFilters : [])
       .filter(value => typeof value === 'string').slice(0, 6)
       .map(value => BloomFilter.fromBase64(value)).filter(Boolean);
@@ -476,9 +479,16 @@ export class RoomAgent {
 
   async handleFetch(event) {
     const requestId = String(event.requestId || '');
-    const tweetId = String(event.tweetId || '');
-    if (!/^\d{5,25}$/.test(tweetId)) {
-      await this.replyError(requestId, 'invalid tweet id');
+    const tweetId = String(event.tweetId || event.itemId || '');
+    // `itemId` is the cross-platform field ("yt:…" or an X snowflake);
+    // `tweetId` stays for backward compatibility with older web clients.
+    if (!isValidItemId(tweetId)) {
+      await this.replyError(requestId, 'invalid item id');
+      return;
+    }
+    const parsed = parseItemId(tweetId);
+    if (parsed.platform === 'youtube') {
+      await this.handleFetchYouTube(event, requestId, parsed.rawId);
       return;
     }
 
@@ -528,6 +538,27 @@ export class RoomAgent {
         at: this.now(),
         lastItemAt: this.now(),
         lastTweetId: tweetId,
+      });
+    } catch (error) {
+      await this.replyError(requestId, error?.message || error);
+    }
+  }
+
+  // YouTube branch of agent:fetch. Metadata only — playback happens on every
+  // viewer's device through the IFrame embed, so this never touches video
+  // bytes. A terminal failure (not embeddable, private, deleted) reports an
+  // error once and never retries.
+  async handleFetchYouTube(event, requestId, rawId) {
+    const mode = event.mode === 'append' ? 'append' : 'play';
+    try {
+      const resolved = await resolveYouTubeItem(rawId, { fetch: this.fetch });
+      await this.reply({ type: 'item', requestId, item: resolved, mode });
+      await this.report({
+        connected: this.isConnected(),
+        roomId: this.cfg.roomId,
+        at: this.now(),
+        lastItemAt: this.now(),
+        lastTweetId: rawId,
       });
     } catch (error) {
       await this.replyError(requestId, error?.message || error);
@@ -839,7 +870,7 @@ export class RoomAgent {
     );
     const shuffleSeed = Number(event.shuffleSeed) || now;
     const excludeIds = (Array.isArray(event.excludeIds) ? event.excludeIds : [])
-      .filter(id => typeof id === 'string' && /^\d{5,25}$/.test(id))
+      .filter(isValidItemId)
       .slice(-2500);
     const excludeFilters = (Array.isArray(event.excludeFilters) ? event.excludeFilters : [])
       .filter(value => typeof value === 'string')

@@ -3,6 +3,7 @@ export * from './crypto.js';
 export * from './computer.js';
 export * from './follows.js';
 export * from './library.js';
+export * from './media.js';
 export * from './polling.js';
 export * from './protocol.js';
 export * from './recommendation.js';
