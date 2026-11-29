@@ -19,9 +19,9 @@ import {
   MSG,
   b64urlEncode,
   feedStateFromCache,
+  followKey,
   followPageRequest,
   followPagingFromReply,
-  handleKey,
   normalizeHandle,
   randomBytes,
   randomId,
@@ -154,7 +154,12 @@ export function useFollows({
   // next refresh continues. The first page (no cursor) is the newest ten and is
   // the only one published to the shared encrypted library.
   function applyPage(key, group, fetchedAt, request) {
-    const handle = normalizeHandle(group?.handle) || request.handles[0];
+    const isYouTube = group?.platform === 'youtube' || Boolean(request.channels?.length);
+    const channelId = isYouTube ? (group?.channelId || request.channels?.[0]?.channelId || '') : '';
+    const handle = isYouTube
+      ? (group?.handle || request.channels?.[0]?.handle || '')
+      : (normalizeHandle(group?.handle) || request.handles[0]);
+    const label = isYouTube ? (handle ? `@${handle}` : channelId) : handle;
     const rawItems = Array.isArray(group?.items) ? group.items : [];
     const items = rawItems
       .map(sanitizeItem)
@@ -175,29 +180,32 @@ export function useFollows({
       batch,
     };
 
+    const feedEntry = isYouTube
+      ? { platform: 'youtube', handle, channelId, items, checkedAt: fetchedAt, batch }
+      : { handle, items, checkedAt: fetchedAt, batch };
+
     if (items.length) {
-      setFeed((current) => ({
-        ...current,
-        [key]: { handle, items, checkedAt: fetchedAt, batch },
-      }));
+      setFeed((current) => ({ ...current, [key]: feedEntry }));
     } else if (!previous || !request.restart) {
       // An older page with nothing left: keep the cards on screen.
-      setNotice(`${handle} 没有更早的视频了；再点一次刷新会回到最新一批`);
+      setNotice(`${label} 没有更早的视频了；再点一次刷新会回到最新一批`);
     } else {
-      setFeed((current) => ({
-        ...current,
-        [key]: { handle, items: [], checkedAt: fetchedAt, batch: 1 },
-      }));
+      setFeed((current) => ({ ...current, [key]: { ...feedEntry, items: [], batch: 1 } }));
     }
 
     depsRef.current.commitFollows(followsRef.current.map((entry) => {
-      if (handleKey(entry.handle) !== key) return entry;
+      if (followKey(entry) !== key) return entry;
       const profile = rawItems.find((item) => item?.name || item?.avatar) || {};
       const avatar = String(profile.avatar || '');
+      const validAvatar = avatar.startsWith('https://pbs.twimg.com/')
+        || avatar.startsWith('https://yt3.ggpht.com/')
+        || avatar.startsWith('https://yt3.googleusercontent.com/');
       return {
         ...entry,
+        ...(isYouTube && channelId && !entry.channelId ? { channelId } : {}),
+        ...(isYouTube && handle && !entry.handle ? { handle } : {}),
         name: entry.name || String(profile.name || '').slice(0, 60),
-        avatar: entry.avatar || (avatar.startsWith('https://pbs.twimg.com/') ? avatar : ''),
+        avatar: entry.avatar || (validAvatar ? avatar : ''),
         lastCheckedAt: fetchedAt,
       };
     }));
@@ -206,7 +214,9 @@ export function useFollows({
       depsRef.current.onCacheChange?.({
         v: 1,
         updatedAt: fetchedAt,
-        groups: [{ handle, checkedAt: fetchedAt, items }],
+        groups: [isYouTube
+          ? { platform: 'youtube', handle, channelId, checkedAt: fetchedAt, items }
+          : { handle, checkedAt: fetchedAt, items }],
       });
     }
   }
@@ -214,7 +224,8 @@ export function useFollows({
   async function runLocal(key, request) {
     const id = extensionIdRef.current || loadExtensionId();
     const reply = await requestFollowFeed(id, request);
-    const group = (reply.groups || []).find((entry) => handleKey(entry.handle) === key);
+    const group = (reply.groups || []).find((entry) => followKey(entry) === key)
+      || (reply.groups || [])[0];
     if (!group) throw new Error('扩展没有返回这个作者的视频');
     applyPage(key, group, reply.fetchedAt, request);
   }
@@ -233,6 +244,7 @@ export function useFollows({
         v: 1,
         requestId,
         handles: request.handles,
+        ...(request.channels?.length ? { channels: request.channels } : {}),
         replyKey: b64urlEncode(replyKey),
         cursor: request.cursor,
         exclude: request.exclude,
@@ -258,34 +270,49 @@ export function useFollows({
     });
   }
 
-  // Refresh one author. The first call of a session asks for the newest ten;
-  // each later call continues from the previous cursor and excludes the ids
-  // already shown, so it returns ten older videos. Once the cursor runs out the
-  // next call starts over at the newest ten.
+  // Refresh one author or channel. The first call of a session asks for the
+  // newest ten; each later call continues from the previous cursor and excludes
+  // the ids already shown, so it returns ten older videos. Once the cursor runs
+  // out the next call starts over at the newest ten.
   async function refreshAuthor(raw) {
-    const handle = normalizeHandle(raw);
-    if (!handle) return;
-    const key = handle.toLowerCase();
-    if (busyRef.current) return;
-
-    const next = followPageRequest(pagerRef.current[key]);
-    const request = {
-      handles: [handle],
-      cursor: next.cursor,
-      exclude: next.exclude,
-      limit: pageLimitRef.current,
-      restart: next.restart,
-    };
+    const isYouTube = typeof raw === 'object' && raw?.platform === 'youtube';
+    let key = '';
+    let request = null;
+    if (isYouTube) {
+      key = followKey(raw);
+      if (!key || busyRef.current) return;
+      const next = followPageRequest(pagerRef.current[key]);
+      request = {
+        handles: [],
+        channels: [{ platform: 'youtube', handle: raw.handle || '', channelId: raw.channelId || '' }],
+        cursor: next.cursor,
+        exclude: next.exclude,
+        limit: pageLimitRef.current,
+        restart: next.restart,
+      };
+    } else {
+      const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
+      if (!handle || busyRef.current) return;
+      key = handle.toLowerCase();
+      const next = followPageRequest(pagerRef.current[key]);
+      request = {
+        handles: [handle],
+        cursor: next.cursor,
+        exclude: next.exclude,
+        limit: pageLimitRef.current,
+        restart: next.restart,
+      };
+    }
 
     beginBusy(key);
     try {
       const id = extensionIdRef.current || loadExtensionId();
-      if (extensionBridgeAvailable() && id) {
+      if (!isYouTube && extensionBridgeAvailable() && id) {
         await runLocal(key, request);
       } else if (depsRef.current.agentConnected) {
         await runRoom(key, request);
       } else {
-        throw new Error('电脑端不在线：在装有扩展的电脑上刷新一次后，结果会同步到这里');
+        throw new Error('电脑端不在线：在电脑端刷新一次后，结果会同步到这里');
       }
     } catch (failure) {
       setError(String(failure?.message || failure));
@@ -304,7 +331,7 @@ export function useFollows({
       const reply = await openFollowReply(pending.replyKey, pending.requestId, event.sealed);
       const page = followPagingFromReply(reply, pending.requestId);
       if (!page) throw new Error('电脑端返回的数据无效');
-      const group = page.groups.find((entry) => handleKey(entry.handle) === pending.key)
+      const group = page.groups.find((entry) => followKey(entry) === pending.key)
         || page.groups[0];
       if (!group) throw new Error('电脑端没有返回这个作者的视频');
       applyPage(pending.key, group, page.fetchedAt, pending.request);

@@ -174,6 +174,19 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     <div class="row"><button id="btnCookie">导入 Cookie</button></div>
   </section>
 
+  <section>
+    <h2>YouTube 解析</h2>
+    <dl>
+      <dt>状态</dt><dd id="ytStatus">可用（匿名 InnerTube / oEmbed / RSS）</dd>
+      <dt>代理范围</dt><dd id="ytProxy">—</dd>
+    </dl>
+    <div class="row">
+      <input id="ytTestUrl" type="text" placeholder="输入 YouTube 链接或 11 位 ID（默认测试示例）" style="flex:1;min-width:180px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:6px 9px;font:inherit;">
+      <button id="btnTestYt">试解析 YouTube</button>
+    </div>
+    <div id="ytMsg" class="msg"></div>
+  </section>
+
   <section class="wide">
     <h2>活跃房间</h2>
     <table>
@@ -340,6 +353,7 @@ ${SETTINGS_ADVANCED_HTML}
     text('keyId', computer.keyId);
     text('uptime', fmtDuration(state.uptimeMs));
     text('proxy', state.proxy);
+    text('ytProxy', state.proxy || '直连');
     text('engine', engineLabel(engine));
     text('xAccount', x.screenName ? '@' + x.screenName : (x.login ? '已登录' : '未登录'));
     text('xCookies', x.cookies ? (x.cookies + ' 个' + (x.login ? ' · 登录态完整' : ' · 缺 auth_token/ct0')) : '—');
@@ -515,6 +529,19 @@ ${SETTINGS_ADVANCED_HTML}
       var result = await api('/api/x/test', { method: 'POST', body: '{}' });
       say('xMsg', result.ok ? ('通过（' + engineLabel(result) + (result.screenName ? ' · @' + result.screenName : '') + '）') : ('失败：' + (result.reason || '未知错误')), result.ok ? 'ok' : 'err');
     }).catch(function (error) { say('xMsg', error.message, 'err'); });
+  };
+  $('btnTestYt').onclick = function () {
+    run(this, 'ytMsg', async function () {
+      say('ytMsg', '正在解析…');
+      var url = ($('ytTestUrl').value || '').trim();
+      var result = await api('/api/youtube/test', { method: 'POST', body: JSON.stringify({ url: url }) });
+      if (result.ok) {
+        var secs = result.durationMs ? (' · ' + Math.round(result.durationMs / 1000) + 's') : '';
+        say('ytMsg', '通过：' + (result.title || result.id) + (result.author ? ' — ' + result.author : '') + secs, 'ok');
+      } else {
+        say('ytMsg', '失败：' + (result.reason || '未知错误'), 'err');
+      }
+    }).catch(function (error) { say('ytMsg', error.message, 'err'); });
   };
   $('btnDirect').onclick = function () {
     run(this, 'xMsg', async function () {

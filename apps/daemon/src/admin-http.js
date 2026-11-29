@@ -233,6 +233,12 @@ export async function startAdminServer({
       return sendJson(res, 200, await actions.testX());
     }
 
+    if (req.method === 'POST' && pathName === '/api/youtube/test') {
+      const body = await readJsonBody(req);
+      if (!actions.testYouTube) return sendJson(res, 501, { error: 'YouTube 测试接口不可用' });
+      return sendJson(res, 200, await actions.testYouTube(body));
+    }
+
     if (req.method === 'POST' && pathName === '/api/x/direct') {
       await readJsonBody(req);
       if (!actions.switchDirect) return sendJson(res, 501, { error: '引擎接口不可用' });

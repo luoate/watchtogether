@@ -3,8 +3,9 @@ import {
   MAX_FEED_BATCH,
   MSG,
   cleanFollow,
+  followKey,
   mergeFollowFeed,
-  normalizeHandle,
+  parseFollowInput,
   randomId,
 } from '@wt/shared';
 import {
@@ -98,7 +99,7 @@ export function useRoomCollections({
 
   const favoriteIds = useMemo(() => favoriteIdSet(favorites), [favorites]);
   const followHandles = useMemo(
-    () => new Set(follows.map((entry) => entry.handle.toLowerCase())),
+    () => new Set(follows.map((entry) => followKey(entry)).filter(Boolean)),
     [follows],
   );
 
@@ -271,26 +272,48 @@ export function useRoomCollections({
   // replacing the cache; groups for authors no longer followed are dropped to
   // keep the encrypted record small.
   function commitFollowFeedCache(update) {
-    const allowed = new Set(followsRef.current.map((entry) => entry.handle.toLowerCase()));
+    const allowed = new Set(followsRef.current.map((entry) => followKey(entry)).filter(Boolean));
     const merged = mergeFollowFeed(followFeedCacheRef.current, update);
     const cache = {
       ...merged,
-      groups: merged.groups.filter((group) => allowed.has(group.handle.toLowerCase())),
+      groups: merged.groups.filter((group) => allowed.has(followKey(group))),
     };
     followFeedCacheRef.current = cache;
     setFollowFeedCache(cache);
     persistFollowFeedCache(user.id, cache);
   }
 
-  function followAuthor(raw) {
-    const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
-    if (!handle) {
-      setStatus('无法识别这个账号，请填 @handle 或主页链接');
+  function resolveFollowTarget(raw, defaultPlatform = 'x') {
+    if (typeof raw === 'string') {
+      return parseFollowInput(raw, { defaultPlatform });
+    }
+    if (raw && typeof raw === 'object') {
+      if (raw.platform === 'youtube' || raw.channelId) {
+        return parseFollowInput(raw.channelId || raw.handle, { defaultPlatform: 'youtube' })
+          || (raw.handle ? { platform: 'youtube', handle: raw.handle, channelId: raw.channelId || '' } : null);
+      }
+      return parseFollowInput(raw.handle, { defaultPlatform: raw.platform || defaultPlatform });
+    }
+    return null;
+  }
+
+  function followLabel(target) {
+    if (!target) return '';
+    if (target.platform === 'youtube') {
+      return target.handle ? `@${target.handle}` : target.channelId;
+    }
+    return `@${target.handle}`;
+  }
+
+  function followAuthor(raw, options = {}) {
+    const target = resolveFollowTarget(raw, options.defaultPlatform || 'x');
+    if (!target) {
+      setStatus('无法识别这个账号，请填 @handle、x.com 或 youtube.com/@频道 / UC 频道 ID');
       return false;
     }
-    const key = handle.toLowerCase();
-    if (followsRef.current.some(entry => entry.handle.toLowerCase() === key)) {
-      setStatus(`已经关注 @${handle}`);
+    const key = followKey(target);
+    if (followsRef.current.some(entry => followKey(entry) === key)) {
+      setStatus(`已经关注 ${followLabel(target)}`);
       return false;
     }
     const followsLimit = getSettings().followsLimit;
@@ -299,32 +322,40 @@ export function useRoomCollections({
       return false;
     }
     const seed = typeof raw === 'object' && raw ? raw : {};
-    commitFollows([
-      cleanFollow({ handle, name: seed.name, avatar: seed.avatar, addedAt: Date.now() }),
-      ...followsRef.current,
-    ]);
-    setStatus(`已关注 @${handle}，在右侧“关注”里可以查看更新`);
+    const entry = cleanFollow({
+      ...target,
+      name: seed.name,
+      avatar: seed.avatar,
+      addedAt: Date.now(),
+    });
+    if (!entry) {
+      setStatus('无法识别这个账号，请检查格式');
+      return false;
+    }
+    commitFollows([entry, ...followsRef.current]);
+    setStatus(`已关注 ${followLabel(entry)}，在右侧“关注”里可以查看更新`);
     return true;
   }
 
   function unfollowAuthor(raw) {
-    const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
-    if (!handle) return;
-    const next = withoutFollow(followsRef.current, handle);
+    const target = resolveFollowTarget(raw) || (typeof raw === 'object' && raw ? raw : null);
+    const key = followKey(target);
+    if (!key) return;
+    const next = withoutFollow(followsRef.current, key);
     if (next.length === followsRef.current.length) return;
     commitFollows(next);
-    setStatus(`已取消关注 @${handle}`);
+    setStatus(`已取消关注 ${followLabel(target)}`);
   }
 
   function toggleFollowAuthor(raw) {
-    const handle = normalizeHandle(typeof raw === 'string' ? raw : raw?.handle);
-    if (!handle) {
+    const target = resolveFollowTarget(raw);
+    if (!target) {
       setStatus('这条视频没有可关注的作者');
       return;
     }
-    const key = handle.toLowerCase();
-    if (followsRef.current.some(entry => entry.handle.toLowerCase() === key)) {
-      unfollowAuthor(handle);
+    const key = followKey(target);
+    if (followsRef.current.some(entry => followKey(entry) === key)) {
+      unfollowAuthor(target);
       return;
     }
     followAuthor(raw);

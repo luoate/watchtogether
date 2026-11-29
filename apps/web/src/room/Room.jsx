@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MSG, ROOM_CAPACITY, randomId } from '@wt/shared';
+import { MSG, ROOM_CAPACITY, followKey, randomId } from '@wt/shared';
 import { usePrefetch, useWarmAhead } from './usePrefetch.js';
 import { useSeek, createSeekRefs } from './useSeek.js';
 import StageHud from '../stage/StageHud.jsx';
@@ -1030,8 +1030,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 qualityPref={qualityPref}
                 localRate={isSoloRoom ? localRate : 1}
                 favoriteActive={favoriteActive}
-                followAuthorActive={Boolean(currentItem?.handle)
-                  && followHandles.has(String(currentItem.handle).toLowerCase())}
+                followAuthorActive={Boolean(currentItem?.handle || currentItem?.channelId)
+                  && followHandles.has(followKey(currentItem))}
                 exploreNextBusy={exploreNextBusy}
                 agentConnected={agentConnected}
                 queueLength={queue.length}

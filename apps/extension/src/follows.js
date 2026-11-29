@@ -1,7 +1,10 @@
-// Followed X authors. Pure functions shared by the page (storage, panel) and
-// the extension (feed fetch). A follow is only ever a handle plus the bookkeeping
-// needed to tell "new since last check" apart from "seen before"; nothing here
-// touches the room.
+// Followed authors/channels across X and YouTube. Pure functions shared by the
+// page (storage, panel) and the extension (feed fetch). A follow is only ever a
+// handle/channelId plus the bookkeeping needed to tell "new since last check"
+// apart from "seen before"; nothing here touches the room.
+
+import { cleanFeedItem, isValidItemId } from './media.js';
+export { cleanFeedItem };
 
 export const FOLLOWS_LIMIT = 50;
 // X's search parser accepts a handful of from: clauses per query. Four keeps
@@ -20,6 +23,8 @@ export const FOLLOW_CURSOR_MAX = 4000;
 export const FOLLOW_ITEMS_PER_HANDLE = FOLLOW_PAGE_SIZE;
 
 const HANDLE_RE = /^[A-Za-z0-9_]{1,30}$/;
+const YT_CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{20,30}$/;
+const YT_HANDLE_RE = /^[A-Za-z0-9_.-]{3,30}$/;
 // First path segments that are site features, not accounts.
 const RESERVED = new Set([
   'i', 'home', 'explore', 'search', 'settings', 'notifications', 'messages',
@@ -48,9 +53,81 @@ export function normalizeHandle(value) {
   return text;
 }
 
+export function normalizeYouTubeChannelId(value) {
+  const text = String(value || '').trim();
+  return YT_CHANNEL_ID_RE.test(text) ? text : '';
+}
+
+export function normalizeYouTubeHandle(value) {
+  const text = String(value || '').trim().replace(/^@+/, '');
+  return YT_HANDLE_RE.test(text) ? text : '';
+}
+
+// Parse user input or URL into `{ platform, handle, channelId }` or null.
+export function parseFollowInput(value, { defaultPlatform = 'x' } = {}) {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+
+  // Explicit YouTube URL: youtube.com/@Handle or youtube.com/channel/UC...
+  if (/^(?:https?:\/\/)?(?:www\.|m\.)?youtube\.com\//i.test(raw)) {
+    let url;
+    try {
+      url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    } catch {
+      return null;
+    }
+    if (!/(^|\.)youtube\.com$/i.test(url.hostname)) return null;
+    const parts = url.pathname.split('/').filter(Boolean);
+    if (parts[0]?.startsWith('@')) {
+      const handle = normalizeYouTubeHandle(parts[0]);
+      return handle ? { platform: 'youtube', handle, channelId: '' } : null;
+    }
+    if (parts[0] === 'channel' && parts[1]) {
+      const channelId = normalizeYouTubeChannelId(parts[1]);
+      return channelId ? { platform: 'youtube', handle: '', channelId } : null;
+    }
+    return null;
+  }
+
+  // Bare UC... channel ID.
+  const bareChannelId = normalizeYouTubeChannelId(raw);
+  if (bareChannelId) {
+    return { platform: 'youtube', handle: '', channelId: bareChannelId };
+  }
+
+  // Explicit X/Twitter URL always resolves to X.
+  if (/^(?:https?:\/\/)?(?:www\.)?(?:x|twitter)\.com\//i.test(raw)) {
+    const handle = normalizeHandle(raw);
+    return handle ? { platform: 'x', handle, channelId: '' } : null;
+  }
+
+  if (defaultPlatform === 'youtube') {
+    const handle = normalizeYouTubeHandle(raw);
+    return handle ? { platform: 'youtube', handle, channelId: '' } : null;
+  }
+
+  const handle = normalizeHandle(raw);
+  return handle ? { platform: 'x', handle, channelId: '' } : null;
+}
+
 // Handles are case-insensitive on X; this is the dedupe key.
 export function handleKey(value) {
   return normalizeHandle(value).toLowerCase();
+}
+
+// Cross-platform dedupe key: X keeps `handle.toLowerCase()`, YouTube uses `yt:<id|handle>`.
+export function followKey(entry) {
+  if (!entry) return '';
+  if (typeof entry === 'string') {
+    const lower = entry.trim().toLowerCase();
+    if (lower.startsWith('yt:')) return lower.slice(3) ? lower : '';
+    return handleKey(entry);
+  }
+  if (entry.platform === 'youtube' || normalizeYouTubeChannelId(entry.channelId)) {
+    const id = (normalizeYouTubeChannelId(entry.channelId) || normalizeYouTubeHandle(entry.handle)).toLowerCase();
+    return id ? `yt:${id}` : '';
+  }
+  return handleKey(entry.handle);
 }
 
 function cleanText(value, max) {
@@ -67,18 +144,41 @@ function timestamp(value) {
 
 function itemId(value) {
   const id = String(value || '');
-  return /^\d{5,25}$/.test(id) ? id : '';
+  return isValidItemId(id) ? id : '';
+}
+
+function cleanAvatar(value) {
+  const avatar = String(value || '');
+  if (/^https:\/\/pbs\.twimg\.com\//.test(avatar)) return avatar;
+  if (/^https:\/\/yt3\.(?:ggpht|googleusercontent)\.com\//.test(avatar)) return avatar;
+  return '';
 }
 
 export function cleanFollow(raw) {
   if (!raw || typeof raw !== 'object') return null;
+  const channelId = normalizeYouTubeChannelId(raw.channelId);
+  const isYouTube = raw.platform === 'youtube' || Boolean(channelId);
+  if (isYouTube) {
+    const handle = normalizeYouTubeHandle(raw.handle);
+    if (!channelId && !handle) return null;
+    return {
+      platform: 'youtube',
+      handle,
+      channelId,
+      name: cleanText(raw.name, 60),
+      avatar: cleanAvatar(raw.avatar),
+      addedAt: timestamp(raw.addedAt),
+      lastCheckedAt: timestamp(raw.lastCheckedAt),
+      lastItemId: itemId(raw.lastItemId),
+      muted: raw.muted === true,
+    };
+  }
   const handle = normalizeHandle(raw.handle);
   if (!handle) return null;
-  const avatar = String(raw.avatar || '');
   return {
     handle,
     name: cleanText(raw.name, 60),
-    avatar: /^https:\/\/pbs\.twimg\.com\//.test(avatar) ? avatar : '',
+    avatar: cleanAvatar(raw.avatar),
     addedAt: timestamp(raw.addedAt),
     lastCheckedAt: timestamp(raw.lastCheckedAt),
     lastItemId: itemId(raw.lastItemId),
@@ -93,8 +193,8 @@ export function cleanFollows(list, limit = FOLLOWS_LIMIT) {
   for (const raw of Array.isArray(list) ? list : []) {
     const entry = cleanFollow(raw);
     if (!entry) continue;
-    const key = entry.handle.toLowerCase();
-    if (seen.has(key)) continue;
+    const key = followKey(entry);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     out.push(entry);
     if (out.length >= cap) break;
@@ -119,7 +219,7 @@ export function mergeFollows(primary, secondary) {
   ]) {
     const entry = cleanFollow(raw);
     if (!entry) continue;
-    const key = entry.handle.toLowerCase();
+    const key = followKey(entry);
     const current = index.get(key);
     if (!current) {
       index.set(key, entry);
@@ -128,6 +228,8 @@ export function mergeFollows(primary, secondary) {
     }
     current.addedAt = earlier(current.addedAt, entry.addedAt);
     current.name = current.name || entry.name;
+    current.handle = current.handle || entry.handle;
+    if (entry.channelId && !current.channelId) current.channelId = entry.channelId;
     current.avatar = current.avatar || entry.avatar;
     current.muted = current.muted && entry.muted;
     if (entry.lastCheckedAt > current.lastCheckedAt) {
@@ -146,10 +248,10 @@ export function toggleFollow(follows, raw, limit = FOLLOWS_LIMIT) {
   const list = Array.isArray(follows) ? follows : [];
   const entry = cleanFollow({ ...raw, addedAt: raw?.addedAt || Date.now() });
   if (!entry) return { follows: list, added: false, changed: false, reason: 'invalid' };
-  const key = entry.handle.toLowerCase();
-  if (list.some((f) => f.handle.toLowerCase() === key)) {
+  const key = followKey(entry);
+  if (list.some((f) => followKey(f) === key)) {
     return {
-      follows: list.filter((f) => f.handle.toLowerCase() !== key),
+      follows: list.filter((f) => followKey(f) !== key),
       added: false,
       changed: true,
     };
@@ -160,18 +262,19 @@ export function toggleFollow(follows, raw, limit = FOLLOWS_LIMIT) {
   return { follows: [entry, ...list], added: true, changed: true };
 }
 
-export function removeFollow(follows, handle) {
-  const key = handleKey(handle);
+export function removeFollow(follows, target) {
+  const key = followKey(target);
   if (!key) return Array.isArray(follows) ? follows : [];
   return (Array.isArray(follows) ? follows : [])
-    .filter((entry) => entry.handle.toLowerCase() !== key);
+    .filter((entry) => followKey(entry) !== key);
 }
 
 // Order-authoritative comparison for tweet ids (Twitter ids are snowflakes:
-// more digits first, then lexicographic within the same length).
+// more digits first, then lexicographic within the same length). Non-numeric
+// ids (e.g. `yt:...`) compare equal so stable sorts preserve feed order.
 export function compareIds(a, b) {
-  const x = itemId(a);
-  const y = itemId(b);
+  const x = /^\d{5,25}$/.test(String(a || '')) ? String(a) : '';
+  const y = /^\d{5,25}$/.test(String(b || '')) ? String(b) : '';
   if (!x || !y) return x ? 1 : y ? -1 : 0;
   if (x.length !== y.length) return x.length - y.length;
   return x < y ? -1 : x > y ? 1 : 0;
@@ -277,11 +380,6 @@ export function followPageRequest(pager) {
   return { restart: false, cursor, exclude };
 }
 
-// Feed-item cleaning now lives in media.js (cross-platform). Re-exported here
-// so existing `from './follows.js'` importers keep working.
-import { cleanFeedItem } from './media.js';
-export { cleanFeedItem };
-
 // ---------------------------------------------------------------------------
 // Refresh cache. Only a device that runs the extension can ask X, so it writes
 // the result here and every other device reads it from the encrypted account
@@ -291,14 +389,27 @@ export { cleanFeedItem };
 
 export const FOLLOW_FEED_CACHE_VERSION = 1;
 
+function cleanFollowTarget(raw) {
+  const channelId = normalizeYouTubeChannelId(raw?.channelId);
+  const isYouTube = raw?.platform === 'youtube' || Boolean(channelId);
+  if (isYouTube) {
+    const handle = normalizeYouTubeHandle(raw?.handle);
+    if (!channelId && !handle) return null;
+    return { platform: 'youtube', handle, channelId };
+  }
+  const handle = normalizeHandle(raw?.handle);
+  if (!handle) return null;
+  return { platform: 'x', handle, channelId: '' };
+}
+
 export function cleanFollowFeed(raw) {
   const groups = [];
   const seen = new Set();
   for (const group of Array.isArray(raw?.groups) ? raw.groups : []) {
-    const handle = normalizeHandle(group?.handle);
-    if (!handle) continue;
-    const key = handle.toLowerCase();
-    if (seen.has(key)) continue;
+    const target = cleanFollowTarget(group);
+    if (!target) continue;
+    const key = followKey(target);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     const items = [];
     const ids = new Set();
@@ -309,7 +420,10 @@ export function cleanFollowFeed(raw) {
       items.push(item);
       if (items.length >= FOLLOW_ITEMS_PER_HANDLE) break;
     }
-    groups.push({ handle, checkedAt: timestamp(group.checkedAt), items });
+    const base = target.platform === 'youtube'
+      ? { platform: 'youtube', handle: target.handle, channelId: target.channelId }
+      : { handle: target.handle };
+    groups.push({ ...base, checkedAt: timestamp(group.checkedAt), items });
     if (groups.length >= FOLLOWS_LIMIT) break;
   }
   return {
@@ -323,9 +437,9 @@ export function cleanFollowFeed(raw) {
 export function mergeFollowFeed(base, update) {
   const out = cleanFollowFeed(base);
   const incoming = cleanFollowFeed(update);
-  const index = new Map(out.groups.map((group, at) => [group.handle.toLowerCase(), at]));
+  const index = new Map(out.groups.map((group, at) => [followKey(group), at]));
   for (const group of incoming.groups) {
-    const key = group.handle.toLowerCase();
+    const key = followKey(group);
     if (index.has(key)) {
       const at = index.get(key);
       if (group.checkedAt > out.groups[at].checkedAt) out.groups[at] = group;
@@ -367,7 +481,19 @@ export function cleanFollowRequest(raw) {
     handles.push(handle);
     if (handles.length >= FOLLOW_FETCH_MAX) break;
   }
-  if (!handles.length) return null;
+  const channels = [];
+  const seenChannels = new Set();
+  for (const candidate of Array.isArray(raw.channels) ? raw.channels : []) {
+    const target = cleanFollowTarget(candidate);
+    if (!target) continue;
+    const key = followKey(target);
+    if (!key || seenChannels.has(key)) continue;
+    if (target.platform === 'x' && seen.has(key)) continue;
+    seenChannels.add(key);
+    channels.push(target);
+    if (handles.length + channels.length >= FOLLOW_FETCH_MAX) break;
+  }
+  if (!handles.length && !channels.length) return null;
 
   // Paging fields. A request without them is the older "one batch" refresh.
   const cursor = typeof raw.cursor === 'string' ? raw.cursor.slice(0, FOLLOW_CURSOR_MAX) : '';
@@ -384,7 +510,16 @@ export function cleanFollowRequest(raw) {
   const limit = Number.isFinite(wanted)
     ? Math.min(FOLLOW_PAGE_SIZE * 2, Math.max(1, wanted))
     : FOLLOW_PAGE_SIZE;
-  return { v: FOLLOW_REQUEST_VERSION, requestId, handles, replyKey, cursor, exclude, limit };
+  return {
+    v: FOLLOW_REQUEST_VERSION,
+    requestId,
+    handles,
+    ...(channels.length ? { channels } : {}),
+    replyKey,
+    cursor,
+    exclude,
+    limit,
+  };
 }
 
 // The decrypted reply as one page per author, including the cursor the next
@@ -397,10 +532,10 @@ export function followPagingFromReply(raw, requestId) {
   const groups = [];
   const seen = new Set();
   for (const group of Array.isArray(raw.groups) ? raw.groups : []) {
-    const handle = normalizeHandle(group?.handle);
-    if (!handle) continue;
-    const key = handle.toLowerCase();
-    if (seen.has(key)) continue;
+    const target = cleanFollowTarget(group);
+    if (!target) continue;
+    const key = followKey(target);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
     const items = [];
     const ids = new Set();
@@ -411,8 +546,11 @@ export function followPagingFromReply(raw, requestId) {
       items.push(item);
       if (items.length >= FOLLOW_PAGE_SIZE) break;
     }
+    const base = target.platform === 'youtube'
+      ? { platform: 'youtube', handle: target.handle, channelId: target.channelId }
+      : { handle: target.handle };
     groups.push({
-      handle,
+      ...base,
       items,
       cursor: typeof group.cursor === 'string' ? group.cursor.slice(0, FOLLOW_CURSOR_MAX) : '',
       exhausted: group.exhausted === true,
@@ -425,18 +563,31 @@ export function followPagingFromReply(raw, requestId) {
 // The feed a device without the extension shows: the newest page stored in the
 // account library by whichever device last fetched it.
 export function feedStateFromCache(cache, follows) {
+  const cleanedCache = cleanFollowFeed(cache);
   const byKey = new Map(
-    cleanFollowFeed(cache).groups.map((group) => [group.handle.toLowerCase(), group]),
+    cleanedCache.groups.map((group) => [followKey(group), group]),
   );
   const out = {};
   for (const entry of cleanFollows(follows)) {
-    const group = byKey.get(entry.handle.toLowerCase());
+    const key = followKey(entry);
+    const group = byKey.get(key)
+      || (entry.platform === 'youtube' && cleanedCache.groups.find((g) => g.platform === 'youtube'
+        && ((entry.channelId && g.channelId === entry.channelId)
+          || (entry.handle && g.handle.toLowerCase() === entry.handle.toLowerCase()))));
     if (!group) continue;
-    out[entry.handle.toLowerCase()] = {
-      handle: entry.handle,
-      items: group.items,
-      checkedAt: group.checkedAt,
-    };
+    out[key] = entry.platform === 'youtube'
+      ? {
+          platform: 'youtube',
+          handle: entry.handle || group.handle,
+          channelId: entry.channelId || group.channelId,
+          items: group.items,
+          checkedAt: group.checkedAt,
+        }
+      : {
+          handle: entry.handle,
+          items: group.items,
+          checkedAt: group.checkedAt,
+        };
   }
   return out;
 }

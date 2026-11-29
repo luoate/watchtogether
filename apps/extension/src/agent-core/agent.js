@@ -779,13 +779,20 @@ export class RoomAgent {
     }
 
     try {
-      if (!this.followFeed) this.followFeed = createFollowFeed({ xProvider: this.requireProvider(), now: this.now });
+      if (!this.followFeed) {
+        this.followFeed = createFollowFeed({
+          xProvider: this.requireProvider(),
+          fetchImpl: this.fetch,
+          now: this.now,
+        });
+      }
       // The computer's saved follow paging is authoritative; the phone only
-      // supplies the handles, cursor and exclusion list.
+      // supplies the handles/channels, cursor and exclusion list.
       const followSettings = await this.settings.load();
       const pageSize = Math.min(25, Math.max(3, Math.floor(Number(followSettings.followPageSize) || 10)));
       const result = await this.followFeed.fetchFollowFeed({
         handles: request.handles,
+        channels: request.channels,
         cursor: request.cursor,
         exclude: request.exclude,
         limit: pageSize,
@@ -799,20 +806,36 @@ export class RoomAgent {
         // Keep the reply well under the envelope limit: only the fields the
         // page's sanitizer keeps, four variants, short text.
         groups: result.groups.map(group => ({
-          handle: group.handle,
+          ...(group.platform === 'youtube'
+            ? { platform: 'youtube', handle: group.handle || '', channelId: group.channelId || '' }
+            : { handle: group.handle }),
           cursor: group.cursor || '',
           exhausted: group.exhausted === true,
           items: (Array.isArray(group.items) ? group.items : [])
-            .map(item => ({
-              id: item.id,
-              handle: item.handle,
-              text: String(item.text || '').slice(0, 300),
-              poster: item.poster,
-              aspect: item.aspect,
-              createdAt: item.createdAt || '',
-              variants: (Array.isArray(item.variants) ? item.variants : []).slice(0, 4),
-            }))
-            .filter(item => item.variants.length),
+            .map(item => (item.platform === 'youtube'
+              ? {
+                  platform: 'youtube',
+                  id: item.id,
+                  rawId: item.rawId,
+                  handle: item.handle,
+                  channelId: item.channelId || '',
+                  text: String(item.text || '').slice(0, 300),
+                  poster: item.poster,
+                  durationMs: item.durationMs,
+                  isShort: Boolean(item.isShort),
+                  createdAt: item.createdAt || '',
+                  variants: [],
+                }
+              : {
+                  id: item.id,
+                  handle: item.handle,
+                  text: String(item.text || '').slice(0, 300),
+                  poster: item.poster,
+                  aspect: item.aspect,
+                  createdAt: item.createdAt || '',
+                  variants: (Array.isArray(item.variants) ? item.variants : []).slice(0, 4),
+                }))
+            .filter(item => item.platform === 'youtube' || item.variants.length),
         })),
       };
       const sealed = await sealFollowReply(request.replyKey, requestId, payload);

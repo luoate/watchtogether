@@ -1,6 +1,6 @@
 import React, { memo } from 'react';
 import { Icon } from './icons.jsx';
-import { RECOMMEND_AUTO_LIMIT, recommendationSourceLabel } from '@wt/shared';
+import { RECOMMEND_AUTO_LIMIT, followKey, recommendationSourceLabel } from '@wt/shared';
 
 // One shared candidate batch. Nothing here touches the queue or playback by
 // itself: every action is an explicit click and is broadcast to the room.
@@ -96,8 +96,8 @@ function RecommendationPanelView({
         <ol className="recommend-list">
           {items.map((item) => {
             const inQueue = queueIds.has(item.id);
-            const followed = Boolean(item.handle)
-              && Boolean(followHandles?.has(String(item.handle).toLowerCase()));
+            const followed = Boolean(item.handle || item.channelId)
+              && Boolean(followHandles?.has(followKey(item)));
             return (
               <li className="recommend-card" key={item.id}>
                 <button

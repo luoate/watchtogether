@@ -2,6 +2,7 @@
 // reorder/remove controls, and the per-item favorite toggle.
 
 import { memo, useEffect, useRef } from 'react';
+import { followKey } from '@wt/shared';
 import { Icon } from '../../icons.jsx';
 
 function QueuePanel({
@@ -81,8 +82,8 @@ function QueuePanel({
                   <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : index < queueCursor ? '已播' : item.text || item.id}</small></span>
                 </button>
                 <div className="queue-manager-buttons">
-                  {item.handle ? (() => {
-                    const followed = followHandles?.has(String(item.handle).toLowerCase());
+                  {item.handle || item.channelId ? (() => {
+                    const followed = followHandles?.has(followKey(item));
                     return (
                       <button
                         type="button"

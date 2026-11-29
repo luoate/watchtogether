@@ -7,7 +7,12 @@
 const PLAYER_URL = 'https://www.youtube.com/youtubei/v1/player';
 const SEARCH_URL = 'https://www.youtube.com/youtubei/v1/search';
 const NEXT_URL = 'https://www.youtube.com/youtubei/v1/next';
+const BROWSE_URL = 'https://www.youtube.com/youtubei/v1/browse';
 const OEMBED_URL = 'https://www.youtube.com/oembed';
+const CHANNEL_VIDEOS_PARAMS = 'EgZ2aWRlb3PyBgQKAjoA';
+const YT_CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{20,30}$/;
+const CHANNEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const handleChannelCache = new Map();
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -235,7 +240,7 @@ export function toYouTubeFeedItem(raw, filters = {}) {
   let durationMs = 0;
   let isShort = false;
 
-  const video = raw?.videoRenderer;
+  const video = raw?.videoRenderer || raw?.gridVideoRenderer;
   if (video) {
     videoId = String(video.videoId || '');
     title = clampText((video.title?.runs || []).map(run => run.text).join(''), 300);
@@ -304,7 +309,7 @@ function pickContinuation(contents) {
 function walkContents(node, visit, depth = 0) {
   if (!node || typeof node !== 'object' || depth > 12) return;
   for (const [key, value] of Object.entries(node)) {
-    if (key === 'videoRenderer' || key === 'reelItemRenderer' || key === 'shortsLockupViewModel') {
+    if (key === 'videoRenderer' || key === 'gridVideoRenderer' || key === 'reelItemRenderer' || key === 'shortsLockupViewModel') {
       // toYouTubeFeedItem reads raw.videoRenderer etc., so hand it back the
       // wrapper it expects rather than the bare renderer object.
       visit({ [key]: value });
@@ -371,4 +376,172 @@ export function youTubeFetchRelated({ rawId, cursor = '', fetchImpl, timeoutMs =
     });
     return { items, cursor: pickNextCursor(json) };
   });
+}
+
+function decodeXmlEntities(text) {
+  return String(text || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+async function fetchText(url, { fetchImpl, timeoutMs }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, {
+      headers: {
+        'User-Agent': UA,
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new YouTubeResolveError('network', `YouTube HTTP ${response.status}`);
+    }
+    return await response.text();
+  } catch (error) {
+    if (error instanceof YouTubeResolveError) throw error;
+    if (error?.name === 'AbortError') {
+      throw new YouTubeResolveError('network', 'YouTube 请求超时');
+    }
+    throw new YouTubeResolveError('network', String(error?.message || error));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function resolveYouTubeChannelId({ handle = '', channelId = '', fetchImpl = globalThis.fetch, timeoutMs = DEFAULTS.timeoutMs } = {}) {
+  const cleanChannelId = String(channelId || '').trim();
+  if (YT_CHANNEL_ID_RE.test(cleanChannelId)) {
+    return { channelId: cleanChannelId, handle: String(handle || '').replace(/^@+/, ''), name: '' };
+  }
+  const cleanHandle = String(handle || '').trim().replace(/^@+/, '');
+  if (!cleanHandle) {
+    throw new YouTubeResolveError('unavailable', '缺少 YouTube 频道标识');
+  }
+  const cacheKey = cleanHandle.toLowerCase();
+  const cached = handleChannelCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { channelId: cached.channelId, handle: cleanHandle, name: cached.name };
+  }
+  const html = await fetchText(`https://www.youtube.com/@${encodeURIComponent(cleanHandle)}`, { fetchImpl, timeoutMs });
+  const idMatch = html.match(/"channelId":"(UC[A-Za-z0-9_-]{20,30})"/)
+    || html.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{20,30})">/)
+    || html.match(/<meta itemprop="channelId" content="(UC[A-Za-z0-9_-]{20,30})">/);
+  if (!idMatch) {
+    throw new YouTubeResolveError('unavailable', `找不到 YouTube 频道 @${cleanHandle}`);
+  }
+  const resolvedId = idMatch[1];
+  const titleMatch = html.match(/<meta property="og:title" content="([^"]+)">/);
+  const name = titleMatch ? clampText(decodeXmlEntities(titleMatch[1]), 60) : '';
+  handleChannelCache.set(cacheKey, {
+    channelId: resolvedId,
+    name,
+    expiresAt: Date.now() + CHANNEL_CACHE_TTL_MS,
+  });
+  return { channelId: resolvedId, handle: cleanHandle, name };
+}
+
+export async function fetchYouTubeChannelRss({ channelId, handle = '', fetchImpl = globalThis.fetch, timeoutMs = DEFAULTS.timeoutMs } = {}) {
+  if (!YT_CHANNEL_ID_RE.test(String(channelId || ''))) {
+    throw new YouTubeResolveError('unavailable', '无效的 YouTube 频道 ID');
+  }
+  const xml = await fetchText(`https://www.youtube.com/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`, { fetchImpl, timeoutMs });
+  const feedAuthorMatch = xml.match(/<author>\s*<name>([\s\S]*?)<\/name>/);
+  const channelName = feedAuthorMatch ? clampText(decodeXmlEntities(feedAuthorMatch[1]), 60) : '';
+  const items = [];
+  const entryRe = /<entry>([\s\S]*?)<\/entry>/g;
+  for (const match of xml.matchAll(entryRe)) {
+    const entry = match[1];
+    const idMatch = entry.match(/<yt:videoId>([A-Za-z0-9_-]{11})<\/yt:videoId>/);
+    const titleMatch = entry.match(/<title>([\s\S]*?)<\/title>/);
+    const publishedMatch = entry.match(/<published>([\s\S]*?)<\/published>/);
+    if (!idMatch || !titleMatch) continue;
+    const videoId = idMatch[1];
+    const title = clampText(decodeXmlEntities(titleMatch[1]), 300);
+    if (!title) continue;
+    items.push({
+      platform: 'youtube',
+      id: `yt:${videoId}`,
+      rawId: videoId,
+      handle: String(handle || channelName).replace(/^@+/, '').slice(0, 60),
+      name: channelName,
+      channelId,
+      text: title,
+      poster: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      createdAt: publishedMatch ? String(publishedMatch[1]).trim().slice(0, 40) : '',
+      isShort: false,
+      variants: [],
+    });
+  }
+  return { channelId, name: channelName, items };
+}
+
+export async function youTubeFetchChannelVideos({
+  handle = '',
+  channelId = '',
+  cursor = '',
+  fetchImpl = globalThis.fetch,
+  timeoutMs = DEFAULTS.timeoutMs,
+  hl = DEFAULTS.hl,
+  gl = DEFAULTS.gl,
+  filters = {},
+} = {}) {
+  const resolved = await resolveYouTubeChannelId({ handle, channelId, fetchImpl, timeoutMs });
+  const useBrowse = Boolean(cursor);
+  if (!useBrowse) {
+    try {
+      const rss = await fetchYouTubeChannelRss({
+        channelId: resolved.channelId,
+        handle: resolved.handle,
+        fetchImpl,
+        timeoutMs,
+      });
+      if (rss.items.length) {
+        return {
+          channelId: resolved.channelId,
+          handle: resolved.handle,
+          name: rss.name || resolved.name,
+          items: rss.items,
+          cursor: 'browse:0',
+        };
+      }
+    } catch {
+      // Fall back to InnerTube /browse when RSS fails or returns empty.
+    }
+  }
+
+  const body = {
+    context: {
+      client: { clientName: 'WEB', clientVersion: '2.20240101.00.00', hl, gl },
+    },
+  };
+  if (cursor && cursor !== 'browse:0') {
+    body.continuation = String(cursor).slice(0, 4000);
+  } else {
+    body.browseId = resolved.channelId;
+    body.params = CHANNEL_VIDEOS_PARAMS;
+  }
+
+  const json = await postJson(BROWSE_URL, body, { timeoutMs, fetchImpl });
+  const items = [];
+  walkContents(json, (raw) => {
+    const item = toYouTubeFeedItem(raw, filters);
+    if (!item) return;
+    items.push({
+      ...item,
+      channelId: resolved.channelId,
+      handle: item.handle || resolved.handle || resolved.name,
+    });
+  });
+  return {
+    channelId: resolved.channelId,
+    handle: resolved.handle,
+    name: resolved.name,
+    items,
+    cursor: pickNextCursor(json),
+  };
 }

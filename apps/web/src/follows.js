@@ -9,6 +9,7 @@ import {
   FOLLOWS_LIMIT,
   cleanFollowFeed,
   cleanFollows,
+  followKey,
   mergeFollows,
   removeFollow,
   toggleFollow,
@@ -42,7 +43,7 @@ export function persistFollows(userId, follows) {
 }
 
 export function followHandleSet(follows) {
-  return new Set((Array.isArray(follows) ? follows : []).map((entry) => entry.handle.toLowerCase()));
+  return new Set((Array.isArray(follows) ? follows : []).map((entry) => followKey(entry)).filter(Boolean));
 }
 
 // The last refresh written by any device that runs the extension. Other devices

@@ -867,6 +867,34 @@ async function commandStart(flags, runtime) {
       }
       return { ok: true, engine: result.engine, screenName: session.screenName };
     },
+    async testYouTube(input = {}) {
+      const [{ resolveYouTubeItem }, { parseMediaUrl }] = await Promise.all([
+        import('../../../packages/agent-core/src/youtube.js'),
+        import('../../../packages/shared/src/media.js'),
+      ]);
+      const raw = String(input?.url || input?.videoId || '').trim() || 'dQw4w9WgXcQ';
+      const parsed = parseMediaUrl(raw);
+      const rawId = parsed?.platform === 'youtube'
+        ? parsed.rawId
+        : (/^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : '');
+      if (!rawId) return { ok: false, reason: '无效的 YouTube 链接或视频 ID' };
+      try {
+        const item = await resolveYouTubeItem(rawId, { fetch: daemonFetch });
+        return {
+          ok: true,
+          id: item.id,
+          title: item.text,
+          author: item.handle,
+          durationMs: item.durationMs || 0,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          code: error?.code || 'error',
+          reason: String(error?.message || error),
+        };
+      }
+    },
     async switchDirect() {
       const result = await hybrid.probe();
       return {

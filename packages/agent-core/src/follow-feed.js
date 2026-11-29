@@ -15,9 +15,11 @@ import {
   followQuery,
   followQueryBatches,
   groupFollowItems,
+  isValidItemId,
   normalizeHandle,
   pageFollowItems,
 } from '@wt/shared';
+import { youTubeFetchChannelVideos } from './youtube.js';
 
 // One fetch step for one author page. UserMedia (the author's media timeline)
 // gives exact chronology; X rotates its operation id, so search stays as the
@@ -216,15 +218,119 @@ async function fetchAuthorBatch(xProvider, handles, now, filters = {}) {
   return { groups, fetchedAt: now() };
 }
 
-export function createFollowFeed({ xProvider, now = Date.now } = {}) {
+export function createFollowFeed({ xProvider, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
   if (!xProvider) throw new Error('createFollowFeed requires an xProvider');
-  async function fetchFollowFeed({ handles, cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES, filters = {} } = {}) {
-    const wanted = cleanHandles(handles);
-    if (!wanted.length) return { groups: [], fetchedAt: now() };
-    if (wanted.length === 1) {
-      return fetchAuthorPage(xProvider, wanted[0], { cursor, exclude, limit, maxPages, filters }, now);
+
+  async function fetchYouTubeChannelPage(channel, { cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES, filters = {} } = {}) {
+    const pageSize = Math.min(25, Math.max(1, Number(limit) || FOLLOW_PAGE_SIZE));
+    const pageBudget = Math.min(4, Math.max(1, Math.floor(Number(maxPages) || FOLLOW_PAGE_MAX_PAGES)));
+    const blocked = new Set();
+    for (const raw of Array.isArray(exclude) ? exclude.slice(-FOLLOW_EXCLUDE_MAX) : []) {
+      const id = String(raw || '');
+      if (isValidItemId(id)) blocked.add(id);
     }
-    return fetchAuthorBatch(xProvider, wanted, now, filters);
+
+    const collected = [];
+    let cursorIn = typeof cursor === 'string' ? cursor.slice(0, 4000) : '';
+    let resumeCursor = cursorIn;
+    let exhausted = false;
+    let resolvedHandle = channel.handle || '';
+    let resolvedChannelId = channel.channelId || '';
+
+    for (let page = 0; page < pageBudget; page += 1) {
+      let result;
+      try {
+        result = await youTubeFetchChannelVideos({
+          handle: resolvedHandle,
+          channelId: resolvedChannelId,
+          cursor: cursorIn,
+          fetchImpl,
+          filters,
+        });
+      } catch (error) {
+        if (collected.length > 0) {
+          exhausted = true;
+          resumeCursor = '';
+          break;
+        }
+        throw error;
+      }
+      if (result.handle) resolvedHandle = result.handle;
+      if (result.channelId) resolvedChannelId = result.channelId;
+
+      const fresh = pageFollowItems(result.items, [...blocked], pageSize - collected.length);
+      for (const item of fresh) {
+        blocked.add(item.id);
+        collected.push(item);
+      }
+
+      if (collected.length >= pageSize) {
+        const available = pageFollowItems(result.items, [...blocked], Number.MAX_SAFE_INTEGER).length;
+        const next = String(result.cursor || '');
+        if (available === 0 && next) {
+          resumeCursor = next;
+        } else if (available === 0) {
+          exhausted = true;
+          resumeCursor = '';
+        } else {
+          resumeCursor = cursorIn;
+        }
+        break;
+      }
+
+      const next = String(result.cursor || '');
+      if (!next || next === cursorIn) {
+        exhausted = true;
+        resumeCursor = '';
+        break;
+      }
+      cursorIn = next;
+      resumeCursor = next;
+    }
+
+    return {
+      groups: [{
+        platform: 'youtube',
+        handle: resolvedHandle,
+        channelId: resolvedChannelId,
+        items: collected,
+        cursor: resumeCursor,
+        exhausted,
+      }],
+      fetchedAt: now(),
+    };
+  }
+
+  async function fetchFollowFeed({ handles = [], channels = [], cursor, exclude, limit, maxPages = FOLLOW_PAGE_MAX_PAGES, filters = {} } = {}) {
+    const ytChannels = [];
+    const xHandlesRaw = [...(Array.isArray(handles) ? handles : [])];
+    for (const ch of Array.isArray(channels) ? channels : []) {
+      if (ch?.platform === 'youtube') ytChannels.push(ch);
+      else if (ch?.handle) xHandlesRaw.push(ch.handle);
+    }
+    const wantedX = cleanHandles(xHandlesRaw);
+
+    if (ytChannels.length === 1 && !wantedX.length) {
+      return fetchYouTubeChannelPage(ytChannels[0], { cursor, exclude, limit, maxPages, filters });
+    }
+
+    const groups = [];
+    if (wantedX.length === 1 && !ytChannels.length) {
+      return fetchAuthorPage(xProvider, wantedX[0], { cursor, exclude, limit, maxPages, filters }, now);
+    }
+    if (wantedX.length) {
+      const xRes = await fetchAuthorBatch(xProvider, wantedX, now, filters);
+      groups.push(...xRes.groups);
+    }
+    for (const ch of ytChannels) {
+      const ytRes = await fetchYouTubeChannelPage(ch, {
+        limit: ytChannels.length === 1 && !wantedX.length ? limit : FOLLOW_ITEMS_PER_HANDLE,
+        maxPages: 1,
+        filters,
+      });
+      groups.push(...ytRes.groups);
+    }
+    return { groups, fetchedAt: now() };
   }
   return { fetchFollowFeed };
 }
