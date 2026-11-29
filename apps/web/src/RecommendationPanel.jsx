@@ -78,10 +78,10 @@ function RecommendationPanelView({
         <input
           type="checkbox"
           checked={Boolean(state.autoRefill)}
-          onChange={() => onToggleAuto?.()}
+          onChange={(event) => onToggleAuto?.(event.target.checked)}
           disabled={!agentConnected}
         />
-        <span>自动续播（余 ≤ {state.settings?.autoQueueThreshold ?? 3} 条时自动补充）</span>
+        <span>自动续播（余 ≤ {state.settings?.autoQueueThreshold ?? 4} 条时自动补充）</span>
       </label>
 
       <div className="recommend-status" role="status">

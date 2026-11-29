@@ -570,7 +570,8 @@ export function useRecommendation(deps) {
     }
 
     if (event.origin !== 'manual') return;
-    if (recommendPendingRef.current === event.requestId) finishRecommendRequest(event.requestId);
+    const isRequester = recommendPendingRef.current === event.requestId;
+    if (isRequester) finishRecommendRequest(event.requestId);
     const items = sanitizeRecommendationItems(event.items, settings.manualLimit);
     const next = acceptRecommendationResult(recommendationRef.current, event, items, { now: Date.now() });
     if (next === recommendationRef.current) return;
@@ -579,6 +580,8 @@ export function useRecommendation(deps) {
       setStatus(event.failures?.length
         ? `这批推荐没有新内容：${event.failures[0].message}`
         : '这批推荐没有新的可播放内容，换一批试试');
+    } else if (isRequester && !replayingRef.current) {
+      acceptAllCandidates();
     } else {
       setStatus(`已收到 ${next.items.length} 条随机候选，不会自动播放`);
     }
@@ -791,9 +794,10 @@ export function useRecommendation(deps) {
   }
 
   function toggleAutoRefill(checked) {
+    const next = typeof checked === 'boolean' ? checked : !recommendationRef.current.autoRefill;
     const event = {
       type: MSG.RECOMMEND_SETTINGS,
-      autoRefill: Boolean(checked),
+      autoRefill: next,
       version: recommendClock().next(),
     };
     updateRecommendation(state => acceptRecommendationSettings(state, event));

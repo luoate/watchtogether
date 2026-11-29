@@ -28,9 +28,8 @@ export function moveToFront(items, itemId) {
 // tail in the key so a failed/empty batch can be tried again on the next video,
 // while renders and playback position updates cannot repeat the same request.
 // `threshold` is the remaining-item count that still triggers a refill; it is
-// the account's saved autoQueueThreshold (default 2, matching the old `> 3`
-// length check).
-export function autoFeedKey(items, index, participants, clientId, { threshold = 2, maxItems = MAX_QUEUE_ITEMS } = {}) {
+// the account's saved autoQueueThreshold (default 4).
+export function autoFeedKey(items, index, participants, clientId, { threshold = 4, maxItems = MAX_QUEUE_ITEMS } = {}) {
   const remainingAfter = items.length - index - 1;
   if (!items[index] || index < 0 || remainingAfter > threshold || items.length >= maxItems) return '';
   const leader = participants.map(person => person.clientId).filter(Boolean).sort()[0];

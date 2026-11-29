@@ -833,7 +833,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const onRequestRecommendation = useEvent((mode) => requestRecommendation({ origin: 'manual', mode }));
   const onRecommendCandidate = useEvent((item, action, placement) => recommendCandidateAction(item, action, placement));
   const onAcceptAllCandidates = useEvent(() => acceptAllCandidates());
-  const onToggleAutoRefill = useEvent(() => toggleAutoRefill());
+  const onToggleAutoRefill = useEvent((checked) => toggleAutoRefill(checked));
   const onUseFavoritesAsQueue = useEvent(() => useFavoritesAsQueue());
   const onPlayFavorite = useEvent((item) => playFavorite(item));
   const onQueueFavorite = useEvent((item) => queueFavorite(item));

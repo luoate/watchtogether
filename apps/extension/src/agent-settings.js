@@ -30,7 +30,7 @@ export const AGENT_SETTINGS_FIELDS = Object.freeze([
   FIELD('discoveryPageLimit', 'number', { min: 4, max: 24, step: 1, default: 12, label: '发现页每页条数', advanced: true }),
   FIELD('discoveryMaxPages', 'number', { min: 1, max: 4, step: 1, default: 2, label: '发现最多翻页', advanced: true }),
   FIELD('autoRecommendDefault', 'boolean', { label: '新房间默认开启自动补队' }),
-  FIELD('autoQueueThreshold', 'number', { min: 0, max: 15, step: 1, default: 2, label: '队列剩余多少条时补队' }),
+  FIELD('autoQueueThreshold', 'number', { min: 0, max: 15, step: 1, default: 4, label: '队列剩余多少条时补队' }),
   FIELD('maxQueueItems', 'number', { min: 20, max: 200, step: 10, default: 100, label: '队列上限（条）' }),
   FIELD('prefetchTargetSeconds', 'number', { min: 0, max: 30, step: 1, default: 10, label: '下一条预加载目标（秒，0 关闭）' }),
   FIELD('prefetchMinStartSeconds', 'number', { min: 1, max: 15, step: 1, default: 3, label: '预加载最早开始（秒）', advanced: true }),

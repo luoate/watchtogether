@@ -3041,21 +3041,28 @@ button:focus-visible {
 }
 
 .recommend-auto {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  margin-top: 8px;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px 0 0 -8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-2);
   font-size: 12px;
   line-height: 1.4;
   cursor: pointer;
+  user-select: none;
 }
 
 .recommend-auto input {
-  width: 15px;
-  height: 15px;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
   margin: 0;
   accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .recommend-auto:has(input:disabled) {
