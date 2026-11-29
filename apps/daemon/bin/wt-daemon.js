@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 import { CookieJar } from '../src/cookie-jar.js';
 import { createTransport } from '../src/http-transport.js';
+import { createProxiedFetch } from '../src/proxied-fetch.js';
 import { createLogger } from '../src/logger.js';
 import { createStorage } from '../src/storage.js';
 import { createOpStore, XDirectProvider } from '../src/x-direct.js';
@@ -224,9 +225,9 @@ function createPrompter() {
   return { ask, hidden, confirm, close };
 }
 
-async function pingServer(serverUrl) {
+async function pingServer(serverUrl, fetchImpl = fetch) {
   try {
-    const response = await fetch(new URL('/api/health', serverUrl), {
+    const response = await fetchImpl(new URL('/api/health', serverUrl), {
       signal: AbortSignal.timeout(8000),
     });
     if (!response.ok) return { ok: false, reason: `HTTP ${response.status}` };
@@ -511,7 +512,8 @@ async function commandInit(flags, runtime) {
     report.account = saved.account.username;
     print(flags, `配置已写入 ${path.join(dataDir, 'config.json')}`);
 
-    const health = await pingServer(saved.serverUrl);
+    const daemonFetch = createProxiedFetch({ config: saved, logger: runtime.logger });
+    const health = await pingServer(saved.serverUrl, daemonFetch);
     report.health = health;
     print(flags, health.ok
       ? `站点可访问：${saved.serverUrl}`
@@ -524,6 +526,7 @@ async function commandInit(flags, runtime) {
       token = await ensureComputerToken({
         config: { ...saved, computerToken: '' },
         storage,
+        fetchImpl: daemonFetch,
         logger: runtime.logger,
       });
     } catch (error) {
@@ -713,11 +716,17 @@ async function commandStart(flags, runtime) {
   // Loaded on demand: only `start` needs the room service, and keeping it out
   // of the top-level imports keeps the engine-only commands independent.
   const { startRoomService } = await import('../src/index.js');
+  const daemonFetch = createProxiedFetch({ config, logger: runtime.logger });
   const startService = () => startRoomService({
     config,
     storage,
     xProvider: hybrid,
     logger: runtime.logger,
+    fetchImpl: daemonFetch,
+    // A token refreshed after a server-side revocation survives a restart.
+    onTokenRefreshed: (token) => {
+      saveConfig(runtime.dataDir, { ...config, computerToken: token });
+    },
   });
 
   const session = {

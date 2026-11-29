@@ -18,6 +18,13 @@ function networkError(code, message, cause) {
   return error;
 }
 
+function abortError() {
+  const error = new Error('This operation was aborted');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  return error;
+}
+
 function normalizeHeaders(headers) {
   const out = {};
   for (const [key, value] of Object.entries(headers || {})) {
@@ -203,8 +210,16 @@ async function openTunnel(proxyUrl, host, port, timeoutMs) {
   throw networkError('proxy_failed', `不支持的代理协议：${proxy.protocol}`);
 }
 
-function requestOnce(url, { method = 'GET', headers = {}, body, timeoutMs = 20_000, proxyUrl = '' } = {}) {
+function requestOnce(url, {
+  method = 'GET', headers = {}, body, timeoutMs = 20_000, proxyUrl = '', signal = null,
+} = {}) {
+  if (signal?.aborted) return Promise.reject(abortError());
   return openTunnel(proxyUrl, url.hostname, targetPort(url), timeoutMs).then((tunnel) => new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      tunnel?.destroy();
+      reject(abortError());
+      return;
+    }
     const isHttps = url.protocol === 'https:';
     const lib = isHttps ? https : http;
     const options = {
@@ -215,17 +230,23 @@ function requestOnce(url, { method = 'GET', headers = {}, body, timeoutMs = 20_0
       headers,
       timeout: timeoutMs,
     };
+    // The tunnel socket has to be handed over through a custom Agent:
+    // `options.createConnection` is ignored by Node when `agent: false`, which
+    // silently dials the target directly and bypasses the proxy.
     if (tunnel) {
       if (isHttps) {
-        options.createConnection = () => tls.connect({
+        const agent = new https.Agent({ keepAlive: false });
+        agent.createConnection = () => tls.connect({
           socket: tunnel,
           servername: url.hostname,
           ALPNProtocols: ['http/1.1'],
         });
+        options.agent = agent;
       } else {
-        options.createConnection = () => tunnel;
+        const agent = new http.Agent({ keepAlive: false });
+        agent.createConnection = () => tunnel;
+        options.agent = agent;
       }
-      options.agent = false;
     }
     if (body !== undefined && body !== null && !headers['content-length'] && !headers['Content-Length']) {
       options.headers = { ...headers, 'content-length': Buffer.byteLength(String(body)) };
@@ -235,6 +256,7 @@ function requestOnce(url, { method = 'GET', headers = {}, body, timeoutMs = 20_0
       const chunks = [];
       response.on('data', (chunk) => chunks.push(chunk));
       response.on('end', () => {
+        cleanup();
         const raw = Buffer.concat(chunks);
         const finalHeaders = normalizeHeaders(response.headers);
         resolve({
@@ -246,11 +268,15 @@ function requestOnce(url, { method = 'GET', headers = {}, body, timeoutMs = 20_0
         });
       });
     });
+    const onAbort = () => request.destroy(abortError());
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
     request.setTimeout(timeoutMs, () => {
       request.destroy(networkError('request_timeout', `请求超时（${timeoutMs}ms）`));
     });
     request.once('error', (error) => {
-      if (error instanceof XError) {
+      cleanup();
+      if (error?.name === 'AbortError' || error instanceof XError) {
         reject(error);
         return;
       }

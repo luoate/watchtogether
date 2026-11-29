@@ -7,10 +7,12 @@
 // `wt-daemon test-x` with a real session.
 
 import http from 'node:http';
+import net from 'node:net';
 import zlib from 'node:zlib';
 
 import { CookieJar, parseCookieInput } from '../apps/daemon/src/cookie-jar.js';
 import { createTransport } from '../apps/daemon/src/http-transport.js';
+import { createProxiedFetch } from '../apps/daemon/src/proxied-fetch.js';
 import { createOpStore, XDirectProvider } from '../apps/daemon/src/x-direct.js';
 import {
   candidateBrowserPaths,
@@ -294,6 +296,168 @@ const TWEET_RESULT = TIMELINE_JSON.data.timeline.instructions[0].entries[0]
   } finally {
     transport.close();
     await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+// A transport configured with a proxy must send every request through the
+// CONNECT tunnel. The target hostname here does not resolve, and only the mock
+// proxy knows how to reach the local server, so a transport that ignores the
+// tunnel and dials the target directly fails instead of silently bypassing the
+// proxy. (Regression guard: `options.createConnection` is ignored by Node when
+// `agent: false`, which did exactly that.)
+{
+  const server = http.createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ url: request.url, viaProxy: true }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const tunnels = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (request, clientSocket, head) => {
+    tunnels.push(request.url);
+    const [, portText] = request.url.split(':');
+    const upstream = net.connect(Number(portText), '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const { port: proxyPort } = proxy.address();
+
+  const transport = createTransport({ proxyUrl: `http://127.0.0.1:${proxyPort}` });
+  try {
+    const response = await transport.request(`http://wt-tunnel.invalid:${port}/tunnelled`, {});
+    assert(response.status === 200 && JSON.parse(response.body).url === '/tunnelled',
+      'proxied request travels through the CONNECT tunnel');
+    assert(tunnels.length === 1 && tunnels[0] === `wt-tunnel.invalid:${port}`,
+      'proxied request opens exactly one CONNECT tunnel');
+  } finally {
+    transport.close();
+    await new Promise((resolve) => proxy.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Site traffic follows the proxy
+//
+// Node's fetch cannot use a proxy, so server traffic used to ignore proxy.url
+// entirely; with TUN off a blocked network answered with a Cloudflare HTML 403
+// that the daemon misreported as an expired computer token. The adapter dials
+// directly first and falls back to the proxy on a network failure or an HTML
+// edge page, remembering the host afterwards.
+// ---------------------------------------------------------------------------
+
+{
+  const app = http.createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      if (request.url === '/401') {
+        response.writeHead(401, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'auth_required' }));
+        return;
+      }
+      if (request.url === '/slow') {
+        setTimeout(() => {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{}');
+        }, 2_000);
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ method: request.method, url: request.url, body }));
+    });
+  });
+  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
+  const appPort = app.address().port;
+
+  const blockedHits = [];
+  const blocked = http.createServer((request, response) => {
+    blockedHits.push(request.url);
+    response.writeHead(403, { 'content-type': 'text/html; charset=UTF-8' });
+    response.end('<html><title>Attention Required! | Cloudflare</title></html>');
+  });
+  await new Promise((resolve) => blocked.listen(0, '127.0.0.1', resolve));
+  const blockedPort = blocked.address().port;
+
+  const proxyHits = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (request, clientSocket, head) => {
+    proxyHits.push(request.url);
+    const upstream = net.connect(appPort, '127.0.0.1', () => {
+      clientSocket.write('HTTP/1.1 200 Connection established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
+  const config = { proxy: { url: proxyUrl, scope: 'x-only' } };
+
+  const close = async (server) => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  };
+
+  try {
+    // The host cannot resolve, so only the proxy can reach the app.
+    const viaProxy = createProxiedFetch({ config });
+    const relayed = await viaProxy(`http://wt-site.invalid:${appPort}/direct-blocked`);
+    assert(relayed.ok && JSON.parse(await relayed.text()).url === '/direct-blocked',
+      'site requests fall back to the proxy when the direct dial fails');
+
+    // A Cloudflare-style HTML 403 is retried through the proxy with the body.
+    const adaptive = createProxiedFetch({ config });
+    const blockedOnce = await adaptive(`http://127.0.0.1:${blockedPort}/site`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"ping":1}',
+    });
+    const blockedBody = JSON.parse(await blockedOnce.text());
+    assert(blockedOnce.ok && blockedBody.method === 'POST' && blockedBody.body === '{"ping":1}',
+      'an HTML block page is retried through the proxy with the request intact');
+    const hitsAfterFirst = blockedHits.length;
+    const second = await adaptive(`http://127.0.0.1:${blockedPort}/site`);
+    assert(second.ok && blockedHits.length === hitsAfterFirst,
+      'a blocked host is remembered and skips the direct attempt');
+
+    // The app's own JSON 401 is an answer, not a block: no proxy round trip.
+    const direct = createProxiedFetch({ config });
+    const proxyHitsBefore = proxyHits.length;
+    const unauthorized = await direct(`http://127.0.0.1:${appPort}/401`);
+    assert(unauthorized.status === 401 && (await unauthorized.json()).error === 'auth_required',
+      'an app-level JSON error is returned as-is');
+    assert(proxyHits.length === proxyHitsBefore, 'an app-level error does not go through the proxy');
+
+    // scope=all sends site traffic through the proxy first.
+    const all = createProxiedFetch({ config: { proxy: { url: proxyUrl, scope: 'all' } } });
+    const viaAll = await all(`http://127.0.0.1:${appPort}/everything`);
+    assert(viaAll.ok && proxyHits.length === proxyHitsBefore + 1,
+      'proxy.scope=all sends site traffic through the proxy');
+
+    // An aborted signal stops the in-flight request.
+    const bare = createProxiedFetch({});
+    let abortName = '';
+    try {
+      await bare(`http://127.0.0.1:${appPort}/slow`, { signal: AbortSignal.timeout(100) });
+    } catch (error) {
+      abortName = error?.name || '';
+    }
+    assert(abortName === 'AbortError', 'an aborted fetch rejects with AbortError');
+  } finally {
+    await close(proxy);
+    await close(blocked);
+    await close(app);
   }
 }
 

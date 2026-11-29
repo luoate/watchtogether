@@ -172,7 +172,8 @@ export class RoomAgent {
       setInterval: timers.setInterval || ((fn, ms) => setInterval(fn, ms)),
       clearInterval: timers.clearInterval || ((timer) => clearInterval(timer)),
     };
-    this.createSocket = createSocket || ((base, clientId) => new PollingAgent(base, clientId));
+    this.createSocket = createSocket
+      || ((base, clientId) => new PollingAgent(base, clientId, { fetch: this.fetch }));
     this.followFeed = xProvider ? createFollowFeed({ xProvider, now }) : null;
     this.ws = null;
     this.cipher = null;

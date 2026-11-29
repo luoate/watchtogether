@@ -48,6 +48,7 @@ export function createComputerController({
   retryMs = 10_000,
   apiTimeoutMs = 10_000,
   timers = {},
+  refreshToken = null,
 } = {}) {
   if (!storage?.local || !storage?.session) throw new Error('createComputerController requires a storage adapter with local and session');
   const setTimeoutImpl = timers.setTimeout || ((fn, ms) => setTimeout(fn, ms));
@@ -97,7 +98,37 @@ export function createComputerController({
   const pending = new Set();
   const roomErrors = new Map();
 
+  // Shared across concurrent callers so a burst of 401s triggers one login.
+  let tokenRefresh = null;
+  // A rejected password/account is not worth retrying every poll; a restart
+  // (after fixing the account) turns refreshing back on.
+  let tokenRefreshDead = false;
+
   async function api(path, options = {}) {
+    try {
+      return await sendApi(path, options);
+    } catch (error) {
+      const rejected = error?.status === 401 || error?.status === 403;
+      if (!rejected || !refreshToken || options.skipRefresh || tokenRefreshDead) throw error;
+      if (!tokenRefresh) {
+        tokenRefresh = refreshToken()
+          .then((token) => {
+            config = { ...config, computerToken: token };
+            return storage.local.set({ [CONFIG_KEY]: config }).catch(() => {});
+          })
+          .finally(() => { tokenRefresh = null; });
+      }
+      try {
+        await tokenRefresh;
+      } catch (refreshError) {
+        if (refreshError?.status === 401 || refreshError?.status === 403) tokenRefreshDead = true;
+        throw refreshError;
+      }
+      return sendApi(path, { ...options, skipRefresh: true });
+    }
+  }
+
+  async function sendApi(path, options = {}) {
     if (!config) throw new Error('computer is not configured');
     const controller = new AbortController();
     // Remember whether we aborted: undici reports our own timeout as

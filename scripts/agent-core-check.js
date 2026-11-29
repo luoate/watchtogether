@@ -408,6 +408,9 @@ function fakeSocket() {
     joined: false,
     left: 0,
     logins: 0,
+    token: 'computer-token-0000',
+    tokenSeq: 0,
+    roomsHitsAuth: 0,
     settings: normalizeAgentSettings(),
     grant: 'agent-grant-token-1234567890',
   };
@@ -431,12 +434,16 @@ function fakeSocket() {
       const input = await readBody(request);
       if (input.username !== 'admin' || input.password !== 'admin') return sendJson(response, 401, { error: 'bad_credentials' });
       serverState.logins += 1;
+      serverState.tokenSeq += 1;
+      serverState.token = `computer-token-${String(serverState.tokenSeq).padStart(4, '0')}`;
       return sendJson(response, 200, {
-        token: 'computer-token-1234567890',
+        token: serverState.token,
         user: { username: 'admin', isComputer: true },
       });
     }
+    const authorized = request.headers.authorization === `Bearer ${serverState.token}`;
     if (path === '/api/computer/key' && request.method === 'POST') {
+      if (!authorized) return sendJson(response, 401, { error: 'auth_required' });
       const input = await readBody(request);
       serverState.publicKey = input.publicKey;
       serverState.keyId = await computerKeyId(input.publicKey);
@@ -444,6 +451,8 @@ function fakeSocket() {
       return sendJson(response, 200, { keyId: serverState.keyId, publicKey: input.publicKey });
     }
     if (path === '/api/computer/rooms' && request.method === 'GET') {
+      if (!authorized) return sendJson(response, 401, { error: 'auth_required' });
+      serverState.roomsHitsAuth += 1;
       const rooms = serverState.keyId
         ? [{
           roomId: ROOM_ID,
@@ -523,6 +532,17 @@ function fakeSocket() {
   const saved = await service.controller.saveComputerSettings({ exploreTopics: ['space'] });
   check(saved.exploreTopics.join(',') === 'space', 'settings save returns the normalized value');
   check(serverState.settings.exploreTopics.join(',') === 'space', 'settings save reaches the server');
+
+  // A server-side revocation (re-pairing, a redeployed site) must not leave the
+  // service offline: it logs in again with the stored credentials and recovers.
+  serverState.token = 'revoked-token-000000000000';
+  await waitFor(() => serverState.logins === 2, 'a rejected token triggers one re-login');
+  const storedAfter = await storage.local.get('wtComputer');
+  check(storedAfter.wtComputer.computerToken === serverState.token, 'the refreshed token is persisted');
+  const hitsAtRefresh = serverState.roomsHitsAuth;
+  await waitFor(() => serverState.roomsHitsAuth > hitsAtRefresh,
+    'polling continues with the refreshed token');
+  check((await service.controller.computerState()).online, 'the controller stays online across the re-login');
 
   await service.stop();
   check(serverState.left >= 1, 'shutdown sends /leave for the joined room');

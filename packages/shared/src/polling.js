@@ -16,6 +16,9 @@ export class PollSession {
     this.base = base.replace(/\/$/, '');
     this.input = input;
     this.handlers = handlers;
+    // The browser and extension use the page's fetch; the daemon injects one
+    // that can follow its proxy, since Node's fetch cannot.
+    this.fetch = handlers.fetch || globalThis.fetch;
     this.active = true;
     this.connected = false;
     this.cursor = 0;
@@ -43,7 +46,7 @@ export class PollSession {
   async request(action, data, method = 'POST') {
     const timeout = AbortSignal.timeout(15_000);
     const signal = AbortSignal.any ? AbortSignal.any([timeout, this.controller.signal]) : timeout;
-    const response = await fetch(`${this.base}/api/rooms/${this.input.roomId}/${action}`, {
+    const response = await this.fetch(`${this.base}/api/rooms/${this.input.roomId}/${action}`, {
       method, credentials: 'include', signal,
       headers: { 'Content-Type': 'application/json', ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
       ...(method === 'GET' ? {} : { body: JSON.stringify(data || {}) }),
@@ -168,7 +171,7 @@ export class PollSession {
     this.connected = false;
     this.controller.abort();
     this.wake();
-    if (this.token) fetch(`${this.base}/api/rooms/${this.input.roomId}/leave`, {
+    if (this.token) this.fetch(`${this.base}/api/rooms/${this.input.roomId}/leave`, {
       method: 'POST', credentials: 'include', keepalive: true,
       headers: { Authorization: `Bearer ${this.token}` },
     }).catch(() => {});
@@ -311,9 +314,10 @@ export function pollingRoom(base) {
 
 // WebSocket-shaped adapter for the existing extension resolver.
 export class PollingAgent {
-  constructor(base, clientId) {
+  constructor(base, clientId, options = {}) {
     this.base = base;
     this.clientId = clientId;
+    this.fetch = options.fetch || globalThis.fetch;
     this.readyState = 0;
     queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } });
   }
@@ -321,6 +325,7 @@ export class PollingAgent {
     const message = JSON.parse(raw);
     if (message.type === 'agent:hello') {
       this.session = new PollSession(this.base, { ...message, kind: 'agent', clientId: this.clientId }, {
+        fetch: this.fetch,
         join: () => { this.readyState = 1; },
         update: async snapshot => { for (const envelope of snapshot.envelopes) this.onmessage?.({ data: JSON.stringify({ type: 'agent:msg', envelope }) }); },
         reconnect: () => { this.readyState = 1; },
