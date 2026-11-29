@@ -17,8 +17,9 @@ export class PollSession {
     this.input = input;
     this.handlers = handlers;
     // The browser and extension use the page's fetch; the daemon injects one
-    // that can follow its proxy, since Node's fetch cannot.
-    this.fetch = handlers.fetch || globalThis.fetch;
+    // that can follow its proxy, since Node's fetch cannot. Wrap globalThis.fetch
+    // so calling `this.fetch(...)` never loses the Window receiver in browsers.
+    this.fetch = handlers.fetch || ((...args) => globalThis.fetch(...args));
     this.active = true;
     this.connected = false;
     this.cursor = 0;
@@ -317,7 +318,7 @@ export class PollingAgent {
   constructor(base, clientId, options = {}) {
     this.base = base;
     this.clientId = clientId;
-    this.fetch = options.fetch || globalThis.fetch;
+    this.fetch = options.fetch || ((...args) => globalThis.fetch(...args));
     this.readyState = 0;
     queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.(); } });
   }
