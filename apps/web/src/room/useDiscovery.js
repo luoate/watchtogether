@@ -6,6 +6,7 @@ import {
   EXPLORE_TOPICS,
   MSG,
   buildSeenBloom,
+  isValidItemId,
   randomId,
   seenExclusionIds,
 } from '@wt/shared';
@@ -148,8 +149,9 @@ export function useDiscovery(deps) {
     query,
     autoPlay = false,
     insertAfterId = '',
+    platform = 'x',
   } = {}) {
-    const { setStatus, agentConnectedRef, currentItemRef, sendEvent } = depsRef.current;
+    const { setStatus, agentConnectedRef, currentItemRef, sendEvent, platformRef } = depsRef.current;
     if (!canRequestDiscovery()) return;
     const text = String(query || '')
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
@@ -170,17 +172,19 @@ export function useDiscovery(deps) {
     searchPendingRef.current = true;
     setSearchBusy(true);
     const current = currentItemRef.current;
-    const anchorId = /^\d{5,25}$/.test(String(insertAfterId || ''))
+    const source = platform === 'youtube' || platformRef?.current === 'youtube' ? 'youtube' : 'x';
+    const anchorId = isValidItemId(String(insertAfterId || ''))
       ? String(insertAfterId)
       : current?.id || '';
     const requestId = randomId('q-');
     searchRequestIdRef.current = requestId;
-    lastDiscoveryRef.current = { kind: 'search', options: { query: text, autoPlay: false, insertAfterId: anchorId } };
+    lastDiscoveryRef.current = { kind: 'search', options: { query: text, autoPlay: false, insertAfterId: anchorId, platform: source } };
     setRequestFeedback({ message: `等待电脑端搜索“${text}”…`, retry: false });
     const outcome = await sendEvent({
       type: MSG.SEARCH_REQUEST,
       requestId,
       query: text,
+      platform: source,
       ...seenRequestFields(),
       insertAfterId: anchorId,
       autoPlay: Boolean(autoPlay),
@@ -191,7 +195,9 @@ export function useDiscovery(deps) {
       setRequestFeedback({ message: outcome.message, retry: true });
       return;
     }
-    setStatus(`正在通过电脑端在 x.com 搜索“${text}”`);
+    setStatus(source === 'youtube'
+      ? `正在通过电脑端在 YouTube 搜索“${text}”`
+      : `正在通过电脑端在 x.com 搜索“${text}”`);
     clearTimeout(searchTimeoutRef.current);
     searchTimeoutRef.current = setTimeout(() => {
       if (searchRequestIdRef.current !== requestId) return;
@@ -210,7 +216,11 @@ export function useDiscovery(deps) {
   function randomSearch() {
     const topic = EXPLORE_TOPICS[Math.floor(Math.random() * EXPLORE_TOPICS.length)];
     setSearchQuery(topic);
-    requestSearch({ query: topic, autoPlay: !depsRef.current.currentItemRef.current });
+    requestSearch({
+      query: topic,
+      autoPlay: !depsRef.current.currentItemRef.current,
+      platform: depsRef.current.platformRef?.current || 'x',
+    });
   }
 
   function searchTopic(topic) {
@@ -222,6 +232,7 @@ export function useDiscovery(deps) {
       query: text,
       autoPlay: !current,
       insertAfterId: current?.id || '',
+      platform: depsRef.current.platformRef?.current || 'x',
     });
   }
 

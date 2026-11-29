@@ -23,7 +23,7 @@ import { createFollowFeed } from './follow-feed.js';
 import { applyRecommendationSettings, createSettingsStore } from './settings.js';
 import { resolveTweet } from './syndication.js';
 import { createMemoryStorage } from './storage.js';
-import { youTubeProviderEnabled, resolveYouTubeItem } from './youtube.js';
+import { youTubeProviderEnabled, resolveYouTubeItem, youTubeSearchVideos, youTubeFetchRelated } from './youtube.js';
 
 const CONFIG_KEY = 'wtAgent';
 const STATUS_KEY = 'wtAgentStatus';
@@ -165,6 +165,10 @@ export class RoomAgent {
     this.legacyStorage = legacyStorage;
     this.storage = storage || createMemoryStorage();
     this.xProvider = xProvider;
+    // YouTube discovery rides on anonymous InnerTube over this.fetch — the
+    // daemon routes it through the proxy like x.com, the extension asks the
+    // browser directly. No provider object is needed for it.
+    this.youTubeEnabled = youTubeProviderEnabled();
     this.settings = settings || createSettingsStore({ storage: this.storage });
     this.fetch = fetch;
     this.logger = logger;
@@ -219,6 +223,45 @@ export class RoomAgent {
   requireProvider() {
     if (!this.xProvider) throw new Error('当前运行时没有可用的 X 提供者');
     return this.xProvider;
+  }
+
+  // Search/related by platform. YouTube needs no provider object; an error
+  // here is a user-facing reason the room shows verbatim.
+  requireDiscovery(platform) {
+    if (platform === 'youtube') {
+      if (!this.youTubeEnabled) throw new Error('当前运行时不支持 YouTube 搜索');
+      return null;
+    }
+    return this.requireProvider();
+  }
+
+  // One page of search results for the given platform, in the {items, cursor}
+  // shape discover() expects.
+  async searchPage(platform, { query, cursor, filters, settings }) {
+    if (platform === 'youtube') {
+      return youTubeSearchVideos({
+        query,
+        cursor,
+        fetchImpl: this.fetch,
+        filters,
+        hl: settings?.youtubeHl || undefined,
+        gl: settings?.youtubeGl || undefined,
+      });
+    }
+    return this.requireProvider().searchVideos({ query, cursor, product: settings?.searchProduct });
+  }
+
+  // One page of related videos. platform comes from the seed id's prefix.
+  async relatedPage(platform, { seedId, seedHandle, cursor, filters, settings }) {
+    if (platform === 'youtube') {
+      return youTubeFetchRelated({
+        rawId: parseItemId(seedId)?.rawId || '',
+        cursor,
+        fetchImpl: this.fetch,
+        filters,
+      });
+    }
+    return this.requireProvider().fetchRelated({ seedId, seedHandle, cursor });
   }
 
   async report(status) {
@@ -568,31 +611,38 @@ export class RoomAgent {
   async handleFeed(event) {
     const requestId = String(event.requestId || '');
     const seedId = String(event.seedId || '');
-    if (!/^\d{5,25}$/.test(seedId)) {
+    // Seed ids may be cross-platform ("yt:<videoId>"); anything else keeps the
+    // old numeric-only validation so older pages fail the same way as before.
+    const parsedSeed = parseItemId(seedId);
+    if (!parsedSeed) {
       await this.replyError(requestId, 'invalid seed id');
       return;
     }
+    const platform = parsedSeed.platform;
     const settings = await this.settings.load();
     if (!settings.relatedEnabled) {
       await this.replyError(requestId, '电脑端设置已关闭相似推荐');
       return;
     }
-    const provider = this.requireProvider();
+    this.requireDiscovery(platform);
 
     const seedHandle = String(event.seedHandle || '')
       .replace(/[^A-Za-z0-9_]/g, '')
       .slice(0, 30);
     // Queue placement travels with the result so every client inserts the same
-    // way. It is a tweet id, never free text.
-    const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
+    // way. It is an item id, never free text.
+    const insertAfterId = isValidItemId(String(event.insertAfterId || ''))
       ? String(event.insertAfterId)
       : '';
     const autoPlay = Boolean(event.autoPlay);
 
     try {
+      const filters = contentFilters(settings);
       const result = await this.discoverForRoom(event, `feed:${seedId}`,
-        cursor => provider.fetchRelated({ seedId, seedHandle, cursor }), seedId, {
-          convert: raw => toFeedItem(raw, contentFilters(settings)),
+        cursor => this.relatedPage(platform, { seedId, seedHandle, cursor, filters, settings }), seedId, {
+          convert: platform === 'youtube'
+            ? raw => raw
+            : raw => toFeedItem(raw, filters),
           discovery: discoveryOptions(settings),
         });
       const items = result.items;
@@ -644,7 +694,10 @@ export class RoomAgent {
       await this.replyError(requestId, 'empty search query');
       return;
     }
-    const provider = this.requireProvider();
+    // Cross-platform: the page's source switcher picks the engine. Anything
+    // but 'youtube' stays on X, so an old page keeps its behavior.
+    const platform = event.platform === 'youtube' ? 'youtube' : 'x';
+    this.requireDiscovery(platform);
 
     const insertAfterId = /^\d{5,25}$/.test(String(event.insertAfterId || ''))
       ? String(event.insertAfterId)
@@ -653,10 +706,15 @@ export class RoomAgent {
 
     try {
       const settings = await this.settings.load();
+      const filters = contentFilters(settings);
       const result = await this.discoverForRoom(event, `search:${query.toLowerCase()}`,
-        cursor => provider.searchVideos({ query, cursor, product: settings.searchProduct }),
+        cursor => this.searchPage(platform, { query, cursor, filters, settings }),
         '', {
-          convert: raw => toFeedItem(raw, contentFilters(settings)),
+          // YouTube results arrive pre-converted to the shared shape; X still
+          // goes through the tweet-shaped toFeedItem.
+          convert: platform === 'youtube'
+            ? raw => raw
+            : raw => toFeedItem(raw, filters),
           discovery: discoveryOptions(settings),
         });
       const items = result.items;
@@ -665,6 +723,7 @@ export class RoomAgent {
         type: 'search:items',
         requestId,
         query,
+        platform,
         items,
         rawCount: result.rawCount,
         cursor: result.cursor || '',
@@ -780,17 +839,23 @@ export class RoomAgent {
 
   async recommendSource(source, context) {
     const kind = source.kind;
+    // A source carries its platform explicitly ('interest'/'explore') or
+    // infers it from the seed id ('related': yt:… seeds recommend YouTube).
+    const parsedSeed = parseItemId(String(source.seedId || ''));
+    const platform = source.platform === 'youtube' || parsedSeed?.platform === 'youtube'
+      ? 'youtube'
+      : 'x';
     const queries = kind === 'related'
       ? ['']
       : (Array.isArray(source.queries) ? source.queries : [])
         .map(query => String(query || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120))
         .filter(Boolean)
         .slice(0, 2);
-    if (kind === 'related' && !/^\d{5,25}$/.test(String(source.seedId || ''))) {
+    if (kind === 'related' && !parsedSeed) {
       throw new Error('推荐缺少种子视频');
     }
     if (!queries.length) throw new Error('推荐来源没有关键词');
-    const provider = this.requireProvider();
+    this.requireDiscovery(platform);
 
     const pools = [];
     let rawCount = 0;
@@ -798,16 +863,21 @@ export class RoomAgent {
       if (this.now() >= context.deadline - 4_000) throw new Error('推荐请求剩余时间不足');
       const seed = recommendationSeed(context.shuffleSeed, kind, query, source.seedId || '');
       const random = recommendationRandom(seed);
+      const filters = contentFilters(context.settings);
       const fetchPage = kind === 'related'
-        ? cursor => provider.fetchRelated({
+        ? cursor => this.relatedPage(platform, {
           seedId: String(source.seedId),
           seedHandle: String(source.seedHandle || ''),
           cursor,
+          filters,
+          settings: context.settings,
         })
-        : cursor => provider.searchVideos({ query, cursor, product: context.settings?.searchProduct || 'Top' });
+        : cursor => this.searchPage(platform, { query, cursor, filters, settings: context.settings });
       const result = await discover({
         fetchPage,
-        convert: raw => toFeedItem(raw, contentFilters(context.settings)),
+        convert: platform === 'youtube'
+          ? raw => raw
+          : raw => toFeedItem(raw, filters),
         excludeIds: context.excludeIds,
         excludeFilters: context.excludeFilters,
         seedId: kind === 'related' ? String(source.seedId) : '',

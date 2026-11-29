@@ -225,6 +225,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     setStatus, setSeenRevision,
     queueRef, currentItemRef, userSeenRef, peerSeenRef, watchProgressRef,
     recordSeenItem,
+    platformRef,
   });
 
   const {
@@ -241,6 +242,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     showItem, commitQueue, isSoloRoom, replayingRef,
     agentConnectedRef, searchPendingRef,
     canRequestDiscovery, topicsRef, seenRequestFields, setRequestFeedback,
+    platformRef,
   });
   settingsRef.current = recommendation.settings;
 

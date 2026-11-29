@@ -4,6 +4,7 @@
 // lookups; the shared code only decides which sources to ask and how to turn
 // their result pools into one balanced, deduplicated list.
 import { mediaKey, seenKeysForItem } from './seen.js';
+import { parseItemId } from './media.js';
 
 export const RECOMMEND_MANUAL_LIMIT = 6;
 // The playback bar's explore shortcut asks for one explicit explore batch and
@@ -132,13 +133,17 @@ function largestRemainder(weights, total = 100) {
 // preferences: sources that are missing (no topics, no current video) give
 // their share to the remaining ones instead of asking X for an empty query.
 // `weights` overrides the mixed-mode split from the account's saved settings.
-export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null } = {}) {
+export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null, platform = 'x' } = {}) {
   const chosenMode = MODES.includes(mode) ? mode : 'mixed';
   const random = recommendationRandom(seed);
   const savedTopics = recommendationShuffle(cleanRecommendationTopics(topics), random);
   const interestTopics = savedTopics.slice(0, 2);
 
-  const seedId = /^\d{5,25}$/.test(String(currentItem?.id || '')) ? String(currentItem.id) : '';
+  // A yt:… current item seeds YouTube related; an X snowflake seeds X.
+  // Interest/explore sources follow the room's selected playback source.
+  const parsedSeed = parseItemId(String(currentItem?.id || ''));
+  const seedPlatform = parsedSeed?.platform === 'youtube' ? 'youtube' : 'x';
+  const seedId = parsedSeed ? String(currentItem.id) : '';
   const seedHandle = String(currentItem?.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30);
   const related = seedId ? { kind: 'related', seedId, seedHandle } : null;
 
@@ -154,10 +159,11 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
       ? { interest: 20, related: 20, explore: 60 }
       : normaliseMixedWeights(weights);
 
+  const interestPlatform = platform === 'youtube' ? 'youtube' : seedPlatform;
   const available = [];
-  if (interestTopics.length) available.push({ kind: 'interest', queries: interestTopics, weight: base.interest });
+  if (interestTopics.length) available.push({ kind: 'interest', queries: interestTopics, platform: interestPlatform, weight: base.interest });
   if (related) available.push({ ...related, weight: base.related });
-  available.push({ kind: 'explore', queries: exploreTopics, weight: base.explore });
+  available.push({ kind: 'explore', queries: exploreTopics, platform: platform === 'youtube' ? 'youtube' : 'x', weight: base.explore });
   const shares = largestRemainder(available.map(source => source.weight), 100);
   return available
     .map((source, index) => ({ ...source, weight: shares[index] }))

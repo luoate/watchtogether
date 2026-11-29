@@ -232,6 +232,7 @@ export function useRecommendation(deps) {
       currentItem: currentItemRef.current,
       mode,
       seed,
+      platform: depsRef.current.platformRef?.current || 'x',
       weights: {
         interest: settings.mixedInterestWeight,
         related: settings.mixedRelatedWeight,
