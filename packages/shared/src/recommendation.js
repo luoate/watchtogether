@@ -129,15 +129,35 @@ function largestRemainder(weights, total = 100) {
   return result;
 }
 
+// Use one interest slot for a saved topic mentioned in recent favorites.
+// Seeded order breaks ties and keeps the remaining slots open to other topics.
+function pickInterestTopics(topics, count, random, favorites) {
+  const shuffled = recommendationShuffle(cleanRecommendationTopics(topics), random);
+  if (!count || shuffled.length <= count || !favorites?.length) return shuffled.slice(0, count);
+  const captions = favorites.slice(0, 24).map(item => String(item?.text || '').toLowerCase());
+  let preferred = '';
+  let best = 0;
+  for (const topic of shuffled) {
+    const words = topic.toLowerCase();
+    const phrase = /^[a-z0-9 ]+$/.test(words)
+      ? new RegExp('(?:^|[^a-z0-9_])' + words + '(?![a-z0-9_])')
+      : null;
+    const score = captions.filter(text => phrase ? phrase.test(text) : text.includes(words)).length;
+    if (score > best) { preferred = topic; best = score; }
+  }
+  return preferred
+    ? [preferred, ...shuffled.filter(topic => topic !== preferred).slice(0, count - 1)]
+    : shuffled.slice(0, count);
+}
+
 // Pick the sources for one recommendation request. The weights are soft
 // preferences: sources that are missing (no topics, no current video) give
 // their share to the remaining ones instead of asking X for an empty query.
 // `weights` overrides the mixed-mode split from the account's saved settings.
-export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null, platform = 'x' } = {}) {
+export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null, platform = 'x', favorites = [] } = {}) {
   const chosenMode = MODES.includes(mode) ? mode : 'mixed';
   const random = recommendationRandom(seed);
-  const savedTopics = recommendationShuffle(cleanRecommendationTopics(topics), random);
-  const interestTopics = savedTopics.slice(0, 2);
+  const interestTopics = pickInterestTopics(topics, 2, random, chosenMode === 'mixed' ? favorites : []);
 
   // A yt:… current item seeds YouTube related; an X snowflake seeds X.
   // Interest/explore sources follow the room's selected playback source.
@@ -145,7 +165,7 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
   const seedPlatform = parsedSeed?.platform === 'youtube' ? 'youtube' : 'x';
   const seedId = parsedSeed ? String(currentItem.id) : '';
   const seedHandle = String(currentItem?.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30);
-  const related = seedId ? { kind: 'related', seedId, seedHandle } : null;
+  const related = seedId && (platform === 'mixed' || platform === seedPlatform) ? { kind: 'related', seedId, seedHandle } : null;
 
   const interestKeys = new Set(interestTopics.map(topic => topic.toLowerCase()));
   const explorePool = EXPLORE_TOPICS.filter(topic => !interestKeys.has(topic.toLowerCase()));
@@ -163,7 +183,7 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
     ? 'youtube'
     : platform === 'mixed'
       ? (random() < 0.5 ? 'x' : 'youtube')
-      : seedPlatform;
+      : 'x';
   const explorePlatform = platform === 'youtube'
     ? 'youtube'
     : platform === 'mixed'
@@ -179,23 +199,23 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
   }
   if (related) available.push({ ...related, weight: base.related });
   available.push({ kind: 'explore', queries: exploreTopics, platform: explorePlatform, weight: base.explore });
-  const shares = largestRemainder(available.map(source => source.weight), 100);
-  return available
+  const enabled = available.filter(source => source.weight > 0);
+  const shares = largestRemainder(enabled.map(source => source.weight), 100);
+  return enabled
     .map((source, index) => ({ ...source, weight: shares[index] }))
     .slice(0, RECOMMEND_MAX_SOURCES);
 }
 
 // A new room starts with a small queue instead of one search result. Pick up
 // to three saved keywords, ask the extension for roughly three videos per
-// keyword, then let the caller shuffle the combined batch before it enqueues
+// keyword, then interleave the candidates across topics before enqueuing
 // it. Only saved keywords are used: an account with no keyword buttons keeps
 // its previous empty-room start rather than receiving unrelated content.
-export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS, platform = 'x' } = {}) {
-  const clean = cleanRecommendationTopics(topics);
+export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS, platform = 'x', favorites = [] } = {}) {
   const wanted = Number.isFinite(Number(count))
     ? Math.max(0, Math.floor(Number(count)))
     : RECOMMEND_INITIAL_TOPICS;
-  const chosen = recommendationShuffle(clean, recommendationRandom(seed)).slice(0, wanted);
+  const chosen = pickInterestTopics(topics, wanted, recommendationRandom(seed), favorites);
   if (!chosen.length) return [];
   const base = Math.floor(100 / chosen.length);
   const extra = 100 - base * chosen.length;
@@ -218,6 +238,30 @@ function normaliseLimit(limit) {
   return Math.min(20, Math.max(1, value));
 }
 
+function recommendationAuthor(item) {
+  const platform = parseItemId(item.id)?.platform;
+  const author = platform === 'youtube' ? item.channelId || item.handle : item.handle;
+  return author ? `${platform}:${String(author).trim().toLowerCase()}` : '';
+}
+
+// A small on-device tie-break for a solo mixed batch. Move at most one
+// familiar creator up one slot, preserving the batch's exploration choices.
+export function prioritizeFavoriteAuthor(items, favorites) {
+  if (!favorites?.length || items.length < 2) return items;
+  const preferred = new Set(favorites.slice(0, 24).map(recommendationAuthor).filter(Boolean));
+  const authors = items.map(recommendationAuthor);
+  for (let index = 1; index < items.length; index += 1) {
+    const previous = index - 1;
+    if (!preferred.has(authors[index]) || preferred.has(authors[previous])) continue;
+    if (items[index].recommendSource?.kind === 'explore' || items[previous].recommendSource?.kind === 'explore') continue;
+    if (authors[index] === authors[index - 2] || authors[previous] === authors[index + 1]) continue;
+    const ranked = [...items];
+    [ranked[previous], ranked[index]] = [ranked[index], ranked[previous]];
+    return ranked;
+  }
+  return items;
+}
+
 function cleanPool(pool, index, seed) {
   const kind = SOURCE_ORDER.includes(pool?.kind) ? pool.kind : '';
   if (!kind) return null;
@@ -235,7 +279,7 @@ function cleanPool(pool, index, seed) {
   return {
     kind,
     topic,
-    weight: Math.max(1, Math.round(Number(pool?.weight) || 1)),
+    weight: Math.max(0, Number(pool.weight ?? 1) || 0),
     index,
     items,
   };
@@ -245,13 +289,13 @@ function cleanPool(pool, index, seed) {
 // weights (largest remainder), then bounded refill fills the batch from
 // whatever is still available. IDs and media variants are deduplicated, the
 // same author is capped at `maxPerHandle` items, and no single known topic may
-// take more than half of the batch.
+// take more than half while alternatives are available.
 export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, seed = 0, maxPerHandle = RECOMMEND_MAX_PER_HANDLE } = {}) {
   const max = normaliseLimit(limit);
   const handleCap = Math.min(10, Math.max(1, Math.floor(Number(maxPerHandle) || RECOMMEND_MAX_PER_HANDLE)));
   const cleaned = (Array.isArray(pools) ? pools : [])
     .map((pool, index) => cleanPool(pool, index, seed))
-    .filter(Boolean);
+    .filter(pool => pool && pool.weight > 0);
   if (!cleaned.length) return { items: [], counts: {}, rawCount: 0 };
 
   const quotas = largestRemainder(cleaned.map(pool => pool.weight), max);
@@ -259,26 +303,24 @@ export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, s
   const selected = new Map(cleaned.map(pool => [pool.index, []]));
   const usedKeys = new Set();
   const handleCounts = new Map();
-  const kindCounts = new Map();
-  // The diversity cap only applies when there is another known kind to
-  // prefer. A batch built from a single source (for example when the other
-  // sources failed) may still fill the requested size.
-  const distinctKinds = new Set(cleaned.filter(pool => pool.kind !== 'related').map(pool => pool.kind)).size;
-  const kindCap = distinctKinds > 1 ? Math.max(1, Math.ceil(max / 2)) : max;
+  const topicCounts = new Map();
+  const topicKey = pool => pool.topic.toLowerCase();
+  const topicCap = Math.ceil(max / 2);
 
-  function take(pool) {
+  function take(pool, relaxTopic = false) {
+    const topic = topicKey(pool);
+    if (!relaxTopic && topic && (topicCounts.get(topic) || 0) >= topicCap) return false;
     const bucket = selected.get(pool.index);
     for (let index = 0; index < pool.items.length; index += 1) {
       const item = pool.items[index];
       const keys = recommendationKeys(item);
       if (keys.some(key => usedKeys.has(key))) continue;
-      if (pool.kind !== 'related' && (kindCounts.get(pool.kind) || 0) >= kindCap) return false;
-      const handle = String(item.handle || '').toLowerCase();
+      const handle = recommendationAuthor(item);
       if (handle && (handleCounts.get(handle) || 0) >= handleCap) continue;
       pool.items.splice(index, 1);
       for (const key of keys) usedKeys.add(key);
       if (handle) handleCounts.set(handle, (handleCounts.get(handle) || 0) + 1);
-      if (pool.kind !== 'related') kindCounts.set(pool.kind, (kindCounts.get(pool.kind) || 0) + 1);
+      if (topic) topicCounts.set(topic, (topicCounts.get(topic) || 0) + 1);
       bucket.push(item);
       return true;
     }
@@ -296,17 +338,19 @@ export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, s
   // to pools that still have eligible items, in deterministic weight order.
   const refillOrder = [...cleaned].sort((a, b) => b.weight - a.weight || a.index - b.index);
   let total = [...selected.values()].reduce((count, bucket) => count + bucket.length, 0);
-  while (total < max) {
-    let progressed = false;
-    for (const pool of refillOrder) {
-      if (total >= max) break;
-      if (take(pool)) { total += 1; progressed = true; }
+  for (const relaxTopic of [false, true]) {
+    while (total < max) {
+      const before = total;
+      for (const pool of refillOrder) {
+        if (total >= max) break;
+        if (take(pool, relaxTopic)) total += 1;
+      }
+      if (total === before) break;
     }
-    if (!progressed) break;
   }
 
   // Interleave the selected items so one source does not own a long prefix.
-  // When two neighbours would share an author, look one bucket ahead.
+  // Prefer a different author whenever one remains.
   const buckets = cleaned
     .map(pool => ({ pool, items: selected.get(pool.index) }))
     .filter(entry => entry.items.length);
@@ -319,26 +363,27 @@ export function selectRecommendations(pools, { limit = RECOMMEND_MANUAL_LIMIT, s
   let cursor = 0;
   let lastHandle = '';
   while (items.length < total) {
-    let picked = null;
-    let pickedEntry = null;
+    // Look inside each bucket as well: a single healthy source may offer
+    // several creators even when the other sources are exhausted.
+    let pickedEntry;
+    let pickedIndex;
+    let entryIndex;
     for (let attempt = 0; attempt < order.length; attempt += 1) {
-      const entry = order[(cursor + attempt) % order.length];
+      const index = (cursor + attempt) % order.length;
+      const entry = order[index];
       if (!entry.items.length) continue;
-      const candidate = entry.items[0];
-      const handle = String(candidate.handle || '').toLowerCase();
-      if (handle && handle === lastHandle && attempt + 1 < order.length) {
-        const alternative = order.some(other => other !== entry && other.items.length
-          && String(other.items[0].handle || '').toLowerCase() !== handle);
-        if (alternative) continue;
+      const different = entry.items.findIndex(item => !lastHandle || recommendationAuthor(item) !== lastHandle);
+      if (!pickedEntry || different >= 0) {
+        pickedEntry = entry;
+        pickedIndex = Math.max(0, different);
+        entryIndex = index;
       }
-      picked = entry.items.shift();
-      pickedEntry = entry;
-      cursor = (cursor + attempt + 1) % order.length;
-      break;
+      if (different >= 0) break;
     }
-    if (!picked) break;
-    const handle = String(picked.handle || '').toLowerCase();
-    lastHandle = handle;
+    if (!pickedEntry) break;
+    cursor = (entryIndex + 1) % order.length;
+    const [picked] = pickedEntry.items.splice(pickedIndex, 1);
+    lastHandle = recommendationAuthor(picked);
     items.push({
       ...picked,
       recommendSource: { kind: pickedEntry.pool.kind, topic: pickedEntry.pool.topic },

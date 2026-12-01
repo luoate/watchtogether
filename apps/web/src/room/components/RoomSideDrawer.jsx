@@ -86,10 +86,10 @@ export default function RoomSideDrawer({
   onConfirmDestroy,
   onDestroyRoom,
   chat,
-  chatInput,
-  onChatInput,
   onSendChat,
-  chatFailed,
+  onCaptureMarker,
+  onJumpToMarker,
+  chatConnected,
   ownClientId,
   chatListRef,
   senderName,
@@ -141,7 +141,7 @@ export default function RoomSideDrawer({
           onRequestRecommendation={onRequestRecommendation}
           onRecommendCandidate={onRecommendCandidate}
           onAcceptAll={onAcceptAllCandidates}
-          onToggleAutoRefill={onToggleAutoRefill}
+          onToggleAutoRefill={isSoloRoom ? onToggleAutoRefill : undefined}
           followHandles={followHandles}
           onToggleFollow={onToggleFollowAuthor}
         />
@@ -234,11 +234,12 @@ export default function RoomSideDrawer({
         <ChatPanel
           active={sideTab === 'chat'}
           messages={chat}
-          input={chatInput}
-          onInput={onChatInput}
           onSend={onSendChat}
-          failedText={chatFailed}
-          onResend={onSendChat}
+          onCaptureMarker={onCaptureMarker}
+          onJumpToMarker={onJumpToMarker}
+          currentItemId={currentItem?.id}
+          connected={chatConnected}
+          solo={isSoloRoom}
           ownClientId={ownClientId}
           listRef={chatListRef}
           senderName={senderName}

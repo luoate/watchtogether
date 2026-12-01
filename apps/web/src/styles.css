@@ -2263,6 +2263,19 @@ textarea.input {
   gap: 6px;
 }
 
+.chat-marker {
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  font-variant-numeric: tabular-nums;
+}
+
+.chat-attach {
+  align-self: flex-start;
+  margin-bottom: 5px;
+  min-height: 30px;
+}
+
 .chat-failed {
   display: flex;
   align-items: center;
@@ -5503,4 +5516,44 @@ html[data-theme="light"] .stage-ambient {
   inset: 0;
   z-index: 90;
   height: 100dvh;
+}
+
+/* Phone feed: keep the shared transport separate from personal browsing. */
+.feed-chat { display: none; }
+.feed-queue-detail { padding: 12px; border-bottom: 1px solid var(--border); }
+.feed-queue-detail p { margin: 5px 0 8px; }
+@media (max-width: 1020px) {
+  .stage-shell .feed-nav { grid-template-columns: repeat(3, 1fr); }
+  .stage-shell .feed-nav button { min-height: 44px; flex-direction: row; gap: 6px; }
+  .stage-shell .topbar .invite-button { width: auto; min-height: 44px; gap: 4px; padding: 0 8px; }
+  .stage-shell .topbar .invite-button span { display: inline; font-size: 12px; }
+  .stage-shell .topbar .agent-state { display: none; }
+  .stage-shell .transport-group.end .feed-chat { display: grid; order: 3; }
+  .stage-shell:not(.stage-fullscreen) .transport-group.end > :is(.follow-author-icon,.explore-next-button,.follow-button,.fullscreen-button,.native-fullscreen-button) { display: none; }
+  .stage-shell .transport-group.end button { min-width: 44px; min-height: 44px; }
+  .stage-shell .stage-dock .now-playing { border: 0; background: transparent; box-shadow: none; }
+  .stage-shell .stage-dock .now-head .favorite-toggle { display: none; }
+  .stage-shell .stage-dock .now-playing { margin-right: 62px; }
+  .stage-shell .feed-nav .mobile-tab:disabled { opacity: .5; }
+  .stage-shell .side { max-height: min(67dvh,580px); }
+  .stage-shell .stage-sheet { max-height: 67dvh; }
+}
+
+.join-by-link summary { padding: 12px 0; cursor: pointer; }
+.feed-fullscreen { display: none; }
+@media (max-width: 1020px) {
+  .stage-shell .menu-item.feed-fullscreen { display: flex; }
+  .stage-shell .presence { min-height: 44px; min-width: 44px; }
+}
+
+@media (max-width: 1020px) {
+  .stage-shell .topbar .presence span { display: inline; }
+  .stage-shell .room-code { max-width: 18vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stage-shell:not(.stage-fullscreen) .transport-group.end > .volume-control,
+  .stage-shell:not(.stage-fullscreen) .transport-group.end .menu-anchor > .icon-button,
+  .stage-shell:not(.stage-fullscreen) .transport-row > .transport-group:first-child,
+  .stage-shell .now-head .meta { display: none; }
+  .stage-shell .stage-dock .now-playing p,
+  .stage-shell .stage-dock .now-head strong { color: #fff; text-shadow: 0 1px 4px #000, 0 2px 10px #000; }
+  .stage-shell .transport-row { justify-content: center; }
 }

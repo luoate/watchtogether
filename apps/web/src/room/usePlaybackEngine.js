@@ -18,6 +18,7 @@ export function usePlaybackEngine({ videoRef }) {
 
   const correctionRef = useRef({});
   const followPendingRef = useRef(false);
+  const remoteSeekRef = useRef(null);
 
   const mediaProgressRef = useRef({ position: 0, at: 0 });
   const debugStatsRef = useRef(null);
@@ -73,9 +74,8 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
   // Callers that pass no room position (applyPlayback ticks) can't measure
   // drift; they must keep the last measured value instead of wiping it.
   const hasDrift = Boolean(playbackRef.current && serverNow && roomPositionMs);
-  const drift = hasDrift
-    ? roomPositionMs(playbackRef.current, serverNow) / 1000 - video.currentTime
-    : null;
+  const target = hasDrift ? roomPositionMs(playbackRef.current, serverNow()) / 1000 : null;
+  const drift = hasDrift ? target - video.currentTime : null;
   // Drift is consumed by localPlaybackState (|drift| > 2.5 means "catching"), so
   // it must be refreshed even when the debug panel is closed. Only re-render
   // when the boolean that state reads flips; a watching debugger gets the live
@@ -94,7 +94,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
   if (debugWatching && hasDrift) {
     debugStatsRef.current.set({
       drift,
-      target: roomPositionMs(playbackRef.current, serverNow) / 1000,
+      target,
       current: video.currentTime,
       buffered: bufferedAhead(video),
       readyState: video.readyState,
@@ -171,6 +171,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
       localPlaybackEnabledRef, soloRoomRef, replayingRef, roomClosedRef, socketRef } = {}
   ) {
     if (replayingRef.current || !localPlaybackEnabledRef.current) return false;
+    if (force) remoteSeekRef.current = next;
     if (soloRoomRef.current) {
       const video = videoRef.current;
       if (!video || !next || video.dataset.itemId !== next.itemId) return false;
@@ -205,9 +206,10 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
       duration: video.duration,
       ready: video.readyState >= (next.paused ? 1 : 3),
       blocked: seekingRef.current || video.seeking || bufferingRef.current,
+      supportsRateNudge: !video.isYouTubeShim,
       clockFresh: fresh,
       sampled,
-      force: force || followPendingRef.current,
+      force: remoteSeekRef.current === next || followPendingRef.current,
       ended: video.ended,
       graceUntil: startGraceUntilRef.current,
       pauseAlign,
@@ -215,7 +217,10 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
     correctionRef.current = decision.state;
     try {
       video.playbackRate = decision.rate;
-      if (decision.action === 'seek') video.currentTime = decision.target;
+      if (decision.action === 'seek') {
+        video.currentTime = decision.target;
+        remoteSeekRef.current = null;
+      }
       if (decision.action === 'seek' || Math.abs(decision.delta) <= NOOP_DRIFT_MS / 1000) {
         followPendingRef.current = false;
       }

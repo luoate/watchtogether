@@ -54,7 +54,7 @@ export function useQueueActions({
     if (!item) return;
     const admission = queueAdmission(queueRef.current, item.id, maxQueueItems);
     if (admission !== 'ready') {
-      setStatus(admission === 'duplicate' ? '这个收藏已在队列中' : '队列已满，请先清理不需要的条目');
+      setStatus(admission === 'duplicate' ? '这条视频已在队列中' : '队列已满，请先清理不需要的条目');
       return;
     }
     const result = await sendEvent({ type: MSG.QUEUE_ADD, items: [item] });
@@ -122,6 +122,7 @@ export function useQueueActions({
   }
 
   function queueNext(auto = false) {
+    if (!socketRef.current?.connected) { setStatus('正在重连，恢复后可以切片'); return; }
     const items = queueRef.current;
     const index = queueCursorRef.current;
     const current = items[index];
@@ -160,6 +161,7 @@ export function useQueueActions({
   }
 
   function queuePrev() {
+    if (!socketRef.current?.connected) { setStatus('正在重连，恢复后可以切片'); return; }
     const items = queueRef.current;
     const index = queueCursorRef.current;
     const current = items[index];
@@ -173,20 +175,22 @@ export function useQueueActions({
     // Waiting for the encrypted round trip makes a swipe look like it
     // overshot and snapped back. Move locally first, exactly like queueNext,
     // and let the echoed QUEUE_PREV be ignored.
-    showItem(items, index - 1, {
-      paused,
-      anchorServerMs: serverNow(),
-      updatedBy: clientIdRef.current,
-    });
-    sendEvent({
+    const intent = stampIntent({
       type: MSG.QUEUE_PREV,
       fromItemId: current.id,
       toItemId: target.id,
       paused,
     });
+    showItem(items, index - 1, {
+      paused,
+      anchorServerMs: serverNow(),
+      updatedBy: clientIdRef.current,
+    });
+    sendEvent(intent);
   }
 
   function queueJump(index) {
+    if (!socketRef.current?.connected) { setStatus('正在重连，恢复后可以切片'); return; }
     const items = queueRef.current;
     const target = items[index];
     if (!target) return;

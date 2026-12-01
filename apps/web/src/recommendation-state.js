@@ -246,8 +246,9 @@ export function recordRecommendationRejection(memory, item, now = Date.now()) {
   };
 }
 
-export function recommendationCooldownKeys(memory) {
-  return [...new Set([...cooldownKeys(memory?.exposure), ...cooldownKeys(memory?.rejected)])];
+export function recommendationCooldownKeys(memory, now = Date.now()) {
+  const active = cleanMemory(memory, now);
+  return [...new Set([...cooldownKeys(active.exposure), ...cooldownKeys(active.rejected)])];
 }
 
 export function recommendationCooldownBloom(memory) {

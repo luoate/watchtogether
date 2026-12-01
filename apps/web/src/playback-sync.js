@@ -27,7 +27,7 @@ export function clockIsFresh(sampleAt, now) {
 export function playbackCorrection(input, previous = {}) {
   const { playback, now, currentTime = 0, duration, ready = false,
     blocked = false, clockFresh = false, force = false, sampled = false,
-    ended = false, graceUntil = 0, pauseAlign = false } = input;
+    ended = false, graceUntil = 0, pauseAlign = false, supportsRateNudge = true } = input;
   const rate = playback?.rate || 1;
   const raw = roomPositionMs(playback, now) / 1000;
   const target = Math.max(0, Number.isFinite(duration) && duration > 0 ? Math.min(raw, Math.max(0, duration - 0.05)) : raw);
@@ -101,7 +101,11 @@ export function playbackCorrection(input, previous = {}) {
     const threshold = direction > 0 ? SEEK_FORWARD_MS : SEEK_BACKWARD_MS;
     // Forward drift is usually pacing; backward drift is usually a stale
     // target, so it must be confirmed by a second sample.
-    const sufficient = magnitudeMs >= EMERGENCY_SEEK_MS
+    // Iframe players with discrete rates cannot converge with a ±6% nudge.
+    // Wait for three consistent samples before jumping for moderate drift.
+    const discreteCorrection = !supportsRateNudge && magnitudeMs >= 2500
+      && state.sampleDirection === direction && state.samples >= 3;
+    const sufficient = discreteCorrection || magnitudeMs >= EMERGENCY_SEEK_MS
       || (magnitudeMs >= threshold && (direction > 0 || (state.samples || 0) >= 2));
     if (sufficient && !nearEnd && now - (state.lastSeekAt ?? -Infinity) >= SEEK_COOLDOWN_MS) {
       state.lastSeekAt = now;
@@ -112,7 +116,7 @@ export function playbackCorrection(input, previous = {}) {
     }
   }
 
-  if (state.nudging || (state.samples || 0) >= 2) {
+  if (supportsRateNudge && (state.nudging || (state.samples || 0) >= 2)) {
     state.nudging = true;
     return { ...result, action: 'rate', rate: rate * (1 + Math.max(-0.06, Math.min(0.06, delta * 0.06))) };
   }

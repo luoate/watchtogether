@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MSG, ROOM_CAPACITY, followKey, randomId } from '@wt/shared';
-import { usePrefetch, useWarmAhead } from './usePrefetch.js';
+import { usePrefetch } from './usePrefetch.js';
 import { useSeek, createSeekRefs } from './useSeek.js';
 import StageHud from '../stage/StageHud.jsx';
 import { useQueue } from './useQueue.js';
@@ -16,12 +16,14 @@ import { useRoomCollections } from './useRoomCollections.js';
 import { useRoomPlatform } from './useRoomPlatform.js';
 import { useQueueActions } from './useQueueActions.js';
 import { usePlayerControls } from './usePlayerControls.js';
+import { useFeedPanel } from '../stage/useFeedPanel.js';
 import { useStageMode } from './useStageMode.js';
 import { createValueStore } from './position-store.js';
 import { createEnvelopeLog } from './envelope-log.js';
 import { useEvent } from './useEvent.js';
 import { dispatchRoomEvent } from './handlers.js';
 import { createYouTubeShim, isYouTubeItem } from './media-shim.js';
+import { RoomDialog } from '../RoomDialog.jsx';
 import Player from './components/Player.jsx';
 import MobileTabs from './components/MobileTabs.jsx';
 import QueuePanel, { TopicStrip } from './components/QueuePanel.jsx';
@@ -39,7 +41,7 @@ import { autoFeedKey, trimPlayed } from '../queue.js';
 import { loadUserSeen } from '../seen.js';
 import { roomPositionMs } from '../playback-clock.js';
 import { clockIsFresh, START_GRACE_MS } from '../playback-sync.js';
-import { createIntentClock, createRoomState, acceptIntent, eventFields } from '../room-sync.js';
+import { createIntentClock, createRoomState, acceptIntent, eligiblePeers, eventFields } from '../room-sync.js';
 import {
   peerWatchInfo,
   localPlaybackLabel,
@@ -65,9 +67,11 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const [theme, toggleTheme] = useTheme();
   const { statusMessage: toastMessage, setStatus } = useStatus();
 
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
   const [chat, setChat] = useState([]);
-  const [chatInput, setChatInput] = useState('');
-  const [chatFailed, setChatFailed] = useState('');
   const [moreOpen, setMoreOpen] = useState(false);
   const [stageMenuOpen, setStageMenuOpen] = useState(false);
   const [sideTab, setSideTab] = useState('discover');
@@ -154,7 +158,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     manageName, setManageName, manageBusy, manageError,
     confirmDestroy, setConfirmDestroy,
     isPublicRoom, isSoloRoom, soloRoomRef,
-    useManualKey, renameRoom, destroyRoom, copyInvite,
+    useManualKey, renameRoom, destroyRoom, markShared, enableSharing,
   } = useRoomBootstrap({
     roomId,
     account,
@@ -229,7 +233,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   });
 
   const {
-    recommendation, recommendPendingRef, recommendAttemptsRef, autoRefillSupportedRef,
+    recommendation, recommendPendingRef, recommendAttemptsRef,
     exploreNextBusy, requestRecommendation, requestExploreNext, requestInitialQueue,
     handleRecommendRequestEvent, handleRecommendItemsEvent, handleRecommendActionEvent,
     handleRecommendSettingsEvent, handleAgentSettingsEvent,
@@ -239,7 +243,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     sendEvent: (event, validate) => roomLifecycleRef.current.sendEvent(event, validate),
     stampIntent: (event) => roomLifecycleRef.current.stampIntent(event),
     setStatus, serverNow, queueRef, queueCursorRef, currentItemRef,
-    showItem, commitQueue, isSoloRoom, replayingRef,
+    showItem, commitQueue, isSoloRoom, favorites, replayingRef,
     agentConnectedRef, searchPendingRef,
     canRequestDiscovery, topicsRef, seenRequestFields, setRequestFeedback,
     platformRef,
@@ -275,11 +279,11 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     theater, setTheater, nativeVideoFullscreenOnly,
     preferredVariantIndex, resumeFromGesture, followRoom,
     togglePlay, handleMediaPause, handleMediaPlay, toggleMute,
-    changeVolume, seekBy, chooseQuality, chooseLocalRate,
+    changeVolume, seekBy, seekTo, currentPosition, chooseQuality, chooseLocalRate,
     toggleFullscreen, toggleNativeVideoFullscreen,
     onLoadedMetadata, onVideoError, retryVideo, changeHostPlayback,
   } = usePlayerControls({
-    role, isSoloRoom, soloRoomRef, joined, currentItem, currentItemRef,
+    role, isSoloRoom, soloRoomRef, socketRef, joined, currentItem, currentItemRef,
     videoRef, playerRef, playback, playbackRef, seekingRef, bufferingRef,
     followPendingRef, soundEnabledRef, hookUserMutedRef,
     selfPauseAtRef, selfPlayAtRef, agentConnectedRef,
@@ -384,14 +388,14 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
       MSG, dedupeKey,
       clientIdRef, seenRef, replayingRef,
       intentClockRef, roomSyncRef, currentItemRef, seekingRef, playbackRef,
-      localAnchorRef, videoRef, roomPositionMs, serverNow, applyPlayback,
+      localAnchorRef, videoRef, serverNow, applyPlayback,
       queueRef, queueCursorRef, autoFeedSuppressedItemRef,
       showItem: (items, index, opts) => showItem(items, index, opts),
       commitQueue: (items) => hookCommitQueue(items),
       setQueueCursor: (v) => setQueueCursor(v),
-      setPlayback, setChat, setStatus,
+      setPlayback, setChat, setStatus, senderName,
       setRequestFeedback, setPositionMs, setDuration,
-      clearSearchPending, discoveryRequestsRef, ignoredDiscoveryRef,
+      clearSearchPending, setSearchResults, discoveryRequestsRef, ignoredDiscoveryRef,
       searchRequestIdRef,
       handleRecommendRequestEvent, handleRecommendItemsEvent,
       handleRecommendActionEvent, handleRecommendSettingsEvent,
@@ -407,7 +411,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const roomLifecycle = useRoomLifecycle({
-    name, roomId, account, roleRef,
+    name, roomId, account, roleRef, markShared,
     keyReady, roomKey, joined, roomClosed,
     cipherRef, socketRef, joinedRef, roomClosedRef, clientIdRef, sessionIdRef,
     clockSampleAtRef, clockSamplesRef, clockPingRef, clockRttRef, replayingRef,
@@ -460,9 +464,24 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     defaultPlatform: platformRef.current,
   });
 
-  const ytMountRef = useRef(null);
+  const [ytHost, setYtHost] = useState(null);
   const ytShimRef = useRef(null);
-  const [ytError, setYtError] = useState('');
+
+  const handleMediaEnded = useEvent((video) => {
+    if (!video || video !== videoRef.current || !localPlaybackEnabledRef.current || seekingRef.current) return;
+    if (playbackRef.current?.paused !== false || video.dataset.itemId !== currentItemRef.current?.id) return;
+    const eligible = socketRef.current?.signalSupported
+      ? eligiblePeers(participantsRef.current, peerStatusRef.current, serverNow()) : null;
+    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+    if (eligible?.length && eligible[0] !== self) return;
+    if (queueCursorRef.current + 1 < queueRef.current.length) {
+      queueNext(true);
+      return;
+    }
+    const end = Number.isFinite(video.duration) ? video.duration : video.currentTime;
+    broadcastPlayback({ paused: true, positionMs: Math.round(end * 1000) });
+    setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
+  });
 
   // Keep videoRef.current pointing at the real <video> element whenever a
   // YouTube shim is not active. Without this callback, Player binding
@@ -482,38 +501,30 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const ytActive = isYouTubeItem(currentItem);
   const ytItemId = ytActive ? String(currentItem?.id || '') : '';
   useEffect(() => {
-    if (!ytItemId || !localPlaybackEnabled) {
-      // Back to the real element; destroy any leftover shim.
-      if (ytShimRef.current) {
-        if (videoRef.current === ytShimRef.current) videoRef.current = videoElementRef.current;
-        ytShimRef.current.destroy();
-        ytShimRef.current = null;
-      }
-      setYtError('');
-      return undefined;
-    }
-    if (ytShimRef.current && videoRef.current === ytShimRef.current
-      && ytShimRef.current.dataset.itemId === ytItemId) return undefined;
-    if (ytShimRef.current) ytShimRef.current.destroy();
+    if (!ytHost || !ytItemId || !localPlaybackEnabled) return undefined;
     const shim = createYouTubeShim({
       host: 'https://www.youtube-nocookie.com',
       itemId: ytItemId,
+      hostEl: ytHost,
+      onAutoplayBlocked: () => {
+        if (ytShimRef.current === shim && playbackRef.current?.paused === false) {
+          setAutoplayBlocked(true);
+          setSoundPrompt(false);
+        }
+      },
       onReady: () => {
         if (ytShimRef.current !== shim) return;
-        setYtError('');
         setMediaError('');
         setLoading(false);
         bufferingRef.current = false;
         setBuffering(false);
-        const d = Number(shim.duration);
-        if (Number.isFinite(d) && d > 0) setDuration(d);
-        applyPlayback(playbackRef.current);
+        playerApiRef.current.onLoadedMetadata({ currentTarget: shim });
       },
       onStateChange: (flags) => {
         if (ytShimRef.current !== shim) return;
         if (flags.playing) {
+          setAutoplayBlocked(false);
           startGraceUntilRef.current = Math.max(startGraceUntilRef.current, serverNow() + START_GRACE_MS);
-          setYtError('');
           setMediaError('');
           setLoading(false);
           bufferingRef.current = false;
@@ -546,80 +557,59 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         const msg = code === 'api_load_failed'
           ? reasons.api_load_failed
           : `${reasons[code] || `播放器错误 ${code}`}（YouTube ${code}）`;
-        setYtError(msg);
         setMediaError(msg);
       },
     });
     ytShimRef.current = shim;
     videoRef.current = shim;
-    setYtError('');
-    // Mounting needs the host div, which Player renders one commit later.
-    const timer = setInterval(() => {
-      if (ytMountRef.current?.isConnected) {
-        clearInterval(timer);
-        shim.mount({ hostEl: ytMountRef.current.querySelector('.yt-frame-mount') || ytMountRef.current });
-      }
-    }, 50);
-    setTimeout(() => clearInterval(timer), 10000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ytItemId, localPlaybackEnabled]);
-
-  // Bridge the YouTube shim's synthetic events into the room's media-event
-  // handlers, which otherwise bind to the real <video> element in Player.jsx.
-  useEffect(() => {
-    if (!ytItemId || !localPlaybackEnabled) return undefined;
-    const shim = ytShimRef.current;
-    let raf = 0;
     const onTimeUpdate = () => {
-      const video = videoRef.current;
-      if (!video) return;
-      notePlaybackProgress(video);
-      const d = Number(video.duration);
-      if (Number.isFinite(d) && d > 0) setDuration((prev) => (prev > 0 ? prev : d));
-      const ms = video.currentTime * 1000;
-      setPositionMs(Math.floor(ms / 1000) * 1000 === ms ? ms : Math.round(ms));
+      if (videoRef.current !== shim || seekingRef.current) return;
+      playerApiRef.current.notePlaybackProgress(shim);
+      setPositionMs(Math.round(shim.currentTime * 1000));
     };
-    // The shim has no native timeupdate cadence guarantees beyond its 250ms
-    // poll; a rAF-throttled mirror keeps the progress bar as smooth as X's.
-    const mirror = () => {
-      raf = requestAnimationFrame(mirror);
-      onTimeUpdate();
-    };
-    raf = requestAnimationFrame(mirror);
-    const onEnded = () => {
-      // Mirror Player.jsx's onEnded: advance the room when the video finishes.
-      const video = videoRef.current;
-      if (!video || seekingRef.current) return;
-      const current = playbackRef.current;
-      if (!current || current.paused) return;
-      queueNext(true);
-    };
-    const onPlay = () => {
-      setMediaError('');
-      setLoading(false);
-    };
-    shim?.addEventListener('ended', onEnded);
-    shim?.addEventListener('play', onPlay);
+    shim.addEventListener('timeupdate', onTimeUpdate);
+    shim.addEventListener('ended', () => handleMediaEnded(shim));
+    shim.mount();
     return () => {
-      cancelAnimationFrame(raf);
-      shim?.removeEventListener('ended', onEnded);
-      shim?.removeEventListener('play', onPlay);
+      ytShimRef.current = null;
+      if (videoRef.current === shim) videoRef.current = videoElementRef.current;
+      shim.destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ytItemId, localPlaybackEnabled]);
+  }, [ytHost, ytItemId, localPlaybackEnabled, handleMediaEnded]);
 
+  const seekOriginRef = useRef(null);
   function beginSeek() {
+    if (seekingRef.current || !socketRef.current?.connected) return;
+    seekOriginRef.current = { itemId: currentItemRef.current?.id, position: currentPosition() };
     hookBeginSeek();
     seekingRef.current = true;
   }
   function onSeek(event) {
-    const before = seekingRef.current;
+    if (!socketRef.current?.connected) return;
+    seekingRef.current = true;
     hookOnSeek(event);
-    if (!before) seekingRef.current = true;
+    setPositionMs(seekRefs.seekValueRef.current * 1000);
+  }
+  function cancelSeek() {
+    if (!seekingRef.current) return;
+    clearSeekTimers();
+    seekingRef.current = false;
+    seekRefs.pointerActiveRef.current = false;
+    seekRefs.seekLiveRef.current.value = null;
+    const origin = seekOriginRef.current;
+    seekOriginRef.current = null;
+    const video = videoRef.current;
+    if (soloRoomRef.current && origin && video?.dataset.itemId === origin.itemId) {
+      try { video.currentTime = origin.position; } catch { /* Media changed during the drag. */ }
+      setPositionMs(origin.position * 1000);
+    }
+    applyPlayback(playbackRef.current, { force: true });
   }
   function endSeek(value) {
     if (!seekingRef.current) return;
+    if (!socketRef.current?.connected) { cancelSeek(); return; }
+    seekOriginRef.current = null;
     hookEndSeek({ value });
     seekingRef.current = false;
     correctionRef.current = { lastSeekAt: serverNow() };
@@ -627,9 +617,10 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const {
-    beginSeek: hookBeginSeek, onSeek: hookOnSeek, applySeekValue: hookApplySeekValue,
-    endSeek: hookEndSeek, commitSeekDebounced, seekInputRef,
-  } = useSeek({ videoRef, seekRef: seekRefs, onCommit: () => endSeek() });
+    beginSeek: hookBeginSeek, onSeek: hookOnSeek,
+    endSeek: hookEndSeek, clearSeekTimers, commitSeekDebounced, seekInputRef,
+  } = useSeek({ videoRef, seekRef: seekRefs, onCommit: () => endSeek(), onCancel: cancelSeek });
+  useEffect(() => { cancelSeek(); }, [roomState, currentItem?.id]);
 
   const {
     stage, accent, stageFill, stageImmersive,
@@ -641,29 +632,20 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     roomId, initialShell: shell, currentItem, queue, queueCursor,
     isSoloRoom, localRate, videoRef, mediaSample, controlsAwake,
     wakeControls, sleepControls, toggleControls, togglePlay,
-    queuePrev, queueNext, beginSeek, endSeek, hookApplySeekValue, seekingRef,
+    queuePrev, queueNext, roomState,
+    findNext: () => { setSideTab('discover'); setDrawerOpen(true); },
     drawerOpen, moreOpen, stageMenuOpen, membersOpen, bulkOpen, confirmation,
-    queueManaging, autoplayBlocked, mediaError, setMoreOpen,
+    autoRefill: recommendation.autoRefill, queueManaging, autoplayBlocked, mediaError, setMoreOpen,
     agentConnectedRef, recommendPendingRef, searchPendingRef,
     defaultRecommendMode: recommendation.settings.defaultRecommendMode,
     requestRecommendation, setStatus,
   });
 
-  function sendChat(event, retryText) {
-    if (event) event.preventDefault();
-    const text = (retryText ?? chatInput).trim();
-    if (!text) return;
-    const retrying = typeof retryText === 'string';
-    sendEvent({ type: MSG.CHAT, text: text.slice(0, 500) }).then((outcome) => {
-      if (outcome.ok) {
-        setChatFailed('');
-        return;
-      }
-      setChatFailed(outcome.retryable === false ? '' : text);
-      setStatus(outcome.message);
-    });
-    if (!retrying) setChatInput('');
-  }
+  useFeedPanel(stage && stageNarrow && (queueSheetOpen || drawerOpen), () => {
+    setDrawerOpen(false);
+    setQueueSheetOpen(false);
+    setStagePanelsOpen(false);
+  });
 
   // Room-level lifecycle & UI housekeeping effects.
   useEffect(() => { roleRef.current = role; }, [role]);
@@ -679,7 +661,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   useEffect(() => {
     const list = chatListRef.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, [chat.length]);
+  }, [chat, sideTab, drawerOpen]);
 
   useEffect(() => {
     if (!membersOpen) return undefined;
@@ -728,8 +710,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }, [bulkOpen, drawerOpen]);
 
   useEffect(() => {
-    if (!joined || roomClosed || !agentConnected || playback?.paused !== false
-      || !autoRefillSupportedRef.current
+    if (!isSoloRoom || !recommendation.autoRefill || !joined || roomClosed || !agentConnected || playback?.paused !== false
       || recommendPendingRef.current || searchPendingRef.current
       || !socketRef.current?.connected) return;
     if (autoFeedSuppressedItemRef.current === currentItemRef.current?.id) return;
@@ -741,21 +722,21 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     if (!key || attempts.has(key)) return;
     attempts.add(key);
     if (attempts.size > 100) attempts.delete(attempts.values().next().value);
-    void requestRecommendation({ origin: 'auto', mode: 'mixed' });
+    void requestRecommendation({ origin: 'auto', mode: recommendation.settings.defaultRecommendMode });
   }, [
-    joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor,
-    participants, searchBusy, recommendation.autoRefill,
+    isSoloRoom, joined, roomClosed, agentConnected, playback?.paused, queue, queueCursor,
+    participants, searchBusy, recommendation.autoRefill, recommendation.settings.defaultRecommendMode,
     recommendation.settings.autoQueueThreshold, recommendation.settings.maxQueueItems,
   ]);
 
   useEffect(() => {
-    if (!joined || !agentConnected || libraryState !== 'ready'
+    if (!isSoloRoom || !joined || !agentConnected || libraryState !== 'ready'
       || roomInfo?.ownerUserId !== user.id || !topics.length
       || initialQueueRoomRef.current === roomId) return;
     if (queueRef.current.length || currentItemRef.current) return;
     initialQueueRoomRef.current = roomId;
     void requestInitialQueue();
-  }, [joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics]);
+  }, [isSoloRoom, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics]);
 
   // Socket.IO reconnects transient failures itself. Nudge it on browser wake
   // and network restoration in case a suspended tab missed its reconnect timer.
@@ -801,19 +782,14 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
   useRoomKeyboard({ playerRef, playerApiRef, setTheater });
 
-  const { prefetchRef, prefetchUrl } = usePrefetch({
+  const { prefetchRef, prefetchUrl, warmRef, warmUrl } = usePrefetch({
     nextItem, qualityPref, joined,
+    aheadItem: stage && queueCursor >= 0 ? (queue[queueCursor + 2] || null) : null,
+    mainRef: videoRef,
     localEnabled: localPlaybackEnabled,
     isSoloRoom,
     targetSeconds: recommendation.settings.prefetchTargetSeconds,
     minStartSeconds: stage ? 0.8 : recommendation.settings.prefetchMinStartSeconds,
-  });
-
-  const { warmRef, warmUrl } = useWarmAhead({
-    aheadItem: stage && queueCursor >= 0 ? (queue[queueCursor + 2] || null) : null,
-    qualityPref, joined,
-    localEnabled: localPlaybackEnabled,
-    stage,
   });
 
   // Stable identities for the memoized side panels.
@@ -847,7 +823,17 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const onRefreshFollowAuthor = useEvent((handle) => followsFeed.refreshAuthor(handle));
   const onQueueFollowItems = useEvent((items) => followsFeed.queueItems(items));
   const onConnectFollowExtension = useEvent((raw) => followsFeed.connectExtension(raw));
-  const onSendChat = useEvent((event, retryText) => sendChat(event, retryText));
+  const onSendChat = useEvent((message) => sendEvent({ type: MSG.CHAT, ...message }));
+  const onCaptureMarker = useEvent(() => {
+    const itemId = currentItemRef.current?.id;
+    if (!itemId || playbackRef.current?.itemId !== itemId) return null;
+    return { itemId, positionMs: Math.max(0, Math.round(currentPosition() * 1000)) };
+  });
+  const onJumpToMarker = useEvent((marker) => {
+    if (marker.itemId === currentItemRef.current?.id && socketRef.current?.connected && roomState === 'connected') {
+      seekTo(marker.positionMs / 1000);
+    }
+  });
   const senderName = useEvent((senderId) => {
     if (senderId === 'agent') return '电脑端';
     return participants.find((participant) => participant.clientId === senderId)?.name
@@ -855,8 +841,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   });
   const search = useMemo(() => ({
     searchQuery, setSearchQuery, searchBusy,
-    requestSearch: requestSearchStable,
-  }), [searchQuery, searchBusy, requestSearchStable]);
+    requestSearch: requestSearchStable, results: searchResults, enqueue: onQueueFavorite, openLinks: () => setBulkOpen(true),
+  }), [searchQuery, searchBusy, requestSearchStable, searchResults, onQueueFavorite]);
 
   if (!roomKey || roomClosed || !joined) {
     return (
@@ -931,19 +917,37 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     toggleStageImmersive, switchShell,
     stageWasGestureFlip: stageGesture.wasGestureFlip,
     stageConsumeGestureFlip: stageGesture.consumeGestureFlip,
-    toggleStageFill, queueNext, queuePrev, broadcastPlayback, sendEvent, setStatus,
+    toggleStageFill, openChat: () => { setQueueSheetOpen(false); if (stageImmersive) setStagePanelsOpen(true); setSideTab('chat'); setDrawerOpen(true); }, queueNext, queuePrev, broadcastPlayback, sendEvent, setStatus,
     retryVideo, changeHostPlayback, resumeFromGesture, togglePlay, toggleMute,
-    handleMediaPause, handleMediaPlay, changeVolume, toggleFullscreen,
+    handleMediaPause, handleMediaPlay, handleMediaEnded, changeVolume, toggleFullscreen,
     toggleNativeVideoFullscreen, followRoom, favoriteCurrentItem, toggleFollowAuthor,
     requestExploreNext, seekBy, chooseQuality, chooseLocalRate,
-    beginSeek, endSeek, onSeek, commitSeekDebounced, wakeControls,
+    beginSeek, endSeek, cancelSeek, onSeek, commitSeekDebounced, wakeControls,
   };
+
+  const inviteUrl = `${location.origin}/s/${roomId}${isPublicRoom ? '' : '#k=' + encodeURIComponent(roomKey)}`;
+  async function openInvite() {
+    if (inviteBusy) return;
+    setInviteOpen(true);
+    setInviteError('');
+    if (!isSoloRoom) return;
+    setInviteBusy(true);
+    try {
+      // Capture the actual frame before leaving local-only speed control.
+      const outcome = await broadcastPlayback({ rate: 1, positionMs: Math.round(currentPosition() * 1000) });
+      if (outcome && !outcome.ok) throw new Error(outcome.message);
+      await enableSharing();
+    } catch (err) {
+      setInviteError(err.message);
+    } finally { setInviteBusy(false); }
+  }
 
   const queuePanelNode = (
     <QueuePanel
       queue={queue}
       queueCursor={queueCursor}
       isSoloRoom={isSoloRoom}
+      feed={stage} connected={roomState === 'connected'}
       managing={queueManaging}
       sheetOpen={stage && stageNarrow ? queueSheetOpen : false}
       favoriteIds={favoriteIds}
@@ -966,6 +970,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
       searchBusy={searchBusy}
       onSearchTopic={(topic) => {
         setQueueSheetOpen(false);
+        setSideTab('discover');
+        setDrawerOpen(true);
         onSearchTopic(topic);
       }}
     />
@@ -981,6 +987,28 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     >
       {stage ? <div className="stage-ambient" aria-hidden="true" /> : null}
 
+      {inviteOpen && (
+        <RoomDialog title="邀请一起看" onClose={() => setInviteOpen(false)}>
+          <h2>邀请一起看</h2>
+          {inviteBusy ? <p role="status">正在开启多人观看…</p> : isSoloRoom ? (
+            <><p role="alert">{inviteError}</p><button className="btn secondary" onClick={openInvite}>重试</button></>
+          ) : (
+            <>
+              <p>朋友登录后打开链接，就能加入当前队列并同步播放。</p>
+              <input className="input" aria-label="邀请链接" readOnly value={inviteUrl} onFocus={e => e.target.select()} />
+              {inviteError && <p role="status">{inviteError}</p>}
+              <button className="btn primary" onClick={async () => {
+                try { await navigator.clipboard.writeText(inviteUrl); setInviteError('邀请链接已复制'); }
+                catch { setInviteError('请选中上方链接并复制'); }
+              }}>复制链接</button>
+              {navigator.share && <button className="btn secondary" onClick={() => navigator.share({ title: '一起看', url: inviteUrl }).catch(e => {
+                if (e.name !== 'AbortError') setInviteError('请复制上方链接');
+              })}>分享</button>}
+            </>
+          )}
+          <button className="text-button" onClick={() => setInviteOpen(false)}>关闭</button>
+        </RoomDialog>
+      )}
       <RoomTopbar
         roomId={roomId}
         roomInfo={roomInfo}
@@ -1006,7 +1034,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         joinConnecting={joinConnecting}
         onRetryConnection={retryRoomConnection}
         agentConnected={agentConnected}
-        onCopyInvite={copyInvite}
+        onCopyInvite={openInvite}
+        onPlaybackOptions={currentItem ? () => setMoreOpen(true) : null}
         stageMenuRef={stageMenuRef}
         stageMenuOpen={stageMenuOpen}
         onToggleStageMenu={() => setStageMenuOpen((open) => !open)}
@@ -1041,14 +1070,6 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 currentItemRef={currentItemRef}
                 playbackRef={playbackRef}
                 seekingRef={seekingRef}
-                localPlaybackEnabledRef={localPlaybackEnabledRef}
-                socketRef={socketRef}
-                participantsRef={participantsRef}
-                peerStatusRef={peerStatusRef}
-                clientIdRef={clientIdRef}
-                sessionIdRef={sessionIdRef}
-                queueRef={queueRef}
-                queueCursorRef={queueCursorRef}
                 bufferingRef={bufferingRef}
                 startGraceUntilRef={startGraceUntilRef}
                 positionStore={positionStoreRef.current}
@@ -1064,8 +1085,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
                 isYouTube={ytActive}
-                onHostRef={(el) => { if (el) ytMountRef.current = el.parentElement; }}
-                ytError={ytError}
+                onHostRef={setYtHost}
                 generation={roomSyncRef.current.generation}
                 preloadAuto={isSoloRoom || waitRef.current?.generation === roomSyncRef.current.generation}
                 playbackPaused={playback?.paused !== false}
@@ -1105,23 +1125,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
               />
 
               <div className="stage-dock">
-                {stageQueueBar ? (
-                  <button
-                    type="button"
-                    className="stage-queue-pill"
-                    onClick={() => setQueueSheetOpen(true)}
-                    aria-expanded={queueSheetOpen}
-                    title="展开队列"
-                  >
-                    <Icon name="film" size={15} />
-                    <span className="stage-queue-pill-label">{queueManaging ? '正在管理队列' : '队列'}</span>
-                    <span className="stage-queue-pill-count mono">
-                      {queue.length ? `${queueCursor + 1}/${queue.length}` : '0/0'}
-                    </span>
-                    <Icon name="chevron-up" size={15} />
-                  </button>
-                ) : queuePanelNode}
-
+                {stageQueueBar ? null : queuePanelNode}
                 {stageQueueBar ? null : topicStripNode}
 
                 {prefetchUrl ? (
@@ -1191,7 +1195,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 {role === 'host'
                   ? '还没有视频，粘贴一条 X 链接就能开始。'
                   : agentConnected
-                    ? '等待电脑端载入视频。'
+                    ? '找一条视频，开始观看。'
                     : '解析端离线，暂时不能载入新视频；队列里的视频仍可播放。'}
               </p>
               {role === 'host' ? (
@@ -1203,7 +1207,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                   打开解析台
                 </button>
               ) : (
-                <a className="btn secondary" href="/">查看我的房间</a>
+                <button className="btn primary" onClick={() => openSideTab('discover')}>找第一条视频</button>
               )}
               <button type="button" className="text-button" onClick={switchShell}>
                 {stage ? '切换到经典界面' : '切换到手机剧场'}
@@ -1287,10 +1291,10 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
           onConfirmDestroy={setConfirmDestroy}
           onDestroyRoom={destroyRoom}
           chat={chat}
-          chatInput={chatInput}
-          onChatInput={setChatInput}
           onSendChat={onSendChat}
-          chatFailed={chatFailed}
+          onCaptureMarker={onCaptureMarker}
+          onJumpToMarker={onJumpToMarker}
+          chatConnected={roomState === 'connected'}
           ownClientId={clientIdRef.current}
           chatListRef={chatListRef}
           senderName={senderName}
@@ -1311,7 +1315,16 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         topicStripNode={topicStripNode}
       />
 
-      {!isFullscreen && !theater ? (
+      {!isFullscreen && !theater && stageQueueBar ? (
+        <nav className="mobile-tabbar feed-nav" aria-label="放映室操作">
+          <button className="mobile-tab" onClick={() => { setQueueSheetOpen(false); openSideTab('discover'); }}><Icon name="search" size={18} />找片</button>
+          <button className="mobile-tab" aria-expanded={queueSheetOpen} onClick={() => { setDrawerOpen(false); setQueueSheetOpen(v => !v); }}><Icon name="film" size={18} />待播 {Math.max(0, queue.length - queueCursor - 1)}</button>
+          <button className="mobile-tab" disabled={roomState !== 'connected' || queueCursor < 0} onClick={() => {
+            if (nextItem) queueNext();
+            else { setQueueSheetOpen(false); setSideTab('discover'); setDrawerOpen(true); }
+          }}><Icon name="chevron-up" size={18} />{nextItem ? '下一条' : '找下一条'}</button>
+        </nav>
+      ) : !isFullscreen && !theater ? (
         <MobileTabs
           active={sideTab}
           open={drawerOpen}

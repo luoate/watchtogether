@@ -1,4 +1,4 @@
-// Stage gestures: vertical swipe flips the queue, horizontal drag scrubs.
+// Stage gestures: vertical swipes select adjacent items. The slider owns seeking.
 //
 // Pointer moves are written straight to the card's transform — no state per
 // frame — so a drag never re-renders the room. Only pointer-up hands control
@@ -23,7 +23,7 @@ const LONG_PRESS_MS = 380;
 const IGNORE = 'button, a, input, textarea, select, label, [role="button"], [role="menu"], [role="dialog"], .transport, .side, .queue-block, .stage-dock, .media-error';
 
 export function useStageGesture({
-  enabled,
+  enabled, itemId, prevId, nextId,
   videoRef,
   trackRef,
   canPrev,
@@ -32,9 +32,6 @@ export function useStageGesture({
   baseRate = 1,
   onPrev,
   onNext,
-  onScrubStart,
-  onScrubMove,
-  onScrubEnd,
   onHoldRateStart,
   onHoldRateEnd,
   onBlocked,
@@ -44,7 +41,7 @@ export function useStageGesture({
   // per gesture, so they read the latest values through this bag.
   const latestRef = useRef({});
   latestRef.current = {
-    enabled,
+    enabled, itemId, prevId, nextId,
     videoRef,
     trackRef,
     canPrev,
@@ -53,9 +50,6 @@ export function useStageGesture({
     baseRate,
     onPrev,
     onNext,
-    onScrubStart,
-    onScrubMove,
-    onScrubEnd,
     onHoldRateStart,
     onHoldRateEnd,
     onBlocked,
@@ -67,6 +61,7 @@ export function useStageGesture({
   const lastFlipAtRef = useRef(0);
   const lastFlipMetaRef = useRef(null);
   const cleanupRef = useRef(null);
+  const cancelRef = useRef(null);
 
   const detach = useCallback(() => {
     if (!cleanupRef.current) return;
@@ -74,7 +69,7 @@ export function useStageGesture({
     cleanupRef.current = null;
   }, []);
 
-  useEffect(() => detach, [detach]);
+  useEffect(() => () => { cancelRef.current?.(); }, [enabled, itemId, canHoldRate]);
 
   const onPointerDown = useCallback((event) => {
     const api = latestRef.current;
@@ -90,10 +85,6 @@ export function useStageGesture({
     const frame = event.currentTarget;
     if (!frame) return;
 
-    const validDuration = video && Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : 0;
-
     const gesture = {
       pointerId: event.pointerId,
       frame,
@@ -106,10 +97,7 @@ export function useStageGesture({
       dx: 0,
       dy: 0,
       offset: 0,
-      startTime: Number(video?.currentTime) || 0,
-      duration: validDuration,
       maxOffset: Math.min(frame.clientHeight * MAX_OFFSET_RATIO, MAX_OFFSET_PX),
-      scrubValue: null,
       savedRate: Number(video?.playbackRate) || 1,
       moved: false,
       holdTimer: null,
@@ -130,7 +118,8 @@ export function useStageGesture({
     if (api.canHoldRate && video && !video.paused && !video.ended) {
       gesture.holdTimer = window.setTimeout(() => {
         gesture.holdTimer = null;
-        if (gestureRef.current !== gesture || gesture.axis || gesture.moved) return;
+        if (gestureRef.current !== gesture || gesture.axis || gesture.moved || !latestRef.current.enabled
+          || latestRef.current.itemId !== api.itemId || !latestRef.current.canHoldRate) return;
         gesture.axis = 'hold-rate';
         gesture.savedRate = Number(video.playbackRate) || 1;
         try { video.playbackRate = 2; } catch { /* Ignore if not ready. */ }
@@ -166,10 +155,8 @@ export function useStageGesture({
         clearHoldTimer();
         gesture.moved = true;
         if (Math.abs(dx) > Math.abs(dy) * AXIS_RATIO) {
-          if (gesture.duration <= 0) return;
-          gesture.axis = 'scrub';
-          api.onScrubStart?.();
-          gesture.scrubValue = gesture.startTime;
+          gesture.axis = 'horizontal';
+          return;
         } else if (Math.abs(dy) > Math.abs(dx) * AXIS_RATIO) {
           gesture.axis = 'vertical';
         } else {
@@ -188,12 +175,6 @@ export function useStageGesture({
         gesture.target.style.transition = 'none';
         gesture.target.style.transform = `translate3d(0, ${gesture.offset}px, 0)`;
         moveEvent.preventDefault();
-      } else if (gesture.axis === 'scrub') {
-        const width = gesture.frame.clientWidth || 1;
-        const value = Math.max(0, Math.min(gesture.duration, gesture.startTime + (dx / width) * gesture.duration));
-        gesture.scrubValue = value;
-        api.onScrubMove?.(value);
-        moveEvent.preventDefault();
       }
     }
 
@@ -206,7 +187,7 @@ export function useStageGesture({
       if (gesture.axis === 'hold-rate') {
         const currentVideo = latestRef.current.videoRef.current;
         const restoreRate = latestRef.current.baseRate || gesture.savedRate || 1;
-        if (currentVideo) {
+        if (currentVideo === video && latestRef.current.itemId === api.itemId) {
           try { currentVideo.playbackRate = restoreRate; } catch { /* Ignore. */ }
         }
         suppressClickUntilRef.current = performance.now() + CLICK_SUPPRESS_MS;
@@ -214,11 +195,8 @@ export function useStageGesture({
         return;
       }
 
-      if (gesture.axis === 'scrub') {
-        resetTarget(gesture.target);
-        api.onScrubEnd?.(gesture.scrubValue ?? gesture.startTime);
-        return;
-      }
+      if (gesture.moved) suppressClickUntilRef.current = performance.now() + CLICK_SUPPRESS_MS;
+      if (!latestRef.current.enabled || latestRef.current.itemId !== api.itemId) cancelled = true;
 
       const now = performance.now();
       const canFlip = !cancelled
@@ -226,6 +204,8 @@ export function useStageGesture({
         && Math.abs(gesture.dy) >= SWIPE
         && now - lastFlipAtRef.current >= THROTTLE;
       const dir = gesture.dy < 0 ? 'next' : 'prev';
+      const targetKey = dir === 'next' ? 'nextId' : 'prevId';
+      if (latestRef.current[targetKey] !== api[targetKey]) { resetTarget(gesture.target); return; }
       const hasTarget = dir === 'next' ? api.canNext : api.canPrev;
 
       if (canFlip && hasTarget) {
@@ -235,8 +215,8 @@ export function useStageGesture({
         }
         lastFlipAtRef.current = now;
         lastFlipMetaRef.current = { dir, offset: gesture.offset, at: now };
-        if (dir === 'next') api.onNext?.();
-        else api.onPrev?.();
+        if (dir === 'next') latestRef.current.onNext?.();
+        else latestRef.current.onPrev?.();
         return;
       }
 
@@ -251,11 +231,16 @@ export function useStageGesture({
     function handleUp(upEvent) { finish(upEvent, false); }
     function handleCancel(cancelEvent) { finish(cancelEvent, true); }
 
+    const cancelOnBlur = () => finish({ pointerId: gesture.pointerId }, true);
+    cancelRef.current = cancelOnBlur;
+    window.addEventListener('blur', cancelOnBlur);
     window.addEventListener('pointermove', handleMove, { passive: false });
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleCancel);
     cleanupRef.current = () => {
+      cancelRef.current = null;
       clearHoldTimer();
+      window.removeEventListener('blur', cancelOnBlur);
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleCancel);

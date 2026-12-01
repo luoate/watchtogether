@@ -221,7 +221,7 @@ async function state(db, room, after = 0) {
     });
   }
   return {
-    roomId: room.id, participants: people, capacity: ROOM_CAPACITY,
+    roomId: room.id, mode: room.mode, participants: people, capacity: ROOM_CAPACITY,
     agentConnected: agents > 0, serverTime: Date.now(),
     envelopes: envelopes.results.map(e => ({ v: 1, roomId: room.id, ...e })),
     signalSupported: true,
@@ -466,7 +466,7 @@ export async function api(request, env, ctx) {
   if (path === '/api/rooms' && request.method === 'POST') {
     const user = await requireAccount(db, request);
     const input = await body(request);
-    const mode = input.mode === 'solo' ? 'solo' : (input.mode === 'public' || input.visibility === 'public') ? 'public' : 'shared';
+    const mode = (input.mode === 'public' || input.visibility === 'public') ? 'public' : input.mode === 'shared' ? 'shared' : 'solo';
     const visibility = mode === 'public' ? 'public' : 'private';
     const name = visibility === 'public' ? cleanRoomName(input.name) || '未命名放映室' : '';
     const ownerToken = random();
@@ -513,8 +513,13 @@ export async function api(request, env, ctx) {
         await run(db, 'DELETE FROM rooms WHERE id = ?', id);
         return json({ ok: true, roomId: id });
       }
+      const input = await body(request);
+      if (input.mode === 'shared' && room.visibility === 'private') {
+        await run(db, "UPDATE rooms SET mode = 'shared', last_active = ? WHERE id = ? AND mode = 'solo'", Date.now(), id);
+        return json({ roomId: id, mode: 'shared', visibility: 'private' });
+      }
       if (room.visibility !== 'public') fail('name_only_for_public');
-      const name = cleanRoomName((await body(request)).name);
+      const name = cleanRoomName(input.name);
       if (!name) fail('empty_name');
       await run(db, 'UPDATE rooms SET name = ?, last_active = ? WHERE id = ?', name, Date.now(), id);
       return json({ roomId: id, name, visibility: room.visibility });

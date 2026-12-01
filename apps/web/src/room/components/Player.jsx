@@ -5,7 +5,7 @@
 
 import { memo, useEffect, useRef, useSyncExternalStore } from 'react';
 import { START_GRACE_MS } from '../../playback-sync.js';
-import { eligiblePeers } from '../../room-sync.js';
+import { bufferedAhead } from '../../room-sync.js';
 import { Icon } from '../../icons.jsx';
 import { StageTrack } from '../../stage/StageTrack.jsx';
 import { formatTime } from '../../utils/time.js';
@@ -13,14 +13,12 @@ import { formatTime } from '../../utils/time.js';
 function Player({
   // Stable refs
   videoRef, onVideoRef, playerRef, seekInputRef, moreMenuRef, watchProgressRef,
-  currentItemRef, playbackRef, seekingRef, localPlaybackEnabledRef,
-  socketRef, participantsRef, peerStatusRef, clientIdRef, sessionIdRef,
-  queueRef, queueCursorRef, bufferingRef, startGraceUntilRef,
+  currentItemRef, playbackRef, seekingRef, bufferingRef, startGraceUntilRef,
   // Position store + stable action bag
   positionStore, api,
   // Item
   currentItem, variant, isSoloRoom, localPlaybackEnabled, generation, preloadAuto,
-  isYouTube, onHostRef, ytError,
+  isYouTube, onHostRef,
   // Stage rail
   stageMode, stageFill, stageImmersive, stageTrackRef, stagePrevItem, stageNextItem,
   // Playback state
@@ -45,21 +43,12 @@ function Player({
     const input = seekInputRef.current;
     if (!input || !video) return;
     const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : duration;
-    if (!dur || dur <= 0 || !video.buffered?.length) {
+    if (!dur || dur <= 0) {
       input.style.setProperty('--buffered', '0%');
       return;
     }
     const ct = video.currentTime || 0;
-    let end = 0;
-    for (let i = 0; i < video.buffered.length; i++) {
-      const start = video.buffered.start(i);
-      const rangeEnd = video.buffered.end(i);
-      if (ct >= start - 0.5 && ct <= rangeEnd) {
-        end = Math.max(end, rangeEnd);
-      } else if (rangeEnd > end) {
-        end = rangeEnd;
-      }
-    }
+    const end = ct + bufferedAhead(video, ct);
     const pct = Math.min(100, Math.max(0, (end / dur) * 100));
     input.style.setProperty('--buffered', `${pct}%`);
   }
@@ -102,12 +91,10 @@ function Player({
       <div
         key={generation}
         className={`yt-frame-host${(autoplayBlocked || mediaError) ? ' allow-native' : ''}`}
-        ref={(el) => onHostRef?.(el)}
       >
-        <div className="yt-frame-mount" />
+        <div className="yt-frame-mount" ref={onHostRef} />
         <div
           className="stage-yt-shield"
-          onPointerDown={stageMode ? (event) => api.current.stagePointerDown(event) : undefined}
           onClick={(event) => api.current.onVideoClick(event)}
         />
       </div>
@@ -194,33 +181,7 @@ function Player({
       onProgress={(event) => {
         updateBufferedBar(event.currentTarget);
       }}
-      onEnded={(event) => {
-        if (!localPlaybackEnabledRef.current) return;
-        if (seekingRef.current) return;
-        const video = event.currentTarget;
-        const current = playbackRef.current;
-        if (!current || current.paused || !video) return;
-        if (video.dataset.itemId !== currentItemRef.current?.id) return;
-        // One elected viewer advances the room (or pauses it at the end of
-        // the queue). The others hold the last frame and follow that
-        // broadcast; racing everyone here is what made the ending jump back
-        // to the start.
-        const eligible = socketRef.current?.signalSupported
-          ? eligiblePeers(participantsRef.current, peerStatusRef.current, api.current.serverNow()) : null;
-        const self = `${clientIdRef.current}/${sessionIdRef.current}`;
-        if (eligible && eligible.length > 1 && eligible[0] !== self) return;
-        if (queueCursorRef.current + 1 < queueRef.current.length) {
-          api.current.queueNext(true);
-          return;
-        }
-        api.current.broadcastPlayback({
-          paused: true,
-          positionMs: Math.round((video.duration || 0) * 1000),
-        });
-        // The played video stays in the queue so the cursor can walk back to
-        // it; removing it used to empty the room and reset the time code.
-        api.current.setStatus('队列已经播完，可以用随机推荐补充或手动搜索');
-      }}
+      onEnded={(event) => api.current.handleMediaEnded(event.currentTarget)}
       onTimeUpdate={(event) => {
         if (seekingRef.current) return;
         const video = event.currentTarget;
@@ -401,13 +362,14 @@ function Player({
           min="0"
           max={duration || 0}
           step="0.1"
+          disabled={!(duration > 0) || roomState !== 'connected'}
           defaultValue={0}
           style={{ '--progress': `${progress}%` }}
           aria-label="播放进度"
           aria-valuetext={`${formatTime(positionMs / 1000)} / ${formatTime(duration)}`}
           onPointerDown={() => api.current.beginSeek()}
           onPointerUp={() => api.current.endSeek()}
-          onPointerCancel={() => api.current.endSeek()}
+          onPointerCancel={() => api.current.cancelSeek()}
           onTouchStart={() => api.current.beginSeek()}
           onTouchEnd={() => api.current.endSeek()}
           onInput={(event) => api.current.onSeek(event)}
@@ -440,6 +402,7 @@ function Player({
             <button
               type="button"
               className="play-button"
+              disabled={roomState !== 'connected'}
               onClick={() => api.current.togglePlay()}
               title={playbackPaused ? '播放' : '暂停'}
               aria-label={playbackPaused ? '播放' : '暂停'}
@@ -495,6 +458,7 @@ function Player({
                 </span>
               </>
             )}
+            {stageMode && !isFullscreen && !theater && <button type="button" className="icon-button feed-chat" onClick={() => api.current.openChat()} aria-label="房间聊天"><Icon name="message" size={18} /></button>}
             <button
               type="button"
               className={`icon-button follow-author-icon${followAuthorActive ? ' active' : ''}`}
@@ -569,7 +533,14 @@ function Player({
               </button>
               {moreOpen ? (
                 <div className="menu-popover more-popover" role="menu" aria-label="更多播放操作">
-                  <div className="menu-group">
+                  {stageMode && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
+                    onClick={() => api.current.toggleMute()}>{isMuted ? '打开声音' : '静音'}</button>}
+                  {stageMode && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
+                    disabled={queueCursor <= 0 || roomState !== 'connected'}
+                    onClick={() => { api.current.setMoreOpen(false); api.current.queuePrev(); }}>上一条</button>}
+                  {stageMode && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
+                    onClick={() => { api.current.setMoreOpen(false); api.current.toggleFullscreen(); }}>全屏播放</button>}
+                  {!isYouTube && currentItem?.variants?.length > 1 && localPlaybackEnabled ? <div className="menu-group">
                     <span className="menu-label">画质</span>
                     <button
                       type="button"
@@ -578,7 +549,7 @@ function Player({
                       className={`menu-item${qualityPref === 'auto' ? ' active' : ''}`}
                       onClick={() => api.current.chooseQuality('auto')}
                     >
-                      <span>自动 · 最高清晰度</span>
+                      <span>优先高清</span>
                       {qualityPref === 'auto' ? <Icon name="check" size={15} /> : null}
                     </button>
                     <button
@@ -591,7 +562,7 @@ function Player({
                       <span>省流量 · 流畅</span>
                       {qualityPref === 'data' ? <Icon name="check" size={15} /> : null}
                     </button>
-                  </div>
+                  </div> : null}
                   {isSoloRoom ? (
                     <div className="menu-group">
                       <span className="menu-label">倍速</span>

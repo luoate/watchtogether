@@ -25,6 +25,9 @@ export function useRoomBootstrap({
       || sessionStorage.getItem(`wt:key:${roomId}`)
       || '';
   });
+  useEffect(() => {
+    sessionStorage.setItem(`wt:homeSeen:${user.id}`, '1');
+  }, [user.id]);
   const [manualKey, setManualKey] = useState('');
   const [keyReady, setKeyReady] = useState(false);
   const [keyError, setKeyError] = useState('');
@@ -240,35 +243,18 @@ export function useRoomBootstrap({
     }
   }
 
-  async function copyInvite() {
-    // Public rooms derive their key from the room id, so the invitation is
-    // just the room URL. Private rooms keep the key in the URL fragment.
-    const url = isPublicRoom
-      ? `${location.origin}/r/${roomId}`
-      : `${location.origin}/r/${roomId}#k=${roomKey}`;
-    if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
-      try {
-        await navigator.share({
-          title: 'WatchTogether',
-          text: isPublicRoom ? '一起看 X 视频（公开房间）' : isSoloRoom ? 'WatchTogether 私人房间' : '一起看 X 视频',
-          url,
-        });
-        setStatus('链接已分享');
-        return;
-      } catch (err) {
-        if (err?.name === 'AbortError') return;
-      }
-    }
-    try {
-      await navigator.clipboard.writeText(url);
-      setStatus(isPublicRoom
-        ? '公开房间链接已复制，任何拿到链接的人都能加入。'
-        : isSoloRoom
-          ? '房间链接已复制。在电脑上用「电脑」账号打开，解析端就能接入这个房间。'
-          : '邀请链接已复制。链接里包含房间密钥，只发给一起看的人。');
-    } catch {
-      setStatus(`复制失败，请手动复制：${url}`);
-    }
+  function markShared() {
+    setRoomInfo(previous => previous?.mode === 'solo' ? { ...previous, mode: 'shared' } : previous);
+  }
+
+  async function enableSharing() {
+    const response = await fetch(`${SERVER_URL}/api/rooms/${roomId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${account.token}`, 'X-Owner-Token': ownerToken },
+      body: JSON.stringify({ mode: 'shared' }),
+    });
+    if (!response.ok) throw new Error(response.status === 403 ? '只有房主可以开启邀请' : `开启邀请失败（HTTP ${response.status}）`);
+    markShared();
   }
 
   return {
@@ -295,6 +281,6 @@ export function useRoomBootstrap({
     useManualKey,
     renameRoom,
     destroyRoom,
-    copyInvite,
+    markShared, enableSharing,
   };
 }

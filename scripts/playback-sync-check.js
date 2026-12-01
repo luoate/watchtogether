@@ -42,6 +42,14 @@ assert.equal(first.action, 'none');
 const second = playbackCorrection({ ...input, currentTime: 8.2 }, first.state);
 assert.equal(second.action, 'rate');
 assert.equal(second.rate, 1.06);
+const discrete = { ...input, supportsRateNudge: false, currentTime: 7 };
+const discreteFirst = playbackCorrection(discrete);
+const discreteSecond = playbackCorrection(discrete, discreteFirst.state);
+assert.equal(discreteSecond.action, 'none');
+const discreteThird = playbackCorrection(discrete, discreteSecond.state);
+assert.equal(discreteThird.action, 'seek');
+assert.equal(playbackCorrection(discrete, discreteThird.state).action, 'none');
+assert.equal(playbackCorrection({ ...discrete, graceUntil: 5000 }, discreteSecond.state).action, 'none');
 assert.equal(playbackCorrection({ ...input, currentTime: 9.9 }, second.state).rate, 1);
 assert.equal(playbackCorrection({ ...input, playback: { ...playback, rate: 1.5 }, currentTime: 8 }, first.state).rate, 1.59);
 

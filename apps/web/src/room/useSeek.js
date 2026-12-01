@@ -3,14 +3,17 @@
 // can read its committed DOM value on pointer-up without prop drilling.
 
 import { useCallback, useEffect, useRef } from 'react';
+import { bufferedAhead } from '../room-sync.js';
 
 const SEEK_FALLBACK_MS = 420;
 const SEEK_KEY_DEBOUNCE_MS = 150;
 const SEEK_LIVE_THROTTLE_MS = 140;
 
-export function useSeek({ videoRef, seekRef, onCommit }) {
+export function useSeek({ videoRef, seekRef, onCommit, onCancel }) {
   const onCommitRef = useRef(onCommit);
   onCommitRef.current = onCommit;
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
   const {
     seekValueRef,
     seekCommittedRef,
@@ -18,7 +21,6 @@ export function useSeek({ videoRef, seekRef, onCommit }) {
     seekFallbackTimerRef,
     seekKeyDebounceRef,
     seekLiveRef,
-    bufferedRangeEndRef,
     seekInputRef,
   } = seekRef;
 
@@ -34,29 +36,11 @@ export function useSeek({ videoRef, seekRef, onCommit }) {
     }
   }, [seekFallbackTimerRef, seekKeyDebounceRef]);
 
-  // Where does the current buffer end, relative to `position`?
-  // Reading .buffered here is cheap and never triggers a decode stall.
-  const bufferedEndAt = useCallback((position) => {
-    const el = videoRef.current;
-    if (!el || !position || position <= 0) return 0;
-    try {
-      const ranges = el.buffered;
-      for (let i = 0; i < ranges.length; i += 1) {
-        if (ranges.start(i) <= position + 0.2 && ranges.end(i) >= position - 0.2) {
-          bufferedRangeEndRef.current = ranges.end(i);
-          return ranges.end(i);
-        }
-      }
-    } catch { /* Source replaced mid-read. */ }
-    return bufferedRangeEndRef.current;
-  }, [videoRef, bufferedRangeEndRef]);
-
   // Start a seek: record the initial position and unpause the bar.
   const beginSeek = useCallback(() => {
     pointerActiveRef.current = true;
     seekValueRef.current = videoRef.current?.currentTime || 0;
-    bufferedEndAt(seekValueRef.current);
-  }, [pointerActiveRef, seekValueRef, videoRef, bufferedEndAt]);
+  }, [pointerActiveRef, seekValueRef, videoRef]);
 
   // Apply a target position from any input source — the range slider or the
   // stage gesture. Keeps the DOM slider in step so the thumb follows a gesture
@@ -80,9 +64,7 @@ export function useSeek({ videoRef, seekRef, onCommit }) {
 
     const el = videoRef.current;
     const now = Date.now();
-    const buffered = bufferedEndAt(value);
-    const ready = (el?.readyState ?? 0) >= 2;
-    const fresh = ready && value > 0 && buffered > 0 && value <= buffered;
+    const fresh = el?.readyState >= 2 && bufferedAhead(el, value) > 0;
 
     // Live seek: jump the picture for buffered positions immediately.
     if (pointerActiveRef.current && fresh && !el?.seeking
@@ -96,7 +78,7 @@ export function useSeek({ videoRef, seekRef, onCommit }) {
       seekFallbackTimerRef.current = null;
       if (!pointerActiveRef.current) (onCommitRef.current || endSeek)();
     }, SEEK_FALLBACK_MS);
-  }, [seekValueRef, seekCommittedRef, pointerActiveRef, seekLiveRef, seekFallbackTimerRef, seekInputRef, videoRef, bufferedEndAt]);
+  }, [seekValueRef, seekCommittedRef, pointerActiveRef, seekLiveRef, seekFallbackTimerRef, seekInputRef, videoRef]);
 
   // Called on every <input type="range"> change while the user drags the seek bar.
   const onSeek = useCallback((event) => {
@@ -154,23 +136,21 @@ export function useSeek({ videoRef, seekRef, onCommit }) {
       pointerActiveRef.current = false;
       (onCommitRef.current || endSeek)();
     }
-    function releasePointer() {
-      pointerActiveRef.current = false;
-    }
     window.addEventListener('pointerup', finishAnywhere);
     window.addEventListener('touchend', finishAnywhere);
-    window.addEventListener('touchcancel', finishAnywhere);
-    window.addEventListener('blur', releasePointer);
+    const cancel = () => onCancelRef.current?.();
+    window.addEventListener('touchcancel', cancel);
+    window.addEventListener('blur', cancel);
     return () => {
       window.removeEventListener('pointerup', finishAnywhere);
       window.removeEventListener('touchend', finishAnywhere);
-      window.removeEventListener('touchcancel', finishAnywhere);
-      window.removeEventListener('blur', releasePointer);
+      window.removeEventListener('touchcancel', cancel);
+      window.removeEventListener('blur', cancel);
       clearSeekTimers();
     };
   }, [clearSeekTimers, pointerActiveRef]);
 
-  return { beginSeek, onSeek, applySeekValue, endSeek, commitSeekDebounced, clearSeekTimers, bufferedEndAt, seekInputRef };
+  return { beginSeek, onSeek, applySeekValue, endSeek, commitSeekDebounced, clearSeekTimers, seekInputRef };
 }
 
 // Factory: create a stable flat object of plain refs once before the render,
@@ -184,7 +164,6 @@ export function createSeekRefs() {
     seekFallbackTimerRef: { current: null },
     seekKeyDebounceRef: { current: null },
     seekLiveRef: { current: { at: 0, value: null } },
-    bufferedRangeEndRef: { current: 0 },
     seekInputRef: { current: null },
   };
 }

@@ -1,6 +1,6 @@
 import React, { memo } from 'react';
 import { Icon } from './icons.jsx';
-import { RECOMMEND_AUTO_LIMIT, followKey, recommendationSourceLabel } from '@wt/shared';
+import { followKey, recommendationSourceLabel } from '@wt/shared';
 
 // One shared candidate batch. Nothing here touches the queue or playback by
 // itself: every action is an explicit click and is broadcast to the room.
@@ -30,14 +30,14 @@ function RecommendationPanelView({
   return (
     <div className="recommend-block">
       <div className="recommend-head">
-        <span className="meta">随机推荐</span>
+        <span className="meta">视频推荐</span>
         <div className="recommend-refresh">
           <button
             type="button"
             className="text-button"
             onClick={() => onRefresh(defaultMode)}
             disabled={!agentConnected || busy}
-            title="按账号默认偏好抽一批新的候选"
+            title="按默认推荐模式找一批视频"
           >
             <Icon name="shuffle" size={13} />
             {busy ? '正在找' : '换一批'}
@@ -74,7 +74,7 @@ function RecommendationPanelView({
         </div>
       </div>
 
-      <label className="recommend-auto">
+      {onToggleAuto && <label className="recommend-auto">
         <input
           type="checkbox"
           checked={Boolean(state.autoRefill)}
@@ -82,14 +82,14 @@ function RecommendationPanelView({
           disabled={!agentConnected}
         />
         <span>自动续播（余 ≤ {state.settings?.autoQueueThreshold ?? 4} 条时自动补充）</span>
-      </label>
+      </label>}
 
       <div className="recommend-status" role="status">
-        {state.status === 'loading' ? '正在随机找一批…' : null}
+        {state.status === 'loading' ? '正在找推荐视频…' : null}
         {state.status === 'error' ? (state.message || '推荐请求失败') : null}
         {state.status === 'empty' ? (state.message || '这批没有新的可播放视频，换一批试试') : null}
-        {state.status === 'ready' ? `${items.length} 条候选 · 点卡片加入` : null}
-        {state.status === 'idle' ? '点「换一批」随机发现。' : null}
+        {state.status === 'ready' ? `${items.length} 条候选 · 选择要加入待播的视频` : null}
+        {state.status === 'idle' ? '点「换一批」获取推荐。' : null}
       </div>
 
       {items.length ? (
@@ -100,19 +100,13 @@ function RecommendationPanelView({
               && Boolean(followHandles?.has(followKey(item)));
             return (
               <li className="recommend-card" key={item.id}>
-                <button
-                  type="button"
-                  className="recommend-poster"
-                  onClick={() => onAccept(item, 'next')}
-                  disabled={inQueue}
-                  title={inQueue ? '已在队列中' : '排到下一条并暂停，不会自动播放'}
-                >
+                <div className="recommend-poster">
                   {item.poster ? (
                     <img src={item.poster} alt="" loading="lazy" referrerPolicy="no-referrer" />
                   ) : (
                     <span className="recommend-poster-fallback"><Icon name="film" size={18} /></span>
                   )}
-                </button>
+                </div>
                 <div className="recommend-body">
                   <span className="recommend-source">{recommendationSourceLabel(item.recommendSource)}</span>
                   <span className="recommend-title" title={item.text || item.id}>
@@ -126,15 +120,7 @@ function RecommendationPanelView({
                       onClick={() => onAccept(item, 'tail')}
                       disabled={inQueue}
                     >
-                      {inQueue ? '已在队列' : '加入队列'}
-                    </button>
-                    <button
-                      type="button"
-                      className="text-button"
-                      onClick={() => onAccept(item, 'next')}
-                      disabled={inQueue}
-                    >
-                      排到下一条
+                      {inQueue ? '已在队列' : '加入待播'}
                     </button>
                     {item.handle ? (
                       <button

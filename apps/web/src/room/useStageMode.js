@@ -30,16 +30,15 @@ export function useStageMode({
   togglePlay,
   queuePrev,
   queueNext,
-  beginSeek,
-  endSeek,
-  hookApplySeekValue,
-  seekingRef,
+  findNext,
+  roomState,
   drawerOpen,
   moreOpen,
   stageMenuOpen,
   membersOpen,
   bulkOpen,
   confirmation,
+  autoRefill,
   queueManaging,
   autoplayBlocked,
   mediaError,
@@ -85,7 +84,7 @@ export function useStageMode({
     || autoplayBlocked || mediaError
   );
   useStageIdle({
-    enabled: stage,
+    enabled: stage && !stageNarrow,
     paused: stagePaused,
     awake: controlsAwake,
     blocked: stagePanelOpen,
@@ -141,7 +140,6 @@ export function useStageMode({
   // rail element is owned by Player and dragged directly by the hook.
   const stageTrackRef = useRef(null);
   const stageHudRef = useRef(null);
-  const stageScrubStartRef = useRef(0);
 
   useEffect(() => {
     setCaptionExpanded(false);
@@ -168,7 +166,8 @@ export function useStageMode({
   const stageQueuePrev = stage && queueCursor > 0 ? queue[queueCursor - 1] : null;
   const stageQueueNext = stage && queueCursor >= 0 ? queue[queueCursor + 1] || null : null;
   const stageGesture = useStageGesture({
-    enabled: stage && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
+    itemId: currentItem?.id, prevId: stageQueuePrev?.id, nextId: stageQueueNext?.id,
+    enabled: stage && roomState === 'connected' && !membersOpen && !stageMenuOpen && !drawerOpen && !moreOpen && !bulkOpen && !confirmation && !queueSheetOpen,
     videoRef,
     trackRef: stageTrackRef,
     canPrev: Boolean(stageQueuePrev),
@@ -184,36 +183,17 @@ export function useStageMode({
     onHoldRateEnd: () => {
       stageHudRef.current?.hide();
     },
-    onScrubStart: () => {
-      stageScrubStartRef.current = videoRef.current?.currentTime || 0;
-      beginSeek();
-    },
-    onScrubMove: (value) => {
-      seekingRef.current = true;
-      hookApplySeekValue(value);
-      // The HUD is written straight to the DOM: a scrub fires dozens of moves
-      // and none of them may re-render the room.
-      stageHudRef.current?.show({
-        time: value,
-        duration: videoRef.current?.duration || 0,
-        delta: value - stageScrubStartRef.current,
-      });
-    },
-    onScrubEnd: (value) => {
-      stageHudRef.current?.hide();
-      endSeek(value);
-    },
     onBlocked: (direction) => {
       if (direction === 'next') {
         // Only a solo room auto-refills: in a shared room a viewer's extra
         // swipe must not silently add videos to everyone's queue.
-        if (isSoloRoom && agentConnectedRef.current
+        if (isSoloRoom && autoRefill && agentConnectedRef.current
           && !recommendPendingRef.current && !searchPendingRef.current) {
           setStatus('已经是最后一条，正在为你补充新视频…');
           requestRecommendation({ origin: 'auto', mode: defaultRecommendMode || 'mixed' });
           return;
         }
-        setStatus('已经是队列最后一条');
+        findNext();
       } else {
         setStatus('已经是队列第一条');
       }
@@ -237,12 +217,7 @@ export function useStageMode({
     if (stageGesture.consumeClickSuppression()) return;
     if (event?.target?.closest?.('button, a, input, label, [role="button"], .media-error')) return;
     if (stage) {
-      // Two-stage, like MikMok: a hidden control layer only comes back on the
-      // first tap; once it is up, tapping the picture plays or pauses.
-      if (!controlsAwake) {
-        wakeControls();
-        return;
-      }
+      if (roomState !== 'connected') return;
       void togglePlay();
       wakeControls();
       return;

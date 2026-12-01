@@ -207,7 +207,12 @@ export function pollingRoom(base) {
       await notify('room:signal', envelope);
     }
   };
+  let mode;
   const metadata = async snapshot => {
+    if (snapshot.mode && snapshot.mode !== mode) {
+      mode = snapshot.mode;
+      await notify('room:mode', mode);
+    }
     socket.signalSupported = snapshot.signalSupported === true;
     const next = JSON.stringify(snapshot.participants);
     if (next !== presence) { presence = next; await notify('presence:update', snapshot.participants); }

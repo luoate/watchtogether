@@ -83,15 +83,17 @@ export default function Home({ account, onLogout }) {
   // The flag is set once at login and cleared here, so deliberately returning
   // home later in the same session never bounces the user back into a room.
   useEffect(() => {
-    if (!myRoomsLoaded || user.isComputer) return;
-    if (sessionStorage.getItem('wt:resumeOnce') !== '1') return;
+    if (!myRoomsLoaded || user.isComputer || user.isAdmin) return;
+    const homeKey = `wt:homeSeen:${user.id}`;
+    if (sessionStorage.getItem('wt:resumeOnce') !== '1' && sessionStorage.getItem(homeKey)) return;
+    sessionStorage.setItem(homeKey, '1');
     sessionStorage.removeItem('wt:resumeOnce');
-    if (!myRooms.length) return;
-    const latest = [...myRooms].sort(
+    const latest = myRooms.filter(room => room.mode === 'solo' && room.isOwner && sessionStorage.getItem(`wt:key:${room.roomId}`)).sort(
       (a, b) => new Date(b.lastActive || 0).getTime() - new Date(a.lastActive || 0).getTime(),
     )[0];
-    if (latest?.roomId) location.href = `/r/${latest.roomId}`;
-  }, [myRoomsLoaded, myRooms, user.isComputer]);
+    if (latest) location.href = `/s/${latest.roomId}`;
+    else void createRoom('solo');
+  }, [myRoomsLoaded, myRooms, user.id, user.isComputer, user.isAdmin, createRoom]);
 
   return (
     <div className="entry">
@@ -135,37 +137,9 @@ export default function Home({ account, onLogout }) {
             </span>
           </div>
 
-          <form onSubmit={joinRoom} className="form-stack join-first">
-            <label className="field">
-              <span>加入房间</span>
-              <input
-                className="input"
-                value={roomId}
-                onChange={(event) => setRoomId(event.target.value.toUpperCase())}
-                placeholder="6 位房间号，例如 ABC234"
-                maxLength={6}
-                autoCapitalize="characters"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <label className="field">
-              <span>房间密钥（私人房间）</span>
-              <input
-                className="input"
-                value={roomKey}
-                onChange={(event) => setRoomKey(event.target.value)}
-                placeholder="公开房间可留空，邀请链接里是 #k= 后面那段"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <button className="btn secondary block" type="submit">加入房间</button>
-          </form>
-
           {error ? <p className="error" role="alert">{error}</p> : null}
 
-          <div className="rule"><span>或创建新房间</span></div>
+
 
           <div className="mode-picker" role="radiogroup" aria-label="房间类型">
             <button
@@ -175,7 +149,7 @@ export default function Home({ account, onLogout }) {
               className={`mode-option ${mode === 'solo' ? 'selected' : ''}`}
               onClick={() => setMode('solo')}
             >
-              <strong>私人房间</strong>
+              <strong>单人观看</strong>
               <small>仅自己使用 · 剧场界面 · 电脑端提供视频队列</small>
             </button>
             <button
@@ -216,14 +190,44 @@ export default function Home({ account, onLogout }) {
           {mode === 'solo' ? (
             <p className="entry-note">
               <Icon name="monitor" size={14} />
-              只有你能进入，直接以剧场界面打开，可在播放器的「更多」菜单切回经典界面；电脑端会自动接管视频队列。
+              先自己看，随时点「邀请一起看」让朋友接上当前视频。
             </p>
           ) : null}
 
-          <button className="btn primary block" onClick={createRoom} disabled={busy}>
-            {busy ? '正在创建' : isPublic ? '创建公开房间' : mode === 'solo' ? '创建私人房间' : '创建房间'}
+          <button className="btn primary block" onClick={() => createRoom()} disabled={busy}>
+            {busy ? '正在创建' : isPublic ? '创建公开房间' : mode === 'solo' ? '开始单人观看' : '创建房间'}
             {busy ? null : <Icon name="arrow-right" size={17} />}
           </button>
+
+          <details className="join-by-link">
+            <summary>已有邀请链接？加入房间</summary>
+            <form onSubmit={joinRoom} className="form-stack join-first">
+            <label className="field">
+              <span>加入房间</span>
+              <input
+                className="input"
+                value={roomId}
+                onChange={(event) => setRoomId(event.target.value)}
+                placeholder="6 位房间号或完整邀请链接"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <label className="field">
+              <span>房间密钥（可选）</span>
+              <input
+                className="input"
+                value={roomKey}
+                onChange={(event) => setRoomKey(event.target.value)}
+                placeholder="使用邀请链接或加入公开房间时可留空"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <button className="btn secondary block" type="submit">加入房间</button>
+          </form>
+          </details>
 
           <p className="entry-note">
             <Icon name="lock" size={14} />

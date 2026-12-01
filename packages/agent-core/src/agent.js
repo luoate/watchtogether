@@ -919,8 +919,12 @@ export class RoomAgent {
 
     const pools = [];
     let rawCount = 0;
+    const failures = [];
     for (const query of queries) {
-      if (this.now() >= context.deadline - 4_000) throw new Error('推荐请求剩余时间不足');
+      if (this.now() >= context.deadline - 4_000) {
+        failures.push({ kind, message: '推荐请求剩余时间不足' });
+        break;
+      }
       const seed = recommendationSeed(context.shuffleSeed, kind, query, source.seedId || '');
       const random = recommendationRandom(seed);
       const filters = contentFilters(context.settings);
@@ -933,28 +937,35 @@ export class RoomAgent {
           settings: context.settings,
         })
         : cursor => this.searchPage(platform, { query, cursor, filters, settings: context.settings });
-      const result = await discover({
-        fetchPage,
-        convert: platform === 'youtube'
-          ? raw => raw
-          : raw => toFeedItem(raw, filters),
-        excludeIds: context.excludeIds,
-        excludeFilters: context.excludeFilters,
-        seedId: kind === 'related' ? String(source.seedId) : '',
-        cursor: '',
-        random,
-        ...discoveryOptions(context.settings),
-      });
+      let result;
+      try {
+        result = await discover({
+          fetchPage,
+          convert: platform === 'youtube'
+            ? raw => raw
+            : raw => toFeedItem(raw, filters),
+          excludeIds: context.excludeIds,
+          excludeFilters: context.excludeFilters,
+          seedId: kind === 'related' ? String(source.seedId) : '',
+          cursor: '',
+          random,
+          ...discoveryOptions(context.settings),
+        });
+      } catch (error) {
+        failures.push({ kind, message: String(error?.message || error).slice(0, 200) });
+        continue;
+      }
       rawCount += result.rawCount;
+      if (!result.items.length) continue;
       for (const item of result.items) context.excludeIds.push(item.id);
       pools.push({
         kind,
         topic: kind === 'related' ? '' : query,
-        weight: context.weight / queries.length,
         items: result.items,
       });
     }
-    return { pools, rawCount };
+    for (const pool of pools) pool.weight = context.weight / pools.length;
+    return { pools, rawCount, failures };
   }
 
   async handleRecommend(event) {
@@ -990,9 +1001,7 @@ export class RoomAgent {
       : origin === 'initial'
         ? initialLimitFor(settings)
         : origin === 'quick' ? settings.exploreNextLimit : settings.manualLimit;
-    const requestedLimit = origin === 'auto'
-      ? cap
-      : Math.floor(Number(event.limit)) || cap;
+    const requestedLimit = Math.floor(Number(event.limit)) || cap;
     const limit = Math.max(1, Math.min(cap, requestedLimit));
     const deadline = Math.min(
       expiresAt || now + RECOMMEND_REQUEST_TTL_MS,
@@ -1042,7 +1051,7 @@ export class RoomAgent {
         shuffleSeed,
         deadline,
         weight,
-        excludeIds,
+        excludeIds: [...excludeIds],
         excludeFilters,
         settings,
       });
@@ -1056,6 +1065,7 @@ export class RoomAgent {
           failures.push({ kind: source.kind, message: '剩余时间不足，未再获取新来源' });
         } else {
           pools.push(...outcome.value.pools);
+          failures.push(...outcome.value.failures);
           rawCount += outcome.value.rawCount;
         }
       } else {

@@ -160,7 +160,8 @@ function fakeSocket() {
         cursor: 'FEED-CURSOR',
       };
     },
-    async searchVideos() {
+    async searchVideos({ query }) {
+      if (query === 'broken-topic') throw new Error('unavailable topic');
       return { items: [rawItem('2120867174654918722', 'bob')], cursor: 'SEARCH-CURSOR' };
     },
     async userMedia() {
@@ -269,6 +270,15 @@ function fakeSocket() {
   });
   const recommendReply = await replyFor('recommend-1');
   check(recommendReply.type === 'recommend:items', 'recommend request returns recommend:items');
+
+  for (const queries of [['cats', 'broken-topic'], ['broken-topic', 'cats']]) {
+    const requestId = 'partial-' + queries[0];
+    await send({ type: 'recommend:request', requestId, batchId: requestId, origin: 'manual',
+      sources: [{ kind: 'interest', queries, weight: 1 }], shuffleSeed: 7, expiresAt: Date.now() + 30_000 });
+    const batch = await replyFor(requestId);
+    check(batch.items.some(item => item.id === '2120867174654918722'), 'a healthy query survives its sibling failing');
+    check(batch.failures.some(f => f.message === 'unavailable topic'), 'partial query failure is reported');
+  }
 
   agent.stop('done');
   check(!agent.isConnected(), 'stop closes the agent');
@@ -537,6 +547,8 @@ function fakeSocket() {
   // service offline: it logs in again with the stored credentials and recovers.
   serverState.token = 'revoked-token-000000000000';
   await waitFor(() => serverState.logins === 2, 'a rejected token triggers one re-login');
+  await waitFor(async () => (await storage.local.get('wtComputer')).wtComputer.computerToken === serverState.token,
+    'the client finishes persisting the refreshed token');
   const storedAfter = await storage.local.get('wtComputer');
   check(storedAfter.wtComputer.computerToken === serverState.token, 'the refreshed token is persisted');
   const hitsAtRefresh = serverState.roomsHitsAuth;

@@ -182,7 +182,7 @@ export function useDiscovery(deps) {
     const anchorId = isValidItemId(String(insertAfterId || ''))
       ? String(insertAfterId)
       : current?.id || '';
-    const requestId = randomId('q-');
+    const requestId = randomId('browse-');
     searchRequestIdRef.current = requestId;
     lastDiscoveryRef.current = { kind: 'search', options: { query: text, autoPlay: false, insertAfterId: anchorId, platform: source } };
     setRequestFeedback({ message: `等待电脑端搜索“${text}”…`, retry: false });

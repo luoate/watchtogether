@@ -30,6 +30,7 @@ export default function RoomTopbar({
   onRetryConnection,
   agentConnected,
   onCopyInvite,
+  onPlaybackOptions,
   stageMenuRef,
   stageMenuOpen,
   onToggleStageMenu,
@@ -39,14 +40,14 @@ export default function RoomTopbar({
     <header className="topbar">
       <div className="topbar-left">
         <Brand compact onNavigate={onDisconnect} />
-        <span className="room-code" title="房间号">{roomId}</span>
+        <span className="room-code" title="房间号">{roomInfo?.name || roomId}</span>
         {isPublicRoom ? (
           <span className="room-badge" title={roomInfo?.name || '公开房间'}>
             公开
           </span>
         ) : null}
         {isSoloRoom ? (
-          <span className="room-badge" title="私人房间，只有创建者能进入">私人</span>
+          <span className="room-badge" title="私人房间，只有创建者能进入">单人</span>
         ) : null}
         <MembersMenu
           menuRef={membersMenuRef}
@@ -89,10 +90,11 @@ export default function RoomTopbar({
           type="button"
           className="btn secondary invite-button"
           onClick={onCopyInvite}
-          title={isSoloRoom ? '复制链接，在自己的其他设备上打开' : '复制邀请链接'}
+          disabled={isSoloRoom && user.id !== roomInfo?.ownerUserId}
+          title={isSoloRoom ? '开启多人观看并获取邀请链接' : '邀请一起看'}
         >
           <Icon name="link" size={16} />
-          <span>{isSoloRoom ? '链接' : '邀请'}</span>
+          <span>邀请一起看</span>
         </button>
         <span className="account-chip topbar-account" title="当前账号">
           {user.displayName}
@@ -126,6 +128,8 @@ export default function RoomTopbar({
             {stageMenuOpen ? (
               <div className="menu-popover" role="menu" aria-label="账户与设置">
                 <div className="menu-group">
+                  {onPlaybackOptions && <button type="button" role="menuitem" className="menu-item"
+                    onClick={() => { onCloseStageMenu(); onPlaybackOptions(); }}>播放选项</button>}
                   <span className="menu-label">账户</span>
                   <span className="menu-item menu-item-static">
                     <Icon name="users" size={15} />

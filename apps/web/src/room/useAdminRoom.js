@@ -3,7 +3,8 @@
 // room, and the user roster. Home keeps the public/my-room lists and renders
 // whatever this returns.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { parseRoomEntry } from '../utils/room-url.js';
 import { generateRoomKey, publicRoomKey } from '@wt/shared';
 import { AGENT_URL, SERVER_URL } from '../config.js';
 import {
@@ -21,8 +22,9 @@ export function useAdminRoom({ account }) {
   const [roomId, setRoomId] = useState('');
   const [roomKey, setRoomKey] = useState('');
   const [busy, setBusy] = useState(false);
+  const creatingRef = useRef(false);
   const [error, setError] = useState('');
-  const [mode, setMode] = useState('shared');
+  const [mode, setMode] = useState('solo');
   const [publicName, setPublicName] = useState('');
   const isPublic = mode === 'public';
 
@@ -194,8 +196,10 @@ export function useAdminRoom({ account }) {
 
   // ── Room entry actions ───────────────────────────────────────────────────
 
-  async function createRoom() {
-    const roomIsPublic = mode === 'public';
+  async function createRoom(roomMode = mode) {
+    if (creatingRef.current) return;
+    creatingRef.current = true;
+    const roomIsPublic = roomMode === 'public';
     setBusy(true);
     setError('');
     try {
@@ -206,7 +210,7 @@ export function useAdminRoom({ account }) {
           Authorization: `Bearer ${account.token}`,
         },
         body: JSON.stringify({
-          mode,
+          mode: roomMode,
           ...(roomIsPublic ? { name: publicName.trim() } : {}),
         }),
       });
@@ -246,6 +250,7 @@ export function useAdminRoom({ account }) {
         ? `/r/${data.roomId}`
         : `/r/${data.roomId}#k=${key}`;
     } catch (err) {
+      creatingRef.current = false;
       setError(`创建失败：${err.message}`);
       setBusy(false);
     }
@@ -253,17 +258,14 @@ export function useAdminRoom({ account }) {
 
   function joinRoom(event) {
     event.preventDefault();
-    const id = roomId.trim().toUpperCase();
-    if (!/^[A-Z0-9]{6}$/.test(id)) {
-      setError('房间号是 6 位字母数字');
+    const entry = parseRoomEntry(roomId);
+    if (!entry) {
+      setError('请输入 6 位房间号，或粘贴完整的房间邀请链接');
       return;
     }
-    const key = roomKey.trim();
-    if (key) sessionStorage.setItem(`wt:key:${id}`, key);
-    else sessionStorage.removeItem(`wt:key:${id}`);
-    // A public room derives its key from the room ID on the room page; a
-    // private room without a key will ask for one there.
-    location.href = `/r/${id}`;
+    const key = entry.key || roomKey.trim();
+    if (key) sessionStorage.setItem(`wt:key:${entry.id}`, key);
+    location.href = entry.path;
   }
 
   function joinPublic(room) {

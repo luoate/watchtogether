@@ -1,5 +1,22 @@
 // URL, route, and per-device room presentation helpers.
 
+export function parseRoomEntry(value) {
+  const input = value.trim();
+  if (/^[a-z0-9]{6}$/i.test(input)) {
+    const id = input.toUpperCase();
+    return { id, path: `/r/${id}`, key: '' };
+  }
+  try {
+    const url = new URL(input);
+    const match = url.pathname.match(/^\/(r|s)\/([a-z0-9]{6})\/?$/i);
+    if (!match || !['http:', 'https:'].includes(url.protocol)) return null;
+    const id = match[2].toUpperCase();
+    const view = url.searchParams.get('view');
+    const query = view === 'classic' || view === 'stage' ? `?view=${view}` : '';
+    return { id, path: `/${match[1].toLowerCase()}/${id}${query}`, key: new URLSearchParams(url.hash.slice(1)).get('k') || '' };
+  } catch { return null; }
+}
+
 export function getOrCreate(storageKey, factory) {
   let value = sessionStorage.getItem(storageKey);
   if (!value) {

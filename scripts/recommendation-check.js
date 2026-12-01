@@ -16,6 +16,7 @@ import {
   cooldownKeys,
   planInitialSources,
   planRecommendationSources,
+  prioritizeFavoriteAuthor,
   pruneCooldown,
   recommendationKeys,
   recommendationSeed,
@@ -94,6 +95,27 @@ const zeroWeights = planRecommendationSources({
   weights: { interest: 0, related: 0, explore: 0 },
 });
 assert.deepEqual(zeroWeights.map(source => source.weight), [40, 30, 30]);
+
+const personalTopics = ['爵士', 'cats', 'space', 'cooking', 'travel', 'skate'];
+for (let seed = 1; seed <= 16; seed++) {
+  const options = { topics: personalTopics, favorites: [{ text: '今晚的爵士音乐会' }], seed };
+  const personal = planRecommendationSources(options).find(source => source.kind === 'interest');
+  assert.equal(personal.queries[0], '爵士');
+  assert.notEqual(personal.queries[1], '爵士');
+  assert.equal(planInitialSources(options)[0].topic, '爵士');
+}
+for (const [platform, currentItem] of [['x', { id: 'yt:abcdefghijk' }], ['youtube', { id: '123456' }]]) {
+  const plan = planRecommendationSources({ platform, currentItem, topics, mode: 'mixed' });
+  assert(plan.every(source => source.platform === platform && source.kind !== 'related'));
+}
+for (let seed = 0; seed < 12; seed++) {
+  const options = { topics: ['art', 'space', 'dogs', 'music'], seed };
+  assert.deepEqual(planRecommendationSources({ ...options, favorites: [{ text: 'a party' }] }),
+    planRecommendationSources(options));
+}
+const onlyInterest = planRecommendationSources({ topics, currentItem: { id: '123456' },
+  weights: { interest: 100, related: 0, explore: 0 } });
+assert.deepEqual(onlyInterest.map(source => [source.kind, source.weight]), [['interest', 100]]);
 
 const cold = planRecommendationSources({ topics: [], currentItem: null, mode: 'mixed', seed: 3 });
 assert.deepEqual(cold.map(source => source.kind), ['explore']);
@@ -176,6 +198,37 @@ const mediaDupes = selectRecommendations([
 ], { limit: 6, seed: 2 });
 assert.deepEqual(mediaDupes.items.map(item => item.id).sort(), ['200001', '200003']);
 assert.equal(recommendationKeys(vid('200001', 'shared-media'))[1], 'm:media:shared-media');
+
+// One exhausted pool must not leave the queue short. Distinct interest
+// topics share a kind but have independent diversity caps.
+const tinyExplore = { kind: 'explore', topic: 'space', weight: 20, items: many('5', 1) };
+const fullInterest = { kind: 'interest', topic: 'cats', weight: 80, items: many('6', 8) };
+assert.equal(selectRecommendations([fullInterest, tinyExplore], { limit: 6 }).items.length, 6);
+const twoTopics = selectRecommendations([fullInterest, { ...fullInterest, topic: 'jazz', items: many('7', 8) },
+  tinyExplore], { limit: 6 });
+assert.equal(twoTopics.items.length, 6);
+assert(twoTopics.items.filter(item => item.recommendSource.topic === 'cats').length <= 3);
+const commonHandle = [
+  { id: 'yt:abcdefghijk', platform: 'youtube', handle: 'host', channelId: 'channel-A' },
+  { id: 'yt:abcdefghijl', platform: 'youtube', handle: 'host', channelId: 'channel-B' },
+  vid('555555', 'different', 'host'),
+];
+assert.equal(selectRecommendations([{ kind: 'interest', items: commonHandle }], { limit: 3, maxPerHandle: 1 }).items.length, 3);
+const oneSource = { kind: 'interest', items: [...many('1', 2, 'first'), ...many('2', 2, 'second')] };
+for (let seed = 0; seed < 16; seed++) {
+  const picks = selectRecommendations([oneSource], { limit: 4, seed }).items;
+  assert(picks.every((item, i) => !i || picks[i - 1].handle !== item.handle));
+}
+
+const candidates = ['a', 'b', 'c'].map((handle, index) => vid(700000 + index, index, handle));
+const recentFavorite = [vid(800000, 0, 'B')];
+assert.deepEqual(prioritizeFavoriteAuthor(candidates, recentFavorite).map(item => item.handle), ['b', 'a', 'c']);
+assert.deepEqual(candidates.map(item => item.handle), ['a', 'b', 'c']);
+assert.deepEqual(prioritizeFavoriteAuthor(candidates, []), candidates);
+const exploreFirst = [{ ...candidates[0], recommendSource: {kind: 'explore'} }, ...candidates.slice(1)];
+assert.deepEqual(prioritizeFavoriteAuthor(exploreFirst, recentFavorite), exploreFirst);
+const repeated = [candidates[1], candidates[0], candidates[1]];
+assert.deepEqual(prioritizeFavoriteAuthor(repeated, recentFavorite), repeated);
 
 const auto = selectRecommendations([
   { kind: 'interest', topic: 'cats', weight: 100, items: many('4', 8) },
@@ -294,6 +347,9 @@ assert.deepEqual(recommendationCooldownKeys(memory).sort(), [
 assert(recommendationCooldownBloom(memory).length > 0);
 assert.equal(saveRecommendationMemory('user-1', 'ABC123', memory, storage), true);
 assert.equal(store.size, 1);
+assert.deepEqual(recommendationCooldownKeys(memory, now + RECOMMEND_EXPOSURE_TTL_MS).sort(),
+  recommendationKeys(vid('400003')).sort());
+assert.deepEqual(recommendationCooldownKeys(memory, now + RECOMMEND_REJECT_TTL_MS), []);
 const loaded = loadRecommendationMemory('user-1', 'ABC123', storage);
 assert.deepEqual(recommendationCooldownKeys(loaded).sort(), recommendationCooldownKeys(memory).sort());
 assert.equal(loadRecommendationMemory('user-2', 'ABC123', storage).exposure.length, 0);

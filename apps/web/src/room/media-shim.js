@@ -50,7 +50,7 @@ function ytStateToFlags(state) {
 // intentionally NOT a real element: code paths that need a genuine element
 // (webkitEnterFullscreen, videoWidth) are gated behind `isYouTubeShim` checks
 // at their call sites.
-export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onStateChange }) {
+export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onStateChange, onAutoplayBlocked }) {
   const listeners = {
     timeupdate: new Set(),
     pause: new Set(),
@@ -86,7 +86,7 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
     try { state = player.getPlayerState(); } catch { return; }
     const flags = ytStateToFlags(state);
     const time = Number(player.getCurrentTime()) || 0;
-    if (Math.floor(time) !== Math.floor(lastTime)) {
+    if (time !== lastTime) {
       lastTime = time;
       emit('timeupdate');
     }
@@ -122,7 +122,7 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
         return seconds > 0 ? seconds : NaN;
       } catch { return NaN; }
     },
-    get paused() { if (!player || !ready) return true; const state = (() => { try { return player.getPlayerState(); } catch { return -1; } })(); return state === YT_STATE.PAUSED || state === YT_STATE.UNSTARTED || state === YT_STATE.CUED; },
+    get paused() { if (!player || !ready) return true; const state = (() => { try { return player.getPlayerState(); } catch { return -1; } })(); return state === YT_STATE.PAUSED || state === YT_STATE.UNSTARTED || state === YT_STATE.CUED || state === YT_STATE.ENDED; },
     get ended() { if (!player || !ready) return false; try { return player.getPlayerState() === YT_STATE.ENDED; } catch { return false; } },
     get seeking() { return false; },
     get readyState() { return ready ? 4 : 0; },
@@ -136,7 +136,8 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
       // The sync loop nudges by ±6% for drift correction; YouTube only accepts
       // discrete rates, so swallow nudges and pass real speed changes through.
       const next = Number(rate) || 1;
-      if (Math.abs(next - 1) <= 0.08) return;
+      if (next !== 1 && Math.abs(next - 1) <= 0.08) return;
+      if (this.playbackRate === next) return;
       if (player && ready) { try { player.setPlaybackRate(next); } catch { /* Ignore. */ } }
     },
     // buffered: a fake TimeRanges reporting loadedFraction ahead of now.
@@ -164,7 +165,7 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
       if (!player || !ready) { pendingAutoplay = true; return; }
       try { await player.playVideo(); } catch { /* Autoplay rules; tap gate covers it. */ }
     },
-    pause() { if (player && ready) { try { player.pauseVideo(); } catch { /* Ignore. */ } } },
+    pause() { pendingAutoplay = false; if (player && ready) { try { player.pauseVideo(); } catch { /* Ignore. */ } } },
     // "Reload source": tear the player down and build it again (retry button).
     load() {
       if (player) { try { player.destroy(); } catch { /* Ignore. */ } player = null; }
@@ -187,16 +188,18 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
     },
 
     // Build the iframe. Called by Room once the host div exists.
-    mount({ hostEl: mountTarget } = {}) {
+    mount() {
       if (disposed || player) return;
-      const target = mountTarget || document.querySelector('.yt-frame-mount');
       void loadIframeApi().then((YT) => {
-        if (disposed || !target?.isConnected) return;
+        if (disposed || player || !hostEl?.isConnected) return;
         if (!YT?.Player) {
           errorText = 'api_load_failed';
           onError?.('api_load_failed');
           return;
         }
+        const target = document.createElement('div');
+        hostEl.replaceChildren(target);
+        errorText = '';
         player = new YT.Player(target, {
           videoId: String(itemId).slice(3),
           host: 'https://www.youtube-nocookie.com',
@@ -211,7 +214,8 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
             origin: window.location.origin,
           },
           events: {
-            onReady: () => {
+            onReady: (event) => {
+              if (disposed || player !== event.target) return;
               ready = true;
               try { player.setVolume(wantVolume * 100); wantMuted ? player.mute() : player.unMute(); } catch { /* Ignore. */ }
               if (pendingSeekSeconds != null) {
@@ -225,6 +229,7 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
               emit('canplay');
             },
             onStateChange: (event) => {
+              if (disposed || player !== event.target) return;
               const flags = ytStateToFlags(Number(event.data));
               lastPaused = flags.paused;
               if (flags.playing) { emit('playing'); emit('play'); }
@@ -232,7 +237,14 @@ export function createYouTubeShim({ host, hostEl, itemId, onError, onReady, onSt
               if (flags.ended) emit('ended');
               onStateChange?.(flags);
             },
-            onError: (event) => { onError?.(Number(event.data)); },
+            onError: (event) => {
+              if (disposed || player !== event.target) return;
+              errorText = String(event.data);
+              onError?.(Number(event.data));
+            },
+            onAutoplayBlocked: (event) => {
+              if (!disposed && player === event.target) onAutoplayBlocked?.();
+            },
           },
         });
       });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { MSG } from '@wt/shared';
-import { eventFields, createIntentClock, createRoomState, acceptIntent, generationOf, recoveryWins, validRecovery, freshStatus, eligiblePeers, readinessDecision, mediaReady, serialIngress } from '../apps/web/src/room-sync.js';
+import { eventFields, createIntentClock, createRoomState, acceptIntent, generationOf, recoveryWins, validRecovery, freshStatus, eligiblePeers, readinessDecision, bufferedAhead, mediaReady, serialIngress } from '../apps/web/src/room-sync.js';
 import { playbackCorrection } from '../apps/web/src/playback-sync.js';
 const clock = createIntentClock('a');
 clock.observe({ counter: 8, actor: 'b' });
@@ -38,6 +38,11 @@ assert(!readinessDecision(null, records, participants, 3500, 'a/s')); // manual 
 assert.equal(playbackCorrection({ playback: { paused: false, positionMs: 0, anchorServerMs: 2000 }, now: 1000 }).action, 'wait');
 const video = { currentSrc: 'new', currentTime: 0, readyState: 4, buffered: { length: 1, start: () => 0, end: () => 5 } };
 assert(mediaReady(video, 'new', false));
+const splitBuffer = { buffered: { length: 2, start: i => [0, 8][i], end: i => [2, 12][i] } };
+assert.equal(bufferedAhead(splitBuffer, 0), 2);
+assert.equal(bufferedAhead(splitBuffer, 5), 0);
+assert.equal(bufferedAhead(splitBuffer, 9), 3);
+assert(!mediaReady({ ...video, isYouTubeShim: true, readyState: 0 }, 'new', false));
 assert(!mediaReady(video, 'old', false));
 assert(!mediaReady(video, 'new', true));
 const ingress = serialIngress(); const order = [];

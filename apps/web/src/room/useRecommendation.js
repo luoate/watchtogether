@@ -9,10 +9,8 @@ import {
   RECOMMEND_REQUEST_TTL_MS,
   planInitialSources,
   planRecommendationSources,
+  prioritizeFavoriteAuthor,
   randomId,
-  recommendationRandom,
-  recommendationSeed,
-  recommendationShuffle,
 } from '@wt/shared';
 import { queueAdmission } from '../interaction.js';
 import { insertQueue } from '../queue.js';
@@ -57,7 +55,6 @@ export function useRecommendation(deps) {
   if (recommendMemoryRef.current === null) {
     recommendMemoryRef.current = loadRecommendationMemory(deps.user.id, deps.roomId);
   }
-  const autoRefillSupportedRef = useRef(true);
   const recommendScopeRef = useRef(`${deps.user.id}:${deps.roomId}`);
   const recommendClockRef = useRef(null);
 
@@ -92,7 +89,6 @@ export function useRecommendation(deps) {
     recommendAttemptsRef.current.clear();
     recommendOpsRef.current.clear();
     recommendExposureRef.current = '';
-    autoRefillSupportedRef.current = true;
     recommendClockRef.current = null;
     clearRecommendTimeout();
     clearTimeout(recommendExpiryRef.current);
@@ -102,9 +98,7 @@ export function useRecommendation(deps) {
   }, [deps.user.id, deps.roomId]);
 
   // If the requesting tab leaves before the extension answers, peers would stay
-  // on "正在找" forever. The requester keeps its own sealed-event timeout (which
-  // also turns off auto refill for an outdated extension); everyone else clears
-  // the stale loading state just after the request TTL.
+  // on "正在找" forever. Other tabs expire legacy shared requests locally.
   useEffect(() => {
     clearTimeout(recommendExpiryRef.current);
     recommendExpiryRef.current = null;
@@ -210,7 +204,7 @@ export function useRecommendation(deps) {
       topicsRef, currentItemRef, sendEvent, user,
     } = depsRef.current;
     const automatic = origin === 'auto';
-    if (automatic && (!autoRefillSupportedRef.current)) return false;
+    if (automatic && (!depsRef.current.isSoloRoom || !recommendationRef.current.autoRefill)) return false;
     if (recommendPendingRef.current) {
       if (!automatic) setStatus('正在找一批推荐，请稍候');
       return false;
@@ -221,7 +215,7 @@ export function useRecommendation(deps) {
     }
     if (!canRequestDiscovery()) return false;
     if (!agentConnectedRef.current) {
-      setStatus(automatic ? '电脑端扩展未连接，暂时不能自动补充' : '电脑端扩展未连接，无法随机推荐');
+      setStatus(automatic ? '电脑端扩展未连接，暂时不能自动补充' : '电脑端扩展未连接，暂时无法获取推荐');
       return false;
     }
 
@@ -230,6 +224,7 @@ export function useRecommendation(deps) {
     const sources = planRecommendationSources({
       topics: topicsRef.current,
       currentItem: currentItemRef.current,
+      favorites: depsRef.current.isSoloRoom ? depsRef.current.favorites : [],
       mode,
       seed,
       platform: depsRef.current.platformRef?.current || 'x',
@@ -239,8 +234,12 @@ export function useRecommendation(deps) {
         explore: settings.mixedExploreWeight,
       },
     });
-    const requestId = randomId('rc-');
-    const batchId = randomId('rb-');
+    if (!sources.length) {
+      if (!automatic) setStatus('当前来源和推荐权重没有可用内容，可切换片源或试试「换口味」');
+      return false;
+    }
+    const requestId = randomId(automatic ? 'rc-' : 'browse-');
+    const batchId = randomId(automatic ? 'rb-' : 'browse-');
     const version = recommendClock().next();
     const now = Date.now();
     const request = {
@@ -252,7 +251,9 @@ export function useRecommendation(deps) {
       origin: automatic ? 'auto' : 'manual',
       mode,
       sources,
-      limit: automatic ? settings.autoLimit : settings.manualLimit,
+      limit: automatic
+        ? Math.min(settings.autoLimit, Math.max(1, settings.maxQueueItems - depsRef.current.queueRef.current.length))
+        : settings.manualLimit,
       createdAt: now,
       expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
       batchExpiresAt: now + settings.batchTtlMinutes * 60_000,
@@ -263,10 +264,10 @@ export function useRecommendation(deps) {
     recommendPendingRef.current = requestId;
     clearRecommendTimeout();
     if (automatic) {
-      recommendAutoRef.current = { requestId, batchId, requester: depsRef.current.clientIdRef.current };
+      recommendAutoRef.current = { requestId, batchId, mode, requester: depsRef.current.clientIdRef.current };
     } else {
       updateRecommendation(state => acceptRecommendationRequest(state, request, { now }));
-      setStatus(mode === 'explore' ? '正在换一批不同口味的推荐…' : '正在随机找一批推荐…');
+      setStatus(mode === 'explore' ? '正在换一批不同口味的推荐…' : '正在找下一批推荐…');
     }
 
     const outcome = await sendEvent(request);
@@ -281,19 +282,17 @@ export function useRecommendation(deps) {
     recommendTimeoutRef.current = setTimeout(() => {
       if (recommendPendingRef.current !== requestId) return;
       finishRecommendRequest(requestId);
-      // A single silent timeout means the paired extension predates this
-      // protocol. Auto refill is then disabled for this connection, while
-      // manual search and the old feed paths keep working.
-      autoRefillSupportedRef.current = false;
+      // Each queue position already has one automatic attempt. A later
+      // position or explicit refresh can recover from a transient timeout.
       if (automatic) {
-        setStatus('自动推荐没有响应，本次连接已关闭自动补充；手动搜索仍可使用');
+        setStatus('这次自动补片超时，可在找片面板重试');
       } else {
         updateRecommendation(state => failRecommendation(
           state,
           requestId,
-          '电脑端 70 秒内没有返回推荐。旧版扩展需要更新到 0.6.3 并重新加载；更新前“换一批”不可用。',
+          '电脑端未及时返回推荐，可检查连接后再换一批。',
         ));
-        setStatus('推荐请求超时，请更新电脑端扩展后重试');
+        setStatus('推荐请求超时，可以重试');
       }
     }, RECOMMEND_REQUEST_TTL_MS + 5_000);
     return true;
@@ -338,6 +337,7 @@ export function useRecommendation(deps) {
       topics: [],
       currentItem: null,
       mode: 'explore',
+      platform: depsRef.current.platformRef?.current || 'x',
       seed,
     });
     const requestId = randomId('rc-');
@@ -388,7 +388,7 @@ export function useRecommendation(deps) {
 
   // A freshly created room has no playback yet, so its first queue is built
   // from up to three saved keywords. The extension fetches a few videos for
-  // each keyword; the initiating tab shuffles the combined batch and appends
+  // each keyword; the initiating tab preserves the ranked order and appends
   // it in one event. Other clients only replay that queue event.
   async function requestInitialQueue() {
     const {
@@ -410,6 +410,7 @@ export function useRecommendation(deps) {
       topics: topicsRef.current,
       seed,
       count: settings.initialTopics,
+      favorites: depsRef.current.favorites,
       platform: depsRef.current.platformRef?.current || 'x',
     });
     if (!sources.length) return false;
@@ -439,7 +440,6 @@ export function useRecommendation(deps) {
     recommendInitialRef.current = {
       requestId,
       batchId,
-      seed,
       requester: depsRef.current.clientIdRef.current,
     };
     clearRecommendTimeout();
@@ -469,7 +469,7 @@ export function useRecommendation(deps) {
   function handleRecommendRequestEvent(event) {
     if (!recommendationRequestIdValid(event.requestId) || !recommendationRequestIdValid(event.batchId)) return;
     recommendClock().observe(event.version);
-    if (event.origin !== 'manual') return;
+    if (event.origin !== 'manual' || event.requestId.startsWith('browse-')) return;
     if (event.requester === depsRef.current.clientIdRef.current) return;
     if (Date.now() >= Number(event.expiresAt)) return;
     updateRecommendation(state => acceptRecommendationRequest(state, event, { now: Date.now() }));
@@ -518,7 +518,7 @@ export function useRecommendation(deps) {
     if (initial && initial.requestId === event.requestId && initial.batchId === event.batchId) {
       finishRecommendRequest(event.requestId);
       setRequestFeedback(null);
-      if (replayingRef.current || initial.requester !== depsRef.current.clientIdRef.current) return;
+      if (!depsRef.current.isSoloRoom || replayingRef.current || initial.requester !== depsRef.current.clientIdRef.current) return;
       if (queueRef.current.length || currentItemRef.current) {
         setStatus('房间已经有队列了，跳过这次初始推荐');
         return;
@@ -529,17 +529,13 @@ export function useRecommendation(deps) {
         setStatus('初始推荐没有找到可播放的视频，可用关键词手动搜索');
         return;
       }
-      const shuffled = recommendationShuffle(
-        items,
-        recommendationRandom(recommendationSeed(initial.seed, 'initial-queue')),
-      );
       void sendEvent({
         type: MSG.QUEUE_ADD,
-        items: shuffled,
-        selectItemId: shuffled[0].id,
+        items,
+        selectItemId: items[0].id,
       }).then((outcome) => {
         depsRef.current.setStatus(outcome.ok
-          ? `已把 ${shuffled.length} 条初始推荐加入队列`
+          ? `已把 ${items.length} 条初始推荐加入队列`
           : outcome.message);
       });
       return;
@@ -549,7 +545,7 @@ export function useRecommendation(deps) {
     if (auto && auto.requestId === event.requestId && auto.batchId === event.batchId) {
       finishRecommendRequest(event.requestId);
       if (replayingRef.current || auto.requester !== depsRef.current.clientIdRef.current) return;
-      if (!autoRefillSupportedRef.current) return;
+      if (!depsRef.current.isSoloRoom || !recommendationRef.current.autoRefill) return;
       const remaining = queueRef.current.length - queueCursorRef.current - 1;
       if (remaining > settings.autoQueueThreshold || queueRef.current.length >= settings.maxQueueItems) {
         setStatus('队列已经变化，跳过这次自动补充');
@@ -561,7 +557,8 @@ export function useRecommendation(deps) {
         setStatus('自动推荐没有找到新的可播放内容');
         return;
       }
-      void sendEvent({ type: MSG.QUEUE_ADD, items }).then(outcome => {
+      const ranked = auto.mode === 'mixed' ? prioritizeFavoriteAuthor(items, depsRef.current.favorites) : items;
+      void sendEvent({ type: MSG.QUEUE_ADD, items: ranked }).then(outcome => {
         depsRef.current.setStatus(outcome.ok
           ? `已自动补充 ${items.length} 条推荐到队尾`
           : outcome.message);
@@ -571,19 +568,22 @@ export function useRecommendation(deps) {
 
     if (event.origin !== 'manual') return;
     const isRequester = recommendPendingRef.current === event.requestId;
+    if (event.requestId.startsWith('browse-') && !isRequester) return;
     if (isRequester) finishRecommendRequest(event.requestId);
     const items = sanitizeRecommendationItems(event.items, settings.manualLimit);
-    const next = acceptRecommendationResult(recommendationRef.current, event, items, { now: Date.now() });
+    const state = recommendationRef.current;
+    const ranked = isRequester && depsRef.current.isSoloRoom && state.mode === 'mixed'
+      ? prioritizeFavoriteAuthor(items, depsRef.current.favorites) : items;
+    const next = acceptRecommendationResult(state, event, ranked, { now: Date.now() });
     if (next === recommendationRef.current) return;
     commitRecommendation(next);
     if (next.status === 'empty') {
       setStatus(event.failures?.length
         ? `这批推荐没有新内容：${event.failures[0].message}`
         : '这批推荐没有新的可播放内容，换一批试试');
-    } else if (isRequester && !replayingRef.current) {
-      acceptAllCandidates();
+
     } else {
-      setStatus(`已收到 ${next.items.length} 条随机候选，不会自动播放`);
+      setStatus(`已收到 ${next.items.length} 条候选，点「加入待播」选片`);
     }
   }
 
@@ -725,6 +725,12 @@ export function useRecommendation(deps) {
     if (!item) return;
     const batchId = recommendationRef.current.batchId;
     if (!batchId) return;
+    if (action === 'reject' && batchId.startsWith('browse-')) {
+      saveRecommendationMemoryState(recordRecommendationRejection(recommendMemoryRef.current, item, Date.now()));
+      updateRecommendation(state => acceptRecommendationAction(state, { batchId, itemId: item.id }));
+      setStatus('已隐藏这条推荐');
+      return;
+    }
     if (action === 'accept') {
       const admission = queueAdmission(queueRef.current, item.id, roomSettings().maxQueueItems);
       if (admission !== 'ready') {
@@ -811,7 +817,6 @@ export function useRecommendation(deps) {
     recommendationRef,
     recommendPendingRef,
     recommendAttemptsRef,
-    autoRefillSupportedRef,
     exploreNextBusy,
     requestRecommendation,
     requestExploreNext,

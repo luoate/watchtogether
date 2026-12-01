@@ -81,10 +81,8 @@ export function useRoomClock({ socketRef, isPlaying, onClockSample }) {
   async function warmClock() {
     for (let i = 0; i < 3; i += 1) {
       // Stop early once a sample is comfortably good; the interval keeps it fresh.
-      if (clockRttRef.current > 0 && clockRttRef.current < 250) break;
-      // eslint-disable-next-line no-await-in-loop
       const ok = await pingClock();
-      if (!ok) break;
+      if (!ok || clockRttRef.current < 250) break;
     }
   }
 

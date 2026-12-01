@@ -1,11 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { SERVER_URL } from './config.js';
 import { clearAccount, currentAccount, saveAccount, verifyAccount } from './account.js';
 import { roomIdFromPath, stageIdFromPath } from './utils/room-url.js';
 import LoginScreen from './views/LoginScreen.jsx';
 import Home from './views/Home.jsx';
-import Room from './room/Room.jsx';
-import './styles.css';
+
+function RoomLoadError() {
+  return (
+    <main className="gate-main" role="alert">
+      <p>房间界面加载失败，请检查网络后重试。</p>
+      <button className="btn secondary" onClick={() => location.reload()}>重新加载</button>
+    </main>
+  );
+}
+
+const Room = lazy(() => import('./room/Room.jsx').catch(() => ({ default: RoomLoadError })));
 
 export default function App() {
   const [account, setAccount] = useState(() => currentAccount());
@@ -38,7 +47,8 @@ export default function App() {
 
   function handleLogin(next) {
     // Home reads this once its room list arrives and reopens the latest room.
-    sessionStorage.setItem('wt:resumeOnce', '1');
+    if (!roomIdFromPath() && !stageIdFromPath()) sessionStorage.setItem('wt:resumeOnce', '1');
+    else sessionStorage.removeItem('wt:resumeOnce');
     setAccount(next);
   }
 
@@ -54,8 +64,11 @@ export default function App() {
   if (!account) return <LoginScreen onLogin={handleLogin} />;
 
   const stageId = stageIdFromPath();
-  if (stageId) return <Room roomId={stageId} account={account} onLogout={logout} shell="stage" />;
-  const roomId = roomIdFromPath();
+  const roomId = stageId || roomIdFromPath();
   if (!roomId) return <Home account={account} onLogout={logout} />;
-  return <Room roomId={roomId} account={account} onLogout={logout} />;
+  return (
+    <Suspense fallback={<main className="gate-main" role="status">正在载入房间…</main>}>
+      <Room roomId={roomId} account={account} onLogout={logout} shell={stageId ? 'stage' : ''} />
+    </Suspense>
+  );
 }

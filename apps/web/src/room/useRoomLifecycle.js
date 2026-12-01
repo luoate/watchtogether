@@ -137,7 +137,7 @@ export function useRoomLifecycle(deps) {
       }
       } finally { replayingRef.current = false; }
       if (socketRef.current !== socket || roomClosedRef.current) return;
-      await requestRecovery();
+      await requestRecovery(snapshot.participants);
       if (socketRef.current !== socket || roomClosedRef.current) return;
       joinedRef.current = true;
       setJoined(true);
@@ -162,6 +162,10 @@ export function useRoomLifecycle(deps) {
       envelopeLog.push(envelope);
       await handleEnvelope(envelope);
       }).catch(() => setStatus('房间消息恢复失败'));
+    });
+
+    socket.on('room:mode', mode => {
+      if (socketRef.current === socket && mode === 'shared') depsRef.current.markShared();
     });
 
     socket.on('presence:update', (nextParticipants) => {
@@ -304,7 +308,7 @@ export function useRoomLifecycle(deps) {
       generation: roomSyncRef.current.generation, versions: { ...roomSyncRef.current.versions } };
   }
 
-  async function requestRecovery() {
+  async function requestRecovery(snapshotParticipants) {
     const {
       socketRef, roomClosedRef, roomSyncRef, recoveryRef, clientIdRef, sessionIdRef,
       intentClockRef, commitQueue, queueCursorRef, setQueueCursor, currentItemRef,
@@ -312,11 +316,14 @@ export function useRoomLifecycle(deps) {
       participantsRef,
     } = depsRef.current;
     if (!socketRef.current?.signalSupported) return;
+    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
+    const members = snapshotParticipants ?? participantsRef.current;
+    const peerCount = members.filter(p => `${p.clientId}/${p.sessionId}` !== self).length;
+    // After replaying a solo snapshot there is nobody else to answer.
+    if (Array.isArray(snapshotParticipants) && peerCount === 0) return;
     const pending = { requestId: randomId('sync-'), revision: roomSyncRef.current.revision, best: null, responses: 0 };
     recoveryRef.current = pending;
-    const self = `${clientIdRef.current}/${sessionIdRef.current}`;
-    pending.expected = Math.max(1, (participantsRef?.current || [])
-      .filter(p => !p.isComputer && `${p.clientId}/${p.sessionId}` !== self).length);
+    pending.expected = Math.max(1, peerCount);
     // Any joined viewer may answer. Stop waiting as soon as everyone replied,
     // or shortly after the first reply arrives, instead of always burning the
     // full window — a two-person room reconnects in a few hundred milliseconds.
@@ -373,6 +380,7 @@ export function useRoomLifecycle(deps) {
         peerStatusRef.current.set(envelope.senderId, { status: event, serverTime: envelope.serverTime, expiresAt: envelope.expiresAt, sessionId: envelope.sessionId });
         setPeerStatusTick(n => n + 1);
       } else if (event.type === 'SYNC_REQUEST' && envelope.slot === 'request' && joinedRef.current && !replayingRef.current
+        && !(envelope.senderId === clientIdRef.current && envelope.sessionId === sessionIdRef.current)
         && event.targetClient === envelope.senderId && event.targetSession === envelope.sessionId) {
         const response = { type: 'SYNC_STATE', requestId: event.requestId, targetClient: event.targetClient, targetSession: event.targetSession, state: recoveryBundle() };
         if (new TextEncoder().encode(JSON.stringify(response)).length > 46000) {
@@ -493,7 +501,7 @@ export function useRoomLifecycle(deps) {
     localAnchorRef.current = { at: Date.now(), anchorServerMs: next.anchorServerMs };
     setPlayback(next);
     applyPlayback(next);
-    sendEvent({ type: MSG.PLAYBACK, ...next });
+    return sendEvent({ type: MSG.PLAYBACK, ...next });
   }
 
   function sendSeek(positionSeconds) {
@@ -527,7 +535,7 @@ export function useRoomLifecycle(deps) {
     seekBroadcastTimerRef.current = setTimeout(() => {
       seekBroadcastTimerRef.current = null;
       const latest = playbackRef.current;
-      if (!latest) return;
+      if (latest !== next) return;
       // An explicit seek is followed immediately by every viewer instead of
       // waiting for the loose drift thresholds.
       sendEvent({ type: MSG.PLAYBACK, ...latest, seek: true });

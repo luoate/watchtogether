@@ -4,7 +4,8 @@ import { useEffect } from 'react';
 export function useRoomKeyboard({ playerRef, playerApiRef, setTheater }) {
   useEffect(() => {
     function onKeyDown(event) {
-      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (event.defaultPrevented || event.isComposing
+        || document.querySelector('dialog[open], [role="menu"], [role="dialog"]:not([aria-hidden="true"])')) return;
       const target = event.target;
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
@@ -16,6 +17,12 @@ export function useRoomKeyboard({ playerRef, playerApiRef, setTheater }) {
         return;
       }
       if (!playerRef.current) return;
+      // Holding a seek key keeps stepping. Toggle and queue actions should
+      // happen once per physical press, including on keyboards with fast repeat.
+      if (event.repeat && [' ', 'm', 'f', 'j', 'k', 'arrowup', 'arrowdown'].includes(event.key.toLowerCase())) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === ' ') {
         if (tag === 'BUTTON' || tag === 'A') return;
         event.preventDefault();

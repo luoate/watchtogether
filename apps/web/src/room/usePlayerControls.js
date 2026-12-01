@@ -2,6 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { MSG, randomId } from '@wt/shared';
 import { roomPositionMs } from '../playback-clock.js';
 
+// Variants are ordered from highest to lowest bitrate. Starting at the
+// preferred one, visit each fallback once before asking for fresh links.
+export function nextVariantIndex(index, count, preferred) {
+  if (count < 2) return -1;
+  const next = (index + 1) % count;
+  return next === preferred ? -1 : next;
+}
+
 // Owns player media controls (play/pause, mute/volume, seek ±N, quality,
 // local rate, fullscreen/theater, native iOS fullscreen, host playback toggle,
 // metadata/error/retry/reresolve handling, and screen wake lock).
@@ -9,6 +17,7 @@ export function usePlayerControls({
   role,
   isSoloRoom,
   soloRoomRef,
+  socketRef,
   joined,
   currentItem,
   currentItemRef,
@@ -83,6 +92,7 @@ export function usePlayerControls({
   // for the same id would return the same dead post again, so the error panel must
   // win on the second failure.
   const reresolveRef = useRef(new Set());
+  const qualityResumeRef = useRef(null);
 
   function preferredVariantIndex(item) {
     if (qualityPref === 'data' && item?.variants?.length) return item.variants.length - 1;
@@ -216,6 +226,7 @@ export function usePlayerControls({
   }
 
   async function togglePlay() {
+    if (!socketRef.current?.connected) { setStatus('正在重连，恢复后可以控制播放'); return; }
     // Keyboard transport shortcuts fire when the bar is hidden; an action with
     // no visible effect reads as broken, so bring the bar back with it.
     wakeControls();
@@ -336,20 +347,27 @@ export function usePlayerControls({
   // Skip ±10 s using the same shared-position path as the slider, so the other
   // devices follow immediately. The local element seeks first for instant
   // feedback; the sync loop then trims any remaining difference.
-  function seekBy(seconds) {
+  function currentPosition() {
     const current = playbackRef.current;
     const video = videoRef.current;
-    const local = Boolean(video && localPlaybackEnabledRef.current);
-    const from = local
-      ? video.currentTime
-      : current
-        ? roomPositionMs(current, serverNow()) / 1000
-        : 0;
+    return video && localPlaybackEnabledRef.current && video.dataset.itemId === current?.itemId && video.readyState >= 1
+      ? video.currentTime : roomPositionMs(current, serverNow()) / 1000;
+  }
+
+  function seekBy(seconds) {
+    seekTo(currentPosition() + seconds);
+  }
+
+  function seekTo(seconds) {
+    if (!socketRef.current?.connected) { setStatus('正在重连，恢复后可以控制播放'); return; }
+    if (!Number.isFinite(seconds) || !playbackRef.current) return;
+    const video = videoRef.current;
+    const local = video && localPlaybackEnabledRef.current && video.dataset.itemId === playbackRef.current.itemId;
     const knownDuration = local && Number.isFinite(video.duration) && video.duration > 0
       ? video.duration
       : duration;
     const limit = knownDuration > 0 ? knownDuration - 0.1 : Infinity;
-    const target = Math.min(Math.max(0, from + seconds), Math.max(0, limit));
+    const target = Math.min(Math.max(0, seconds), Math.max(0, limit));
     if (local) {
       try {
         video.currentTime = target;
@@ -366,7 +384,12 @@ export function usePlayerControls({
     localStorage.setItem('wt:quality', next);
     const item = currentItemRef.current;
     if (item?.variants?.length) {
-      setVariantIndex(next === 'data' ? item.variants.length - 1 : 0);
+      const index = next === 'data' ? item.variants.length - 1 : 0;
+      const video = videoRef.current;
+      if (index !== variantIndex && soloRoomRef.current && video?.dataset.itemId === item.id) {
+        qualityResumeRef.current = { playback: playbackRef.current, time: video.currentTime };
+      }
+      setVariantIndex(index);
       setMediaError('');
       setStatus(next === 'data' ? '已切换到流畅画质' : '已切换到最高画质');
     }
@@ -465,15 +488,19 @@ export function usePlayerControls({
       video.muted = true;
       setIsMuted(true);
     }
-    if (soloRoomRef.current && localRate !== 1) {
+    if (soloRoomRef.current) {
       try { video.playbackRate = localRate; } catch { /* Not ready yet. */ }
     }
     // Shared rooms: land on the room's live position before the first frame
     // moves. This is the one moment a seek is invisible — the picture has not
     // started yet — so a late joiner or a slow follower never flashes 0:00 or
     // starts a second behind.
-    if (!soloRoomRef.current && !seekingRef.current && playbackRef.current) {
-      const target = roomPositionMs(playbackRef.current, serverNow()) / 1000;
+    const resume = qualityResumeRef.current;
+    qualityResumeRef.current = null;
+    if (!seekingRef.current && playbackRef.current) {
+      const target = soloRoomRef.current
+        ? (resume?.playback === playbackRef.current ? resume.time : playbackRef.current.positionMs / 1000)
+        : roomPositionMs(playbackRef.current, serverNow()) / 1000;
       const limit = Number.isFinite(video.duration) && video.duration > 0
         ? Math.max(0, video.duration - 0.1) : target;
       const aligned = Math.min(target, limit);
@@ -514,17 +541,10 @@ export function usePlayerControls({
     setMediaError('');
     setLoading(false);
     const variants = currentItem?.variants || [];
-    if (variantIndex + 1 < variants.length) {
-      setVariantIndex((index) => index + 1);
-      setStatus('当前清晰度不可用，正在尝试下一档');
-      return;
-    }
-    // In data-saving mode we started from the lowest bitrate. Before giving
-    // up, fall back to the highest variant — it is a different encode and may
-    // be the one this phone can actually decode.
-    if (qualityPref === 'data' && variantIndex > 0) {
-      setVariantIndex(0);
-      setStatus('流畅画质不可用，正在尝试最高画质');
+    const next = nextVariantIndex(variantIndex, variants.length, preferredVariantIndex(currentItem));
+    if (next >= 0) {
+      setVariantIndex(next);
+      setStatus('当前清晰度不可用，正在尝试其他画质');
       return;
     }
     const code = Number(videoRef.current?.error?.code) || 0;
@@ -598,6 +618,8 @@ export function usePlayerControls({
     toggleMute,
     changeVolume,
     seekBy,
+    seekTo,
+    currentPosition,
     chooseQuality,
     chooseLocalRate,
     toggleFullscreen,

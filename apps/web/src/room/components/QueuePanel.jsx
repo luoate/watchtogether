@@ -1,7 +1,7 @@
 // Queue under the player: the current queue strip, edit mode with its
 // reorder/remove controls, and the per-item favorite toggle.
 
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { followKey } from '@wt/shared';
 import { Icon } from '../../icons.jsx';
 
@@ -10,7 +10,7 @@ function QueuePanel({
   queueCursor,
   isSoloRoom,
   managing,
-  sheetOpen = false,
+  sheetOpen = false, feed = false, connected = true,
   favoriteIds,
   followHandles,
   onToggleManaging,
@@ -20,6 +20,8 @@ function QueuePanel({
   onToggleFavorite,
   onToggleFollowAuthor,
 }) {
+  const [inspectedId, setInspectedId] = useState('');
+  const inspected = queue.find(item => item.id === inspectedId);
   const activeChipRef = useRef(null);
 
   useEffect(() => {
@@ -118,6 +120,13 @@ function QueuePanel({
           </ol>
         </div>
       ) : null}
+      {feed && !managing && inspected && <div className="feed-queue-detail">
+        <strong>@{inspected.handle || inspected.id}</strong><p>{inspected.text}</p>
+        <button type="button" className="btn secondary" disabled={!connected || inspected === queue[queueCursor]}
+          onClick={() => onJump(queue.indexOf(inspected))}>
+          {inspected === queue[queueCursor] ? '正在看' : isSoloRoom ? '播放这条' : '全房播放'}
+        </button>
+      </div>}
       {queue.length > 0 ? (
         <div className="queue-strip">
           {queue.map((item, index) => (
@@ -126,11 +135,12 @@ function QueuePanel({
               key={item.id}
               ref={index === queueCursor ? activeChipRef : null}
               className={`queue-chip${index === queueCursor ? ' active' : ''}${index < queueCursor ? ' is-played' : ''}`}
-              onClick={() => onJump(index)}
-              title={`${index < queueCursor ? '已播，回看' : '载入收藏（暂停等待播放）'}：${item.text || item.id}`}
-              aria-label={`${index < queueCursor ? '回看' : '载入收藏'} @${item.handle || item.id}`}
+              onClick={() => feed ? setInspectedId(item.id) : onJump(index)}
+              title={feed ? item.text || item.id : `${index < queueCursor ? '已播，回看' : '载入收藏（暂停等待播放）'}：${item.text || item.id}`}
+              aria-label={`${feed ? '查看条目' : index < queueCursor ? '回看' : '载入收藏'} @${item.handle || item.id}`}
             >
               <span className="queue-index">{index < queueCursor ? '✓' : String(index + 1).padStart(2, '0')}</span>
+              {feed && <small>{index < queueCursor ? '已播' : index === queueCursor ? '正在看' : '待播'}</small>}
               <span className="queue-handle">@{item.handle || item.id}</span>
             </button>
           ))}

@@ -250,7 +250,7 @@ try {
 
   // A solo room is one owner plus the resolver. Other viewer accounts are
   // refused even when they know the room id.
-  const solo = await request('/api/rooms', { mode: 'solo' }, owner.token);
+  const solo = await request('/api/rooms', {}, owner.token);
   assert.equal(solo.status, 201);
   assert.equal(solo.data.mode, 'solo');
   const soloPrefix = `/api/rooms/${solo.data.roomId}`;
@@ -261,7 +261,13 @@ try {
   assert.equal((await request(soloPrefix)).data.mode, 'solo');
   assert.equal((await request(soloPrefix)).data.participants.length, 2);
   assert.equal((await request('/api/rooms/public')).data.rooms.some(room => room.roomId === solo.data.roomId), false);
-  console.log('[ok] solo room: owner and resolver only, not listed publicly');
+  assert.equal((await request(soloPrefix, { mode: 'shared' }, viewer.token, 'PATCH')).status, 403);
+  assert.equal((await request(soloPrefix, { mode: 'shared' }, owner.token, 'PATCH')).status, 200);
+  assert.equal((await request(soloPrefix, { mode: 'shared' }, owner.token, 'PATCH')).status, 200);
+  assert.equal((await soloJoin('solo-other', viewer.token)).status, 200);
+  assert.equal((await request(soloPrefix)).data.mode, 'shared');
+  assert.equal((await request('/api/rooms/public')).data.rooms.some(room => room.roomId === solo.data.roomId), false);
+  console.log('[ok] solo by default, owner-only invitation upgrade, same unlisted room');
 
   const second = (await request('/api/rooms', {}, owner.token)).data;
   let received = null;

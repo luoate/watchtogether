@@ -65,6 +65,7 @@ console.log('[ok] shared queue edits preserve active playback; search results mo
 
 const participants = [{ clientId: 'b' }, { clientId: 'a' }];
 const shortQueue = ['1', '2', '3', '4', '5', '6', '7'].map(item);
+assert.equal(autoFeedKey(shortQueue, 2, [{ clientId: '0', isComputer: true }, ...participants], 'a'), '3:7:7');
 assert.equal(autoFeedKey(shortQueue, 1, participants, 'a'), '');
 assert.equal(autoFeedKey(shortQueue, 2, participants, 'a'), '3:7:7');
 assert.equal(autoFeedKey(shortQueue, 3, participants, 'a'), '4:7:7');

@@ -5,16 +5,21 @@
 import { editQueue, insertNext, insertQueue, moveToFront } from '../queue.js';
 import { sanitizeItem, sanitizeItems, mergeQueue, replaceQueueItems } from './sanitize.js';
 import { MAX_SEARCH_QUERY } from './constants.js';
+import { parseItemId } from '@wt/shared';
 
 // ─── Per-type handlers ─────────────────────────────────────────────────────────
 
-function handleChat(event, envelope, { dedupeKey, setChat, seenRef }) {
+function handleChat(event, envelope, { dedupeKey, setChat }) {
   // Already deduped by the caller; the bloom state is managed upstream.
   const text = String(event.text || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 500);
   if (!text) return null;
+  const mark = event.marker;
+  const item = typeof mark?.itemId === 'string' && parseItemId(mark.itemId);
+  const marker = item && Number.isSafeInteger(mark.positionMs) && mark.positionMs >= 0
+    ? { itemId: item.id, positionMs: mark.positionMs } : null;
   return () => setChat(prev => [
     ...prev.slice(-199),
-    { key: dedupeKey, senderId: envelope.senderId, text, at: envelope.serverTime },
+    { key: dedupeKey, senderId: envelope.senderId, text, marker, at: envelope.serverTime },
   ]);
 }
 
@@ -211,6 +216,13 @@ function handleSearchItems(event, envelope, ctx) {
   if (isOwnRequest) { clearSearchPending(); setRequestFeedback(null); }
   const incoming = sanitizeItems(event.items);
   const query = String(event.query || '').slice(0, MAX_SEARCH_QUERY);
+  if (String(event.requestId || '').startsWith('browse-')) {
+    if (!isOwnRequest) return null;
+    return () => {
+      ctx.setSearchResults(incoming);
+      setRequestFeedback(incoming.length ? null : { message: '没有找到可加入的视频', retry: true });
+    };
+  }
   if (!incoming.length) {
     if (!isOwnRequest) return null;
     const rawCount = Number(event.rawCount);
@@ -244,11 +256,11 @@ function handleSearchItems(event, envelope, ctx) {
 function handlePlayback(event, envelope, ctx) {
   const {
     currentItemRef, seekingRef, playbackRef, roomSyncRef, localAnchorRef,
-    videoRef, serverNow, roomPositionMs: rpm, setPlayback, applyPlayback,
+    videoRef, serverNow, setPlayback, applyPlayback,
     replayingRef,
   } = ctx;
   if (!currentItemRef.current || event.itemId !== currentItemRef.current.id) return null;
-  if (envelope.senderId === ctx.clientIdRef.current) return null;
+  if (envelope.senderId === ctx.clientIdRef.current && !replayingRef.current) return null;
 
   // Stash mid-drag remote play/pause into the ref so our own seek on release
   // inherits the other viewer's action instead of undoing it room-wide.
@@ -270,7 +282,7 @@ function handlePlayback(event, envelope, ctx) {
   // Ignore remote playback anchored before our own recent action.
   const anchorServerMs = Number(event.anchorServerMs) || envelope.serverTime;
   const local = localAnchorRef.current;
-  if (Date.now() - local.at < 3000 && anchorServerMs < local.anchorServerMs - 1000) return null;
+  if (!event.version && !replayingRef.current && Date.now() - local.at < 3000 && anchorServerMs < local.anchorServerMs - 1000) return null;
 
   const next = {
     itemId: event.itemId,
@@ -290,9 +302,9 @@ function handlePlayback(event, envelope, ctx) {
   const wasPlaying = playbackRef.current?.paused === false;
   // A pause broadcast that arrived late describes where playback was, not where
   // it now is. Keep the pause but stay at the local frame instead of rewinding.
-  if (next.paused && video && Number.isFinite(video.currentTime)
+  if (!event.version && !event.seek && !replayingRef.current && next.paused && video && Number.isFinite(video.currentTime)
     && envelopeAge > 2000 && video.currentTime > 0
-    && rpm(next, serverNow) / 1000 < video.currentTime - 1.2) {
+    && next.positionMs / 1000 < video.currentTime - 1.2) {
     next.positionMs = Math.round(video.currentTime * 1000);
     next.anchorServerMs = serverNow();
   }
@@ -418,5 +430,10 @@ export function dispatchRoomEvent(envelope, event, ctx) {
       return;
   }
 
-  if (sideEffect) sideEffect();
+  if (!sideEffect) return;
+  sideEffect();
+  if ([ctx.MSG.QUEUE_NEXT, ctx.MSG.QUEUE_PREV, ctx.MSG.QUEUE_JUMP].includes(event.type)
+    && !ctx.isSoloRoom && !ctx.replayingRef.current && envelope.senderId !== ctx.clientIdRef.current) {
+    ctx.setStatus(`${ctx.senderName(envelope.senderId)} 切换了视频`);
+  }
 }

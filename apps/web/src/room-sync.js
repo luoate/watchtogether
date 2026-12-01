@@ -25,6 +25,7 @@ export function eventFields(event, currentItemId = '') {
   if (event.type === MSG.QUEUE_ADD) return !currentItemId || (event.selectItemId && event.selectItemId !== currentItemId) ? selection : ['queue'];
   if (event.type === MSG.ITEM) return !currentItemId || event.mode !== 'append' ? selection : ['queue'];
   if (event.type === MSG.QUEUE_EDIT) return event.action === 'remove' && event.itemId === currentItemId ? selection : ['queue'];
+  if (event.type === MSG.SEARCH_ITEMS && String(event.requestId || '').startsWith('browse-')) return [];
   if ([MSG.FEED_ITEMS, MSG.SEARCH_ITEMS].includes(event.type)) return !currentItemId || event.autoPlay ? selection : ['queue'];
   // Accepting a candidate both removes it from the shared batch and inserts it
   // into the queue. "Next" also changes the selected item and playback anchor,
@@ -109,10 +110,13 @@ export function readinessDecision(wait, records, participants, now, self) {
     return freshStatus(r, now) && `${id}/${r.sessionId}` === key && r.status.generation === wait.generation && r.status.ready;
   });
 }
-export function bufferedAhead(video) {
-  try { for (let i = 0; i < video.buffered.length; i++) {
-    if (video.buffered.start(i) <= video.currentTime && video.buffered.end(i) >= video.currentTime) return video.buffered.end(i) - video.currentTime;
-  } } catch { /* Source replacement invalidates TimeRanges. */ }
+export function bufferedAhead(video, position = video?.currentTime) {
+  try {
+    const ranges = video?.buffered;
+    for (let i = 0; i < (ranges?.length || 0); i++) {
+      if (ranges.start(i) <= position && position < ranges.end(i)) return ranges.end(i) - position;
+    }
+  } catch { /* Source replacement invalidates TimeRanges. */ }
   return 0;
 }
 export function mediaReady(video, expectedSource, blocked, targetSeconds = 0) {
@@ -120,7 +124,7 @@ export function mediaReady(video, expectedSource, blocked, targetSeconds = 0) {
   // The YouTube shim has no real src/readyState/buffered semantics; treat a
   // mounted iframe as ready once it is advancing near the room position.
   if (video.isYouTubeShim) {
-    if (video.currentSrc !== expectedSource || video.error) return false;
+    if (video.currentSrc !== expectedSource || video.error || video.readyState < 3) return false;
     return Math.abs(video.currentTime - targetSeconds) <= 1.5;
   }
   if (video.currentSrc !== expectedSource || video.seeking || video.error || video.readyState < 3) return false;

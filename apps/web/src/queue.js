@@ -32,7 +32,7 @@ export function moveToFront(items, itemId) {
 export function autoFeedKey(items, index, participants, clientId, { threshold = 4, maxItems = MAX_QUEUE_ITEMS } = {}) {
   const remainingAfter = items.length - index - 1;
   if (!items[index] || index < 0 || remainingAfter > threshold || items.length >= maxItems) return '';
-  const leader = participants.map(person => person.clientId).filter(Boolean).sort()[0];
+  const leader = participants.filter(person => !person.isComputer).map(person => person.clientId).filter(Boolean).sort()[0];
   if (!leader || leader !== clientId) return '';
   return `${items[index].id}:${items.at(-1).id}:${items.length}`;
 }

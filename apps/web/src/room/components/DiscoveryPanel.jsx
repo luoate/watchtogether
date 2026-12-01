@@ -53,7 +53,8 @@ function DiscoveryPanel({
   return (
     <section className="panel" aria-labelledby="discover-title" hidden={!active}>
       <div className="panel-head">
-        <h2 id="discover-title">发现</h2>
+        <h2 id="discover-title">找片</h2>
+        <button type="button" className="text-button" onClick={search.openLinks}>粘贴链接</button>
         <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
       </div>
       <PlatformSwitcher platform={platform} onChange={onPlatformChange} />
@@ -91,6 +92,16 @@ function DiscoveryPanel({
           </button>
         </div>
       </form>
+      {search.results.length > 0 && <ul className="recommend-list">{search.results.map(item => (
+        <li className="recommend-card" key={item.id}>
+          {item.poster && <img className="recommend-poster" src={item.poster} alt="" loading="lazy" referrerPolicy="no-referrer" />}
+          <div className="recommend-body"><strong>{item.handle || item.id}</strong><p>{item.text}</p>
+            <button type="button" className="text-button" disabled={queueIds.has(item.id)} onClick={() => search.enqueue(item)}>
+              {queueIds.has(item.id) ? '已在队列' : '加入待播'}
+            </button>
+          </div>
+        </li>
+      ))}</ul>}
       <div className="topic-block">
         <div className="topic-head">
           <span className="meta">关键词按钮</span>
@@ -112,7 +123,7 @@ function DiscoveryPanel({
                   className="topic-search"
                   onClick={() => onSearchTopic(topic)}
                   disabled={!agentConnected || searchBusy}
-                  title={`搜索“${topic}”并把结果加入队列`}
+                  title={`搜索“${topic}”的视频`}
                 >
                   <Icon name="search" size={13} />
                   {topic}
@@ -170,7 +181,7 @@ function DiscoveryPanel({
         onToggleFollow={onToggleFollow}
       />
       <p className="panel-note">
-        结果插到当前视频后面，不打断播放。关键词按钮属于当前账号。
+        搜索结果仅在本机展示。点「加入待播」会追加到房间队尾。
       </p>
     </section>
   );
