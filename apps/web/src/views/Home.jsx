@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { ROOM_CAPACITY } from '@wt/shared';
 import { useAdminRoom } from '../room/useAdminRoom.js';
 import { ROOM_MODE_LABEL } from '../room/constants.js';
 import AdminConsole from '../room/components/AdminConsole.jsx';
@@ -14,14 +13,13 @@ export default function Home({ account, onLogout }) {
   const [publicError, setPublicError] = useState('');
   const [myRooms, setMyRooms] = useState([]);
   const [myRoomsError, setMyRoomsError] = useState('');
-  const [myRoomsLoaded, setMyRoomsLoaded] = useState(false);
   const [listVersion, setListVersion] = useState(0);
   const [theme, toggleTheme] = useTheme();
   const user = account.user;
   const admin = useAdminRoom({ account });
   const {
     roomId, setRoomId, roomKey, setRoomKey, busy, error, mode, setMode,
-    publicName, setPublicName, isPublic, createRoom, joinRoom, joinPublic,
+    publicName, setPublicName, isPublic, startViewing, joinRoom, joinPublic,
     homeToast, setHomeToast,
   } = admin;
 
@@ -53,7 +51,6 @@ export default function Home({ account, onLogout }) {
         if (!alive) return;
         setMyRooms(Array.isArray(data.rooms) ? data.rooms : []);
         setMyRoomsError('');
-        setMyRoomsLoaded(true);
       } catch (err) {
         if (alive) setMyRoomsError(`我的房间加载失败：${err.message}`);
       }
@@ -78,22 +75,6 @@ export default function Home({ account, onLogout }) {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [user.isComputer, account.token, listVersion]);
-
-  // After a fresh login, go straight back to the most recently active room.
-  // The flag is set once at login and cleared here, so deliberately returning
-  // home later in the same session never bounces the user back into a room.
-  useEffect(() => {
-    if (!myRoomsLoaded || user.isComputer || user.isAdmin) return;
-    const homeKey = `wt:homeSeen:${user.id}`;
-    if (sessionStorage.getItem('wt:resumeOnce') !== '1' && sessionStorage.getItem(homeKey)) return;
-    sessionStorage.setItem(homeKey, '1');
-    sessionStorage.removeItem('wt:resumeOnce');
-    const latest = myRooms.filter(room => room.mode === 'solo' && room.isOwner && sessionStorage.getItem(`wt:key:${room.roomId}`)).sort(
-      (a, b) => new Date(b.lastActive || 0).getTime() - new Date(a.lastActive || 0).getTime(),
-    )[0];
-    if (latest) location.href = `/s/${latest.roomId}`;
-    else void createRoom('solo');
-  }, [myRoomsLoaded, myRooms, user.id, user.isComputer, user.isAdmin, createRoom]);
 
   return (
     <div className="entry">
@@ -121,8 +102,8 @@ export default function Home({ account, onLogout }) {
           </p>
           <ol className="steps">
             <li>连接电脑端服务或 Chrome 扩展，让电脑在线找片</li>
-            <li>创建房间，电脑端自动接管视频解析和队列</li>
-            <li>一起看时把链接发给对方，播放与进度保持同步</li>
+            <li>进入单人观看，粘贴视频链接或从推荐中挑片</li>
+            <li>点击「邀请一起看」，朋友接受后进入共享房间</li>
           </ol>
         </section>
 
@@ -133,7 +114,7 @@ export default function Home({ account, onLogout }) {
           <div className="entry-card-head">
             <h2 id="entry-card-title">进入放映</h2>
             <span className="meta">
-              {isPublic ? '公开房间' : mode === 'solo' ? '私人房间' : '端到端加密'}
+              {isPublic ? '公开房间' : '本机观看'}
             </span>
           </div>
 
@@ -141,7 +122,7 @@ export default function Home({ account, onLogout }) {
 
 
 
-          <div className="mode-picker" role="radiogroup" aria-label="房间类型">
+          <div className="mode-picker" role="radiogroup" aria-label="观看方式">
             <button
               type="button"
               role="radio"
@@ -150,17 +131,7 @@ export default function Home({ account, onLogout }) {
               onClick={() => setMode('solo')}
             >
               <strong>单人观看</strong>
-              <small>仅自己使用 · 剧场界面 · 电脑端提供视频队列</small>
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={mode === 'shared'}
-              className={`mode-option ${mode === 'shared' ? 'selected' : ''}`}
-              onClick={() => setMode('shared')}
-            >
-              <strong>一起看</strong>
-              <small>凭邀请链接加入，最多 {ROOM_CAPACITY} 人同步</small>
+              <small>继续本机队列 · 接受邀请后一起看</small>
             </button>
             <button
               type="button"
@@ -194,8 +165,8 @@ export default function Home({ account, onLogout }) {
             </p>
           ) : null}
 
-          <button className="btn primary block" onClick={() => createRoom()} disabled={busy}>
-            {busy ? '正在创建' : isPublic ? '创建公开房间' : mode === 'solo' ? '开始单人观看' : '创建房间'}
+          <button className="btn primary block" onClick={startViewing} disabled={busy}>
+            {busy ? '正在创建' : isPublic ? '创建公开房间' : '继续单人观看'}
             {busy ? null : <Icon name="arrow-right" size={17} />}
           </button>
 

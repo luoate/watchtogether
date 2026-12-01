@@ -181,6 +181,10 @@ function fakeSocket() {
   }, {
     storage,
     xProvider: provider,
+    accountHomes: { douyin: {
+      available: () => true,
+      fetchPage: async () => ({ items: [{ id: 'douyin:7356906132482428172', platform: 'douyin', text: '海岸日出' }], cursor: '' }),
+    } },
     computerPrivateKey: keyPair.privateKey,
     createSocket: () => socket,
     fetch: async () => {
@@ -219,6 +223,13 @@ function fakeSocket() {
   const initialSettings = await replyFor('settings-0');
   check(initialSettings.type === 'agent:settings', 'agent announces settings on connect');
   check(Array.isArray(initialSettings.settings.exploreTopics), 'settings envelope carries the normalized shape');
+  check(initialSettings.accountHomeSites.includes('douyin') && initialSettings.availableSites.includes('douyin'),
+    'the connected computer advertises the Douyin home feed');
+  await send({ type: 'recommend:request', requestId: 'douyin-home', batchId: 'douyin-home', platform: 'douyin',
+    origin: 'manual', mode: 'account', sources: [{ kind: 'account', platform: 'douyin', weight: 100 }] });
+  const home = await replyFor('douyin-home');
+  check(home.items?.[0]?.id === 'douyin:7356906132482428172' && home.items[0].recommendSource.kind === 'account',
+    'explicit account mode delivers the Douyin recommendation to the viewer');
 
   await send({
     type: 'feed:request',

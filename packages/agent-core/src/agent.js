@@ -156,14 +156,17 @@ export class RoomAgent {
     storage = null,
     xProvider = null,
     bilibiliHome = null,
+    accountHomes = bilibiliHome ? { bilibili: bilibiliHome } : {},
     settings = null,
     fetch = globalThis.fetch,
     createSocket = null,
+    deliverSoloReply = null,
     logger = null,
     now = Date.now,
     timers = {},
   } = {}) {
-    this.cfg = validateConfig(config);
+    this.deliverSoloReply = deliverSoloReply;
+    this.cfg = deliverSoloReply ? { roomId: 'solo-' + config.userId } : validateConfig(config);
     this.onStatus = onStatus;
     this.onAuthError = onAuthError;
     this.computerPrivateKey = computerPrivateKey;
@@ -171,7 +174,7 @@ export class RoomAgent {
     this.legacyStorage = legacyStorage;
     this.storage = storage || createMemoryStorage();
     this.xProvider = xProvider;
-    this.bilibiliHome = bilibiliHome;
+    this.accountHomes = accountHomes;
     // YouTube discovery rides on anonymous InnerTube over this.fetch — the
     // daemon routes it through the proxy like x.com, the extension asks the
     // browser directly. No provider object is needed for it.
@@ -212,6 +215,7 @@ export class RoomAgent {
   }
 
   isConnected() {
+    if (this.deliverSoloReply) return true;
     return Boolean(this.ws && this.ws.readyState === OPEN);
   }
 
@@ -296,18 +300,18 @@ export class RoomAgent {
     const env = await discoveryCredentials(this.storage.local);
     return Object.keys(SITE_NAMES).filter(site => siteSettings(settings, site).enabled && (
       (site === 'x' && this.xProvider) || (site === 'youtube' && this.youTubeEnabled) || site === 'peertube'
-      || (site === 'bilibili' && !forSearch && this.bilibiliHome?.available())
+      || (!forSearch && this.accountHomes[site]?.available())
       || settings.sites?.[site]?.catalog?.length || (site === 'vimeo' && env.WT_VIMEO_ACCESS_TOKEN)
       || (site === 'twitch' && env.WT_TWITCH_CLIENT_ID && env.WT_TWITCH_APP_TOKEN)
     ));
   }
 
   async sendSettings(settings = null) {
-    if (!this.ws || this.ws.readyState !== OPEN || !this.cipher) return;
+    if (!this.deliverSoloReply && (!this.isConnected() || !this.cipher)) return;
     const saved = settings || await this.settings.load();
     const value = toClientAgentSettings(saved);
     await this.reply({ type: 'agent:settings', settings: value, availableSites: await this.availableSites(saved),
-      bilibiliHomeSupported: Boolean(this.bilibiliHome), at: this.now() });
+      accountHomeSites: Object.keys(this.accountHomes), bilibiliHomeSupported: Boolean(this.accountHomes.bilibili), at: this.now() });
   }
 
   async onSettingsChanged(settings) {
@@ -492,6 +496,7 @@ export class RoomAgent {
   }
 
   async reply(event) {
+    if (this.deliverSoloReply) return this.deliverSoloReply(event);
     if (!this.cipher || !this.ws || this.ws.readyState !== OPEN) return;
     this.clientSeq += 1;
     const sequence = this.clientSeq;
@@ -909,9 +914,10 @@ export class RoomAgent {
     const parsedSeed = parseItemId(String(source.seedId || ''));
     const platform = parsedSeed?.platform || source.platform || 'x';
     if (kind === 'account') {
-      if (platform !== 'bilibili' || !this.bilibiliHome) throw new Error('账号首页推荐需要连接支持此功能的电脑端 daemon');
+      const home = this.accountHomes[platform];
+      if (!home) throw new Error('账号首页推荐需要连接支持此功能的电脑端 daemon');
       const result = await discover({
-        fetchPage: () => this.bilibiliHome.fetchPage(), convert: item => item,
+        fetchPage: () => home.fetchPage(), convert: item => item,
         excludeIds: context.excludeIds, excludeFilters: context.excludeFilters,
         ...discoveryOptions(context.settings),
       });
@@ -1038,7 +1044,7 @@ export class RoomAgent {
 
     const requestedSources = (Array.isArray(event.sources) ? event.sources : [])
       .filter(source => source && (['interest', 'related', 'explore'].includes(source.kind)
-        || (source.kind === 'account' && source.platform === 'bilibili' && !source.seedId)))
+        || (source.kind === 'account' && ['bilibili','douyin'].includes(source.platform) && !source.seedId)))
       .slice(0, RECOMMEND_MAX_SOURCES);
     // The page sends the plan and its weights; the computer-side settings decide
     // which source kinds are allowed and which topics an explore source uses.
@@ -1047,11 +1053,12 @@ export class RoomAgent {
       const profile = siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x');
       return applyRecommendationSettings([source], profile, shuffleSeed, allowed);
     }).slice(0, RECOMMEND_MAX_SOURCES);
-    if (this.bilibiliHome?.available() && event.mode !== 'similar') {
-      const homeSources = sources.filter(s => (parseItemId(s.seedId)?.platform || s.platform) === 'bilibili');
+    for (const [platform, home] of Object.entries(this.accountHomes)) {
+      if (event.mode === 'similar' || !home.available()) continue;
+      const homeSources = sources.filter(s => (parseItemId(s.seedId)?.platform || s.platform) === platform);
       if (homeSources.length) {
         sources = sources.filter(s => !homeSources.includes(s));
-        sources.push({ kind: 'account', platform: 'bilibili', weight: homeSources.reduce((sum, s) => sum + (Number(s.weight) || 1), 0) });
+        sources.push({ kind: 'account', platform, weight: homeSources.reduce((sum, s) => sum + (Number(s.weight) || 1), 0) });
       }
     }
     const pools = [];
@@ -1152,7 +1159,10 @@ export class RoomAgent {
     } catch {
       return;
     }
+    return this.handleRequest(event, envelope);
+  }
 
+  async handleRequest(event, envelope) {
     if (event?.type === 'agent:fetch') {
       await this.handleFetch(event);
       return;

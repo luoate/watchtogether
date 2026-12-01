@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { MSG, randomId } from '@wt/shared';
-import { extractMediaTargets } from '@wt/shared';
+import { cleanFeedItem, extractMediaTargets } from '@wt/shared';
 import { favoriteQueueBatch } from '../favorites.js';
 import { confirmationStillValid, queueAdmission } from '../interaction.js';
 import { READY_MS, eligiblePeers, generationOf } from '../room-sync.js';
@@ -9,6 +9,7 @@ import { READY_MS, eligiblePeers, generationOf } from '../room-sync.js';
 // bulk link queueing, and single-tweet parse submission.
 export function useQueueActions({
   isSoloRoom,
+  localSolo,
   favorites,
   queueRef,
   queueCursorRef,
@@ -225,6 +226,11 @@ export function useQueueActions({
       setStatus('没有识别到视频，请粘贴支持站点的完整播放页链接');
       return;
     }
+    if (localSolo && !agentConnectedRef.current && target.platform !== 'x') {
+      const item = cleanFeedItem(target);
+      if (item) void playFavorite(item);
+      return;
+    }
     if (!agentConnectedRef.current) {
       setStatus('电脑端解析端不在线，请先让电脑端连接扩展');
       return;
@@ -248,13 +254,21 @@ export function useQueueActions({
     if (actionBusyRef.current) return;
     const targets = extractMediaTargets(bulkLinks, { defaultPlatform });
     if (!targets.length) { setDialogError('没有识别到视频，请粘贴支持站点的完整播放页链接'); return; }
-    if (!agentConnectedRef.current) { setDialogError('电脑端解析端不在线，请先连接扩展'); return; }
+    if (!agentConnectedRef.current && !localSolo) { setDialogError('请先连接电脑端再解析链接'); return; }
     actionBusyRef.current = true;
     setBulkBusy(true);
     setDialogError('');
     let sent = 0;
     try {
       for (const target of targets) {
+        if (localSolo && !agentConnectedRef.current) {
+          const item = target.platform !== 'x' && cleanFeedItem(target);
+          if (!item) break;
+          const result = await sendEvent({ type: MSG.QUEUE_ADD, items: [item] });
+          if (!result.ok) break;
+          sent++;
+          continue;
+        }
         const result = await sendEvent({
           type: MSG.AGENT_FETCH,
           requestId: randomId('r-'),
@@ -268,10 +282,10 @@ export function useQueueActions({
       if (sent === targets.length) {
         setBulkLinks('');
         setBulkOpen(false);
-        setStatus(`已发送 ${sent} 条解析请求，成功解析后会加入队列`);
+        setStatus(agentConnectedRef.current ? `已发送 ${sent} 条解析请求，成功解析后会加入队列` : `已加入本机队列，共 ${sent} 条`);
       } else {
         setBulkLinks(targets.slice(sent).map(t => t.id).join('\n'));
-        setDialogError(`已发送 ${sent} 条，其余请求未发出；输入已保留，可恢复连接后重试`);
+        setDialogError(`已处理 ${sent} 条，其余链接请在电脑端连接后重试`);
       }
     } finally {
       actionBusyRef.current = false;

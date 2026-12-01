@@ -22,6 +22,7 @@ const MEMORY_PREFIX = 'wt:recommend:v1:';
 export function createRecommendationState() {
   return {
     requestId: '',
+    pendingOrigin: '',
     batchId: '',
     version: null,
     mode: 'mixed',
@@ -166,7 +167,8 @@ export function acceptAgentSettings(state, event) {
   const at = Number(event?.at) || 0;
   if (at && state.settingsAt && at < state.settingsAt) return state;
   const settings = normalizeAgentSettings(event?.settings);
-  settings.bilibiliHomeSupported = event.bilibiliHomeSupported === true;
+  settings.accountHomeSites = ['bilibili', 'douyin'].filter(site => settings.sites[site]?.enabled !== false
+    && ((Array.isArray(event.accountHomeSites) && event.accountHomeSites.includes(site)) || (site === 'bilibili' && event.bilibiliHomeSupported === true)));
   if (Array.isArray(event.availableSites)) {
     settings.availableSites = Object.keys(SITE_NAMES).filter(site => event.availableSites.includes(site) && settings.sites[site]?.enabled !== false);
   }

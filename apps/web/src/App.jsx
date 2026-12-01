@@ -4,6 +4,7 @@ import { clearAccount, currentAccount, saveAccount, verifyAccount } from './acco
 import { roomIdFromPath, stageIdFromPath } from './utils/room-url.js';
 import LoginScreen from './views/LoginScreen.jsx';
 import Home from './views/Home.jsx';
+import Invitation from './views/Invitation.jsx';
 
 function RoomLoadError() {
   return (
@@ -46,9 +47,6 @@ export default function App() {
   }
 
   function handleLogin(next) {
-    // Home reads this once its room list arrives and reopens the latest room.
-    if (!roomIdFromPath() && !stageIdFromPath()) sessionStorage.setItem('wt:resumeOnce', '1');
-    else sessionStorage.removeItem('wt:resumeOnce');
     setAccount(next);
   }
 
@@ -65,10 +63,15 @@ export default function App() {
 
   const stageId = stageIdFromPath();
   const roomId = stageId || roomIdFromPath();
-  if (!roomId) return <Home account={account} onLogout={logout} />;
+  const inviteId = /^\/i\/([A-Za-z0-9_-]{32,64})\/?$/.exec(location.pathname)?.[1];
+  if (inviteId) return <Invitation account={account} inviteId={inviteId} />;
+  if (!roomId && (account.user.isComputer || account.user.isAdmin || location.pathname === '/rooms')) {
+    return <Home account={account} onLogout={logout} />;
+  }
   return (
     <Suspense fallback={<main className="gate-main" role="status">正在载入房间…</main>}>
-      <Room roomId={roomId} account={account} onLogout={logout} shell={stageId ? 'stage' : ''} />
+      <Room key={account.user.id + '/' + (roomId || '')} roomId={roomId || ''} localSolo={!roomId}
+        account={account} onLogout={logout} shell={stageId ? 'stage' : ''} />
     </Suspense>
   );
 }

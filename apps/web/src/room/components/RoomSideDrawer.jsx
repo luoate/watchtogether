@@ -199,6 +199,7 @@ export default function RoomSideDrawer({
         />
 
         <ParsePanel
+          localSolo={!roomId}
           sites={recommendation.settings.sites}
           visible={role === 'host' && sideTab === 'parse'}
           role={role}
@@ -216,7 +217,7 @@ export default function RoomSideDrawer({
           onResolve={onResolveTweet}
         />
 
-        {ownerToken ? (
+        {roomId && (ownerToken || roomInfo?.ownerUserId === user.id) ? (
           <ManagePanel
             visible={sideTab === 'settings'}
             isPublicRoom={isPublicRoom}
@@ -238,7 +239,7 @@ export default function RoomSideDrawer({
           onSend={onSendChat}
           onCaptureMarker={onCaptureMarker}
           onJumpToMarker={onJumpToMarker}
-          currentItemId={currentItem?.id}
+          currentItemId={currentItem?.playback === 'site-native' ? '' : currentItem?.id}
           connected={chatConnected}
           solo={isSoloRoom}
           ownClientId={ownClientId}
@@ -246,7 +247,7 @@ export default function RoomSideDrawer({
           senderName={senderName}
         />
 
-        <RoomInfoPanel
+        {roomId && <RoomInfoPanel
           visible={sideTab === 'settings'}
           roomId={roomId}
           isPublicRoom={isPublicRoom}
@@ -255,7 +256,7 @@ export default function RoomSideDrawer({
           envelopeLog={envelopeLog}
           serverUrl={SERVER_URL}
           agentUrl={AGENT_URL}
-        />
+        />}
       </aside>
 
       {drawerOpen ? (

@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 
 // Global keyboard shortcuts for the Room player (Space, arrows, M, F, J/K, Esc).
-export function useRoomKeyboard({ playerRef, playerApiRef, setTheater }) {
+export function useRoomKeyboard({ playerRef, playerApiRef, setTheater, siteControls }) {
   useEffect(() => {
     function onKeyDown(event) {
       if (event.defaultPrevented || event.isComposing
@@ -17,6 +17,7 @@ export function useRoomKeyboard({ playerRef, playerApiRef, setTheater }) {
         return;
       }
       if (!playerRef.current) return;
+      if (siteControls && [' ', 'arrowleft', 'arrowright', 'm'].includes(event.key.toLowerCase())) return;
       // Holding a seek key keeps stepping. Toggle and queue actions should
       // happen once per physical press, including on keyboards with fast repeat.
       if (event.repeat && [' ', 'm', 'f', 'j', 'k', 'arrowup', 'arrowdown'].includes(event.key.toLowerCase())) {
@@ -49,5 +50,5 @@ export function useRoomKeyboard({ playerRef, playerApiRef, setTheater }) {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [playerRef, playerApiRef, setTheater]);
+  }, [playerRef, playerApiRef, setTheater, siteControls]);
 }

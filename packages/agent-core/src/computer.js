@@ -8,6 +8,7 @@
 import {
   DEFAULT_AGENT_SETTINGS,
   computerKeyId,
+  createCipher,
   generateComputerKeyPair,
   normalizeAgentSettings,
   validateSiteCatalogs,
@@ -44,6 +45,7 @@ export function createComputerController({
   storage,
   xProvider = null,
   bilibiliHome = null,
+  accountHomes = bilibiliHome ? { bilibili: bilibiliHome } : {},
   fetch: fetchImpl = globalThis.fetch,
   logger = null,
   now = Date.now,
@@ -72,7 +74,7 @@ export function createComputerController({
   const roomAgentOptions = {
     storage,
     xProvider,
-    bilibiliHome,
+    accountHomes,
     settings: settingsStore,
     fetch: fetchImpl,
     logger,
@@ -87,6 +89,7 @@ export function createComputerController({
   let tickInFlight = false;
   let running = false;
   let registered = false;
+  const activeSoloJobs = new Set();
   let online = false;
   let needsPairing = false;
   let lastError = '';
@@ -384,13 +387,36 @@ export function createComputerController({
     }
   }
 
+  async function resolveSoloJob(job) {
+    const pairing = config;
+    const privateKey = keyPair.privateKey;
+    const scope = 'solo-job-' + job.id;
+    let payload;
+    try {
+      const secret = await unwrapRoomKey(privateKey, scope, job.wrappedKey);
+      const cipher = await createCipher(secret, scope);
+      const event = await cipher.open(job.request);
+      const replies = [];
+      const resolver = new RoomAgent({ userId: job.userId }, {
+        ...roomAgentOptions, computerPrivateKey: privateKey, deliverSoloReply: value => replies.push(value),
+      });
+      if (event?.type === 'solo:settings') await resolver.sendSettings();
+      else await resolver.handleRequest(event, job.request);
+      if (!replies.length) replies.push({ type: 'agent:error', requestId: event?.requestId, message: '电脑端未返回结果，请重试' });
+      payload = { reply: await cipher.seal('computer', 1, { replies }) };
+    } catch {
+      payload = { failed: true };
+    }
+    if (running && config === pairing) await api('/api/solo/requests/' + job.id, { method: 'PUT', body: payload });
+  }
+
   async function tick() {
     if (!running || tickInFlight) return;
     tickInFlight = true;
     const startedAt = now();
     try {
       await ensureRegistered();
-      const data = await api('/api/computer/rooms');
+      const data = await api('/api/computer/rooms', { headers: { 'X-WT-Solo-Slots': String(Math.max(0, 2 - activeSoloJobs.size)) } });
       if (data?.keyId && data.keyId !== keyId) {
         // Another client registered a different key. Our wrappers are stale
         // until the owner re-delivers them, so reclaim the registration.
@@ -398,6 +424,12 @@ export function createComputerController({
         throw new Error('电脑端公钥已被替换，正在重新登记');
       }
       if (data?.settings) await applyServerSettings(data.settings, startedAt);
+      for (const job of data?.soloJobs || []) {
+        if (!/^[A-Za-z0-9_-]{32,64}$/.test(job?.id) || activeSoloJobs.has(job.id)) continue;
+        activeSoloJobs.add(job.id);
+        resolveSoloJob(job).catch(error => logger?.warn('单人找片结果发送失败', { message: error.message }))
+          .finally(() => activeSoloJobs.delete(job.id));
+      }
       online = true;
       needsPairing = false;
       lastError = '';

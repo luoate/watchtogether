@@ -11,6 +11,7 @@ export default function RoomDialogs({
   onCloseBulk,
   onSubmitBulk,
   agentConnected,
+  localSolo,
   dialogError,
   confirmation,
   confirmBusy,
@@ -47,7 +48,7 @@ export default function RoomDialogs({
                 spellCheck={false}
               />
             </label>
-            {agentConnected ? null : (
+            {agentConnected || localSolo ? null : (
               <p className="panel-note">解析端离线，链接暂时无法解析；队列里已有的视频仍可播放。</p>
             )}
             {dialogError ? <p className="error" role="alert">{dialogError}</p> : null}
@@ -59,7 +60,7 @@ export default function RoomDialogs({
                 type="button"
                 className="btn primary"
                 onClick={onSubmitBulk}
-                disabled={bulkBusy || !agentConnected || !bulkLinks.trim()}
+                disabled={bulkBusy || (!agentConnected && !localSolo) || !bulkLinks.trim()}
               >
                 {bulkBusy ? '正在发送…' : '解析并加入'}
               </button>

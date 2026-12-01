@@ -5,7 +5,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { parseRoomEntry } from '../utils/room-url.js';
-import { generateRoomKey, publicRoomKey } from '@wt/shared';
+import { publicRoomKey } from '@wt/shared';
 import { AGENT_URL, SERVER_URL } from '../config.js';
 import {
   deliverRoomKeyToComputer,
@@ -196,10 +196,10 @@ export function useAdminRoom({ account }) {
 
   // ── Room entry actions ───────────────────────────────────────────────────
 
-  async function createRoom(roomMode = mode) {
+  async function startViewing() {
+    if (mode === 'solo') { location.assign('/'); return; }
     if (creatingRef.current) return;
     creatingRef.current = true;
-    const roomIsPublic = roomMode === 'public';
     setBusy(true);
     setError('');
     try {
@@ -209,25 +209,16 @@ export function useAdminRoom({ account }) {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${account.token}`,
         },
-        body: JSON.stringify({
-          mode: roomMode,
-          ...(roomIsPublic ? { name: publicName.trim() } : {}),
-        }),
+        body: JSON.stringify({ mode: 'public', name: publicName.trim() }),
       });
       if (!response.ok) {
         throw new Error(response.status === 401 ? '登录已失效，请重新登录' : `HTTP ${response.status}`);
       }
       const data = await response.json();
-      // The owner token is the only proof of ownership. Keep it in this
-      // browser so the room can be renamed or destroyed after a reload.
       if (data.ownerToken) {
         localStorage.setItem(`wt:owner:${data.roomId}`, data.ownerToken);
       }
-      const key = roomIsPublic ? publicRoomKey(data.roomId) : generateRoomKey();
-      // Room keys live only in this tab (sessionStorage) and, for private
-      // rooms, in the invite-link fragment. They are never written to
-      // localStorage: a long-lived cache would let a reused room id decrypt
-      // into a stale, wrong key and silently fail.
+      const key = publicRoomKey(data.roomId);
       sessionStorage.setItem(`wt:key:${data.roomId}`, key);
       // Hand the key to the always-online computer before leaving for the
       // room. This is best effort; the room page retries if it fails.
@@ -246,9 +237,7 @@ export function useAdminRoom({ account }) {
           );
         }
       }
-      location.href = roomIsPublic
-        ? `/r/${data.roomId}`
-        : `/r/${data.roomId}#k=${key}`;
+      location.href = `/r/${data.roomId}`;
     } catch (err) {
       creatingRef.current = false;
       setError(`创建失败：${err.message}`);
@@ -263,6 +252,7 @@ export function useAdminRoom({ account }) {
       setError('请输入 6 位房间号，或粘贴完整的房间邀请链接');
       return;
     }
+    if (entry.invitation) { location.assign(entry.path); return; }
     const key = entry.key || roomKey.trim();
     if (key) sessionStorage.setItem(`wt:key:${entry.id}`, key);
     location.href = entry.path;
@@ -286,7 +276,7 @@ export function useAdminRoom({ account }) {
     publicName,
     setPublicName,
     isPublic,
-    createRoom,
+    startViewing,
     joinRoom,
     joinPublic,
 

@@ -74,7 +74,11 @@ const run = (db, sql, ...args) => statement(db, sql, ...args).run();
 async function pruneExpiredRooms(db, now = Date.now()) {
   if (now - lastRoomPruneAt < ROOM_PRUNE_INTERVAL_MS) return;
   lastRoomPruneAt = now;
-  await run(db, 'DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE last_active < ? LIMIT 50)', now - ROOM_IDLE_MS);
+  await db.batch([
+    statement(db, 'DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE last_active < ? LIMIT 50)', now - ROOM_IDLE_MS),
+    statement(db, 'DELETE FROM solo_requests WHERE expires_at <= ?', now),
+    statement(db, 'DELETE FROM watch_invitations WHERE expires_at <= ? AND NOT EXISTS(SELECT 1 FROM rooms WHERE id = room_id AND rooms.owner_hash = watch_invitations.owner_hash)', now),
+  ]);
 }
 
 async function body(request, maxBytes = 128 * 1024) {
@@ -169,7 +173,7 @@ async function ensureComputerUser(db, now) {
 }
 
 async function computerRow(db) {
-  return first(db, 'SELECT public_key AS publicKey, public_key_id AS publicKeyId, computer_seen_at AS computerSeenAt FROM users WHERE id = ?', COMPUTER_USER_ID);
+  return first(db, 'SELECT public_key AS publicKey, public_key_id AS publicKeyId, computer_seen_at AS computerSeenAt, solo_seen_at AS soloSeenAt FROM users WHERE id = ?', COMPUTER_USER_ID);
 }
 
 async function roomOwnerAllowed(db, request, room) {
@@ -230,6 +234,97 @@ async function state(db, room, after = 0) {
   };
 }
 
+async function handleInvitation(db, request, token, accept) {
+  const user = await requireAccount(db, request);
+  const inviteHash = await hash(token);
+  const now = Date.now();
+  if (!accept && request.method === 'PUT') {
+    const { roomId, envelopes, wrappedKey } = await body(request, 1024 * 1024);
+    if (!/^[A-Z0-9]{6}$/.test(roomId) || !Array.isArray(envelopes) || envelopes.length > 24) fail('bad_invitation');
+    for (const envelope of envelopes) validateEnvelope(envelope, roomId, envelope?.senderId);
+    const wrapped = wrappedKey && cleanWrappedRoomKey(wrappedKey);
+    if (wrappedKey && !wrapped) fail('bad_computer_key');
+    const seed = JSON.stringify(envelopes);
+    const key = wrapped ? JSON.stringify(wrapped) : null;
+    const expires = now + 24 * 60 * 60_000;
+    await db.batch([
+      statement(db, 'DELETE FROM watch_invitations WHERE expires_at <= ? AND NOT EXISTS(SELECT 1 FROM rooms WHERE id = room_id AND rooms.owner_hash = watch_invitations.owner_hash)', now),
+      statement(db, `INSERT OR IGNORE INTO watch_invitations(invite_hash,room_id,owner_id,owner_hash,seed,wrapped_key,key_id,expires_at)
+        SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM rooms WHERE id = ?)
+        AND (SELECT COUNT(*) FROM watch_invitations WHERE owner_id = ? AND accepted_at IS NULL AND expires_at > ?) < 12`,
+        inviteHash, roomId, user.id, await hash(random()), seed, key, wrapped?.keyId || null, expires, roomId, user.id, now),
+      statement(db, `UPDATE watch_invitations SET seed = ?, wrapped_key = ?, key_id = ?
+        WHERE invite_hash = ? AND owner_id = ? AND room_id = ? AND accepted_at IS NULL AND expires_at > ?`,
+        seed, key, wrapped?.keyId || null, inviteHash, user.id, roomId, now),
+    ]);
+    const existing = await first(db, 'SELECT owner_id, room_id FROM watch_invitations WHERE invite_hash = ?', inviteHash);
+    if (!existing) {
+      const taken = await first(db, 'SELECT id FROM rooms WHERE id = ? UNION SELECT room_id FROM watch_invitations WHERE room_id = ?', roomId, roomId);
+      fail(taken ? 'room_id_taken' : 'too_many_invitations', taken ? 409 : 429);
+    }
+    if (existing.owner_id !== user.id || existing.room_id !== roomId) fail('invitation_conflict', 409);
+  } else if (accept && request.method === 'POST') {
+    // Install exactly the committed snapshot. A second guest or an owner
+    // update racing acceptance observes the same room and the same seed.
+    await db.batch([
+      statement(db, `INSERT OR IGNORE INTO rooms(id,owner_hash,visibility,name,mode,owner_user_id,created_at,last_active,computer_key,computer_key_id)
+        SELECT room_id,owner_hash,'private','','shared',owner_id,?,?,wrapped_key,key_id FROM watch_invitations
+        WHERE invite_hash = ? AND owner_id <> ? AND accepted_at IS NULL AND expires_at > ?`, now, now, inviteHash, user.id, now),
+      statement(db, `INSERT OR IGNORE INTO envelopes(room_id,sender_id,client_seq,nonce,ciphertext,server_time)
+        SELECT i.room_id,json_extract(e.value,'$.senderId'),json_extract(e.value,'$.clientSeq'),json_extract(e.value,'$.nonce'),
+          json_extract(e.value,'$.ciphertext'),? FROM watch_invitations i JOIN rooms r ON r.id = i.room_id AND r.owner_hash = i.owner_hash, json_each(i.seed) e
+        WHERE i.invite_hash = ? AND i.accepted_at IS NULL AND i.owner_id <> ? AND i.expires_at > ? ORDER BY e.key`, now, inviteHash, user.id, now),
+      statement(db, `UPDATE watch_invitations SET accepted_at = ?, seed = '[]', wrapped_key = NULL WHERE invite_hash = ? AND accepted_at IS NULL
+        AND owner_id <> ? AND expires_at > ? AND EXISTS(SELECT 1 FROM rooms WHERE id = room_id AND rooms.owner_hash = watch_invitations.owner_hash)`, now, inviteHash, user.id, now),
+    ]);
+  } else if (accept || request.method !== 'GET') fail('method_not_allowed', 405);
+
+  const row = await first(db, `SELECT i.room_id AS roomId,i.owner_id,i.expires_at AS expiresAt,i.accepted_at,r.last_active
+    FROM watch_invitations i LEFT JOIN rooms r ON i.room_id = r.id AND i.owner_hash = r.owner_hash WHERE invite_hash = ?`, inviteHash);
+  if (!row || (row.accepted_at ? !row.last_active || row.last_active <= now - ROOM_IDLE_MS : row.expiresAt <= now)) fail('invitation_expired', 410);
+  return json({ roomId: row.roomId, isOwner: row.owner_id === user.id, state: row.accepted_at ? 'active' : 'pending', expiresAt: row.expiresAt });
+}
+
+async function handleSoloRequest(db, request, id) {
+  const user = await requireAccount(db, request);
+  const now = Date.now();
+  const scope = 'solo-job-' + id;
+  if (request.method === 'POST') {
+    const input = await body(request);
+    const wrapped = cleanWrappedRoomKey(input.wrappedKey);
+    if (!wrapped) fail('bad_computer_key');
+    const envelope = validateEnvelope(input.request, scope, 'viewer');
+    const computer = await computerRow(db);
+    if (computer?.publicKeyId !== wrapped.keyId || Number(computer?.soloSeenAt || 0) < now - COMPUTER_ONLINE_MS) fail('solo_resolver_offline', 409);
+    const [, added] = await db.batch([
+      statement(db, 'DELETE FROM solo_requests WHERE expires_at <= ?', now),
+      statement(db, `INSERT OR IGNORE INTO solo_requests(id,user_id,key_id,wrapped_key,request,expires_at)
+        SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM solo_requests WHERE user_id = ? AND reply IS NULL) < 24 RETURNING id`,
+        id, user.id, wrapped.keyId, JSON.stringify(wrapped), JSON.stringify(envelope), now + 120_000, user.id),
+    ]);
+    if (!added.results.length) {
+      const same = await first(db,'SELECT id FROM solo_requests WHERE id = ? AND user_id = ? AND request = ?',id,user.id,JSON.stringify(envelope));
+      if (!same) fail('solo_request_limit',429);
+    }
+    return json({ id }, 202);
+  }
+  if (request.method === 'GET') {
+    const row = await first(db, 'SELECT reply FROM solo_requests WHERE id = ? AND user_id = ? AND expires_at > ?', id, user.id, now);
+    if (!row) fail('solo_request_expired', 404);
+    return json({ reply: row.reply ? JSON.parse(row.reply) : null });
+  }
+  if (request.method === 'PUT') {
+    if (!user.isComputer) fail('computer_only',403);
+    const input = await body(request);
+    const reply = input.failed === true ? { failed: true } : validateEnvelope(input.reply,scope,'computer');
+    const updated = await run(db,`UPDATE solo_requests SET reply = ? WHERE id = ? AND key_id = ? AND claimed_at IS NOT NULL AND expires_at > ?`,
+      JSON.stringify(reply),id,user.publicKeyId || '',now);
+    if (!updated.meta.changes) fail('solo_request_expired',404);
+    return json({ ok: true });
+  }
+  fail('method_not_allowed',405);
+}
+
 export async function api(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -242,6 +337,11 @@ export async function api(request, env, ctx) {
   // Cleanup must not sit on the request path; it is throttled per isolate anyway.
   if (ctx?.waitUntil) ctx.waitUntil(pruneExpiredRooms(db).catch(() => {}));
   else void pruneExpiredRooms(db).catch(() => {});
+
+  const invitation = /^\/api\/invitations\/([A-Za-z0-9_-]{32,64})(\/accept)?$/.exec(path);
+  if (invitation) return handleInvitation(db, request, invitation[1], Boolean(invitation[2]));
+  const soloRequest = /^\/api\/solo\/requests\/([A-Za-z0-9_-]{32,64})$/.exec(path);
+  if (soloRequest) return handleSoloRequest(db, request, soloRequest[1]);
 
   if (path === '/api/auth/login' && request.method === 'POST') {
     const input = await body(request);
@@ -336,6 +436,7 @@ export async function api(request, env, ctx) {
         publicKey: row?.publicKey ? JSON.parse(row.publicKey) : null,
         keyId: row?.publicKeyId || '',
         online: Boolean(row?.publicKey) && Date.now() - seen < COMPUTER_ONLINE_MS,
+        soloAvailable: Boolean(row?.publicKey) && Date.now() - Number(row.soloSeenAt || 0) < COMPUTER_ONLINE_MS,
         lastSeenAt: seen,
       });
     }
@@ -347,8 +448,8 @@ export async function api(request, env, ctx) {
       if (!publicKey) fail('bad_public_key');
       const keyId = await computerKeyId(publicKey);
       const now = Date.now();
-      await run(db, 'UPDATE users SET public_key = ?, public_key_id = ?, computer_seen_at = ? WHERE id = ?',
-        JSON.stringify(publicKey), keyId, now, user.id);
+      await run(db, 'UPDATE users SET public_key = ?, solo_seen_at = CASE WHEN public_key_id = ? THEN solo_seen_at ELSE 0 END, public_key_id = ?, computer_seen_at = ? WHERE id = ?',
+        JSON.stringify(publicKey), keyId, keyId, now, user.id);
       return json({ keyId, publicKey });
     }
     fail('method_not_allowed', 405);
@@ -374,7 +475,14 @@ export async function api(request, env, ctx) {
     const keyId = user.publicKeyId || '';
     if (!keyId) return json({ keyId, settings, rooms: [] });
     const now = Date.now();
-    await touchComputer(db, now);
+    const slots = Math.min(2, Math.max(0, Number.parseInt(request.headers.get('X-WT-Solo-Slots'), 10) || 0));
+    let soloJobs = [];
+    if (request.headers.has('X-WT-Solo-Slots')) {
+      await run(db, 'UPDATE users SET computer_seen_at = ?, solo_seen_at = ? WHERE id = ?', now, now, user.id);
+      if (slots) soloJobs = await rows(db, `UPDATE solo_requests SET claimed_at = ?
+        WHERE id IN (SELECT id FROM solo_requests WHERE key_id = ? AND claimed_at IS NULL AND expires_at > ?
+          ORDER BY expires_at LIMIT ?) RETURNING id, user_id AS userId, wrapped_key AS wrappedKey, request`, now, keyId, now, slots);
+    } else await touchComputer(db, now);
     const list = await rows(db, `SELECT r.id AS roomId, r.mode, r.created_at AS createdAt, r.last_active AS lastActive,
       r.computer_key AS computerKey,
       (SELECT COUNT(*) FROM sessions s WHERE s.room_id = r.id AND s.kind = 'web' AND s.is_computer = 0 AND s.last_seen > ?) AS participants,
@@ -384,6 +492,7 @@ export async function api(request, env, ctx) {
     return json({
       keyId,
       settings,
+      ...(soloJobs.length ? { soloJobs: soloJobs.map(job => ({ ...job, wrappedKey: JSON.parse(job.wrappedKey), request: JSON.parse(job.request) })) } : {}),
       rooms: list.map(({ computerKey, ...room }) => ({
         ...room,
         participants: Number(room.participants) || 0,
@@ -477,7 +586,8 @@ export async function api(request, env, ctx) {
     await run(db, 'DELETE FROM rooms WHERE id IN (SELECT id FROM rooms WHERE last_active < ? LIMIT 50)', now - ROOM_IDLE_MS);
     for (let attempt = 0; attempt < 5; attempt++) {
       const id = Array.from(crypto.getRandomValues(new Uint8Array(6)), b => ROOM_ID_ALPHABET[b % ROOM_ID_ALPHABET.length]).join('');
-      const result = await run(db, 'INSERT OR IGNORE INTO rooms (id, owner_hash, visibility, name, mode, owner_user_id, created_at, last_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, ownerHash, visibility, name, mode, user.id, now, now);
+      const result = await run(db, `INSERT OR IGNORE INTO rooms (id, owner_hash, visibility, name, mode, owner_user_id, created_at, last_active)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS(SELECT 1 FROM watch_invitations WHERE room_id = ? AND expires_at > ?)`, id, ownerHash, visibility, name, mode, user.id, now, now, id, now);
       if (result.meta.changes) return json({ roomId: id, ownerToken, capacity: ROOM_CAPACITY, visibility, mode, name }, 201);
     }
     fail('room_creation_failed', 503);

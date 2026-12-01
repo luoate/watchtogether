@@ -58,6 +58,7 @@ export default function SettingsPanel({
           </>
         )}
       </details>
+      <a className="text-button" href="/rooms">房间列表与邀请入口</a>
     </section>
   );
 }

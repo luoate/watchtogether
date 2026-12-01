@@ -75,7 +75,7 @@ export function useStageMode({
   // panel or an error keeps them up (see stage/useStageIdle.js). Read the
   // media element's own paused flag, not the room payload: a clip that ends or
   // a media key pauses the picture without the room state moving.
-  const stagePaused = mediaSample?.paused !== false;
+  const stagePaused = currentItem?.playback === 'site-native' || mediaSample?.paused !== false;
   // Anything that opens a panel or asks the viewer to act keeps the controls
   // up, and hides the centred badge so it never sits on top of that panel.
   const stagePanelOpen = Boolean(
@@ -153,6 +153,7 @@ export function useStageMode({
     // Swap the shell in place: the room connection, crypto state and queue all
     // stay alive, and the URL follows so a refresh or a shared link matches.
     setShellMode(next);
+      if (!roomId) return;
     const target = next === 'stage'
       ? `/s/${roomId}${window.location.hash || ''}`
       : `/r/${roomId}?view=classic${window.location.hash || ''}`;

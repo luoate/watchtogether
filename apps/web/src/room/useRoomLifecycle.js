@@ -22,10 +22,12 @@ import {
   serialIngress,
 } from '../room-sync.js';
 import { sanitizeItems } from './sanitize.js';
+import { useSoloSession } from './useSoloSession.js';
 
 export function useRoomLifecycle(deps) {
   const depsRef = useRef(deps);
   depsRef.current = deps;
+  useSoloSession(deps.localSolo, deps.account, depsRef);
 
   const autoJoinKeyRef = useRef('');
   const sendChainRef = useRef(Promise.resolve());
@@ -454,6 +456,14 @@ export function useRoomLifecycle(deps) {
   function sendEvent(event, validate = () => true) {
     const { cipherRef, socketRef, roomClosedRef, clientIdRef, setStatus, waitRef } = depsRef.current;
     event = stampIntent(event);
+    if (depsRef.current.localSolo) {
+      const session = socketRef.current;
+      if (!session?.connected) return Promise.resolve({ ok: false, message: '单人观看尚未就绪' });
+      return session.sendLocal(event, validate).then(result => {
+        if (!result.ok) setStatus(result.message);
+        return result;
+      });
+    }
     const cipher = cipherRef.current;
     const socket = socketRef.current;
     const send = () => sendRoomEvent({

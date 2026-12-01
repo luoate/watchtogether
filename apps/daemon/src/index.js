@@ -79,6 +79,7 @@ export async function startRoomService({
   storage,
   xProvider,
   bilibiliHome = null,
+  accountHomes = bilibiliHome ? { bilibili: bilibiliHome } : {},
   logger = null,
   fetchImpl = globalThis.fetch,
   onTokenRefreshed = null,
@@ -116,7 +117,7 @@ export async function startRoomService({
   const controller = createComputerController({
     storage,
     xProvider,
-    bilibiliHome,
+    accountHomes,
     fetch: fetchImpl,
     logger,
     pollMs,

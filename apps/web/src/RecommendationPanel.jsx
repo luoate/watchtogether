@@ -1,7 +1,7 @@
 import React, { memo } from 'react';
 import { Icon } from './icons.jsx';
 import AuthorAction from './room/components/AuthorAction.jsx';
-import { followKey, recommendationSourceLabel } from '@wt/shared';
+import { followKey, recommendationSourceLabel, SITE_NAMES } from '@wt/shared';
 
 // One shared candidate batch. Nothing here touches the queue or playback by
 // itself: every action is an explicit click and is broadcast to the room.
@@ -19,12 +19,24 @@ function RecommendationPanelView({
   followHandles,
   onToggleFollow,
 }) {
-  const busy = state.status === 'loading';
+  const busy = Boolean(state.pendingOrigin) || state.status === 'loading';
   const defaultMode = ['mixed', 'similar', 'explore'].includes(state.settings?.defaultRecommendMode)
     ? state.settings.defaultRecommendMode
     : 'mixed';
   const items = Array.isArray(state.items) ? state.items : [];
   const pending = items.filter(item => !queueIds.has(item.id));
+  const statusText = {
+    initial: '正在获取首批视频…',
+    auto: '正在为待播队列补充视频…',
+    quick: '正在查找下一条探索视频…',
+    manual: '正在找推荐视频…',
+  }[state.pendingOrigin] || {
+    loading: '正在找推荐视频…',
+    error: state.message || '推荐请求失败',
+    empty: state.message || '这批没有新的可播放视频，换一批试试',
+    ready: `${items.length} 条候选 · 选择要加入待播的视频`,
+    idle: '点「换一批」获取推荐。',
+  }[state.status];
   const failureNote = state.failures?.length
     ? `部分来源未返回：${state.failures.map(failure => failure.message).filter(Boolean).join('；')}`
     : '';
@@ -34,9 +46,9 @@ function RecommendationPanelView({
       <div className="recommend-head">
         <span className="meta">视频推荐</span>
         <div className="recommend-refresh">
-          {platform === 'bilibili' && state.settings?.bilibiliHomeSupported && (
+          {state.settings?.accountHomeSites?.includes(platform) && (
             <button type="button" className="text-button" disabled={!agentConnected || busy}
-              onClick={() => onRefresh('account')} title="读取已配对电脑上登录的 B 站账号首页">
+              onClick={() => onRefresh('account')} title={'读取已配对电脑上的' + SITE_NAMES[platform] + '账号首页'}>
               账号首页推荐
             </button>
           )}
@@ -92,13 +104,7 @@ function RecommendationPanelView({
         <span>自动续播（余 ≤ {state.settings?.autoQueueThreshold ?? 4} 条时自动补充）</span>
       </label>}
 
-      <div className="recommend-status" role="status">
-        {state.status === 'loading' ? '正在找推荐视频…' : null}
-        {state.status === 'error' ? (state.message || '推荐请求失败') : null}
-        {state.status === 'empty' ? (state.message || '这批没有新的可播放视频，换一批试试') : null}
-        {state.status === 'ready' ? `${items.length} 条候选 · 选择要加入待播的视频` : null}
-        {state.status === 'idle' ? '点「换一批」获取推荐。' : null}
-      </div>
+      <div className="recommend-status" role="status">{statusText}</div>
 
       {items.length ? (
         <ol className="recommend-list">
@@ -116,7 +122,7 @@ function RecommendationPanelView({
                   )}
                 </div>
                 <div className="recommend-body">
-                  <span className="recommend-source">{recommendationSourceLabel(item.recommendSource)}</span>
+                  <span className="recommend-source">{recommendationSourceLabel(item.recommendSource, item.platform)}</span>
                   <span className="recommend-title" title={item.text || item.id}>
                     {item.handle ? '@' + item.handle : item.text || item.id}
                   </span>

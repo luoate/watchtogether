@@ -23,7 +23,6 @@ import { createEnvelopeLog } from './envelope-log.js';
 import { useEvent } from './useEvent.js';
 import { dispatchRoomEvent } from './handlers.js';
 import { sitePlayer, SITE_NAMES } from '@wt/shared';
-import AuthorAction from './components/AuthorAction.jsx';
 import { createSiteShim } from './site-player.js';
 import { createYouTubeShim, isYouTubeItem } from './media-shim.js';
 import { RoomDialog } from '../RoomDialog.jsx';
@@ -36,6 +35,7 @@ import RoomTopbar from './components/RoomTopbar.jsx';
 import RoomSideDrawer from './components/RoomSideDrawer.jsx';
 import StageQueueSheet from './components/StageQueueSheet.jsx';
 import { useStatus } from './useStatus.js';
+import { useSoloInvitation } from './useSoloInvitation.js';
 import { SERVER_URL } from '../config.js';
 import { getOrCreate } from '../utils/room-url.js';
 import { FloatingToast } from '../components/Chrome.jsx';
@@ -54,7 +54,7 @@ import {
 } from '../sync-state.js';
 import { useTheme } from '../theme.js';
 
-export default function Room({ roomId, account, onLogout, shell = '' }) {
+export default function Room({ roomId, localSolo = false, account, onLogout, shell = '' }) {
   const user = account.user;
   // The preset computer account is the resolver; every other account watches.
   const role = user.isComputer ? 'host' : 'viewer';
@@ -129,7 +129,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     seekFallbackTimerRef, seekKeyDebounceRef,
   } = seekRefs;
   const seekBroadcastTimerRef = useRef(null);
-  const initialQueueRoomRef = useRef('');
+  const initialQueueRoomRef = useRef(null);
   const userSeenRef = useRef(null);
   if (!userSeenRef.current) userSeenRef.current = loadUserSeen(user.id, roomId);
   const peerSeenRef = useRef(new Map());
@@ -170,7 +170,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     isPublicRoom, isSoloRoom, soloRoomRef,
     useManualKey, renameRoom, destroyRoom, markShared, enableSharing,
   } = useRoomBootstrap({
-    roomId,
+    roomId, localSolo,
     account,
     user,
     cipherRef,
@@ -234,7 +234,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     canRequestDiscovery, retryDiscovery, clearSearchPending,
     requestSearch, searchTopic,
   } = useDiscovery({
-    user, socketRef, cipherRef, roomClosedRef, agentConnectedRef,
+    user, localSolo, socketRef, cipherRef, roomClosedRef, agentConnectedRef,
     sendEvent: (event, validate) => roomLifecycleRef.current.sendEvent(event, validate),
     setStatus, setSeenRevision,
     queueRef, currentItemRef, userSeenRef, peerSeenRef, watchProgressRef,
@@ -380,6 +380,10 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
       return;
     }
 
+    handleEvent(envelope, event, dedupeKey);
+  }
+
+  function handleEvent(envelope, event, dedupeKey) {
     if (event.type === MSG.PLAYBACK && event.advanceId) {
       if (envelope.senderId === clientIdRef.current && !replayingRef.current) return;
       if (!replayingRef.current && (completedAdvancesRef.current.has(event.advanceId) || waitRef.current?.advanceId !== event.advanceId)) return;
@@ -403,7 +407,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
       showItem: (items, index, opts) => showItem(items, index, opts),
       commitQueue: (items) => hookCommitQueue(items),
       setQueueCursor: (v) => setQueueCursor(v),
-      setPlayback, setChat, setStatus, senderName,
+      setPlayback, setCurrentItem, setChat, setStatus, senderName,
       setRequestFeedback, setPositionMs, setDuration,
       clearSearchPending, setSearchResults, discoveryRequestsRef, ignoredDiscoveryRef,
       searchRequestIdRef,
@@ -421,7 +425,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }
 
   const roomLifecycle = useRoomLifecycle({
-    name, roomId, account, roleRef, markShared,
+    name, roomId, localSolo, account, roleRef, markShared, handleEvent, currentPosition,
     keyReady, roomKey, joined, roomClosed,
     cipherRef, socketRef, joinedRef, roomClosedRef, clientIdRef, sessionIdRef,
     clockSampleAtRef, clockSamplesRef, clockPingRef, clockRttRef, replayingRef,
@@ -466,7 +470,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     playFavorite, queueFavorite, useFavoritesAsQueue, confirmQueueAction,
     manageQueue, queueNext, queuePrev, queueJump, resolveTweet, addLinksToQueue,
   } = useQueueActions({
-    isSoloRoom, favorites, queueRef, queueCursorRef, currentItemRef, playbackRef,
+    isSoloRoom, localSolo, favorites, queueRef, queueCursorRef, currentItemRef, playbackRef,
     participantsRef, peerStatusRef, socketRef, clientIdRef, sessionIdRef,
     waitRef, agentConnectedRef, roleRef,
     maxQueueItems: recommendation.settings.maxQueueItems,
@@ -506,8 +510,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   }, []);
 
   // Controlled embeds use the same playback ref as the native video element.
-  const embeddedSite = sitePlayer(currentItem, location.hostname);
-  const nativeSite = embeddedSite && !embeddedSite.interactive;
+  const embeddedSite = useMemo(() => sitePlayer(currentItem, location.hostname), [currentItem]);
+  const nativeEmbed = embeddedSite?.interactive === false ? embeddedSite : null;
   const controlledEmbed = Boolean(isYouTubeItem(currentItem) || embeddedSite?.interactive);
   const embedItemId = controlledEmbed ? String(currentItem?.id || '') : '';
   useEffect(() => {
@@ -744,12 +748,12 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
   useEffect(() => {
     if (!isSoloRoom || !joined || !agentConnected || libraryState !== 'ready'
-      || roomInfo?.ownerUserId !== user.id || (!topics.length && !(platform === 'bilibili' && recommendation.settings.bilibiliHomeSupported))
+      || roomInfo?.ownerUserId !== user.id || (!topics.length && !recommendation.settings.accountHomeSites?.includes(platform))
       || initialQueueRoomRef.current === roomId) return;
     if (queueRef.current.length || currentItemRef.current) return;
     initialQueueRoomRef.current = roomId;
     void requestInitialQueue();
-  }, [isSoloRoom, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics, platform, recommendation.settings.bilibiliHomeSupported]);
+  }, [isSoloRoom, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics, platform, recommendation.settings.accountHomeSites]);
 
   // Socket.IO reconnects transient failures itself. Nudge it on browser wake
   // and network restoration in case a suspended tab missed its reconnect timer.
@@ -793,7 +797,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useRoomKeyboard({ playerRef, playerApiRef, setTheater });
+  useRoomKeyboard({ playerRef, playerApiRef, setTheater, siteControls: Boolean(nativeEmbed) });
 
   const { prefetchRef, prefetchUrl, warmRef, warmUrl } = usePrefetch({
     nextItem, qualityPref, joined,
@@ -857,7 +861,12 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     requestSearch: requestSearchStable, results: searchResults, enqueue: onQueueFavorite, openLinks: () => setBulkOpen(true),
   }), [searchQuery, searchBusy, requestSearchStable, searchResults, onQueueFavorite]);
 
-  if (!roomKey || roomClosed || !joined) {
+  const invitation = useSoloInvitation(account, localSolo, () => ({
+    items: queueRef.current, itemId: currentItemRef.current?.id || '',
+    positionMs: Math.round(currentPosition() * 1000), paused: playbackRef.current?.paused !== false,
+    playback: playbackRef.current,
+  }), queue, playback, setInviteError);
+  if ((!localSolo && (!roomKey || !joined)) || roomClosed) {
     return (
       <RoomGate
         roomId={roomId}
@@ -938,7 +947,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     beginSeek, endSeek, cancelSeek, onSeek, commitSeekDebounced, wakeControls,
   };
 
-  const inviteUrl = `${location.origin}/s/${roomId}${isPublicRoom ? '' : '#k=' + encodeURIComponent(roomKey)}`;
+  const inviteUrl = localSolo ? invitation.url : `${location.origin}/s/${roomId}${isPublicRoom ? '' : '#k=' + encodeURIComponent(roomKey)}`;
   async function openInvite() {
     if (inviteBusy) return;
     setInviteOpen(true);
@@ -946,6 +955,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     if (!isSoloRoom) return;
     setInviteBusy(true);
     try {
+      if (localSolo) { await invitation.open(); return; }
       // Capture the actual frame before leaving local-only speed control.
       const outcome = await broadcastPlayback({ rate: 1, positionMs: Math.round(currentPosition() * 1000) });
       if (outcome && !outcome.ok) throw new Error(outcome.message);
@@ -1003,11 +1013,11 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
       {inviteOpen && (
         <RoomDialog title="邀请一起看" onClose={() => setInviteOpen(false)}>
           <h2>邀请一起看</h2>
-          {inviteBusy ? <p role="status">正在开启多人观看…</p> : isSoloRoom ? (
+          {inviteBusy ? <p role="status">正在准备邀请链接…</p> : isSoloRoom && !invitation.url ? (
             <><p role="alert">{inviteError}</p><button className="btn secondary" onClick={openInvite}>重试</button></>
           ) : (
             <>
-              <p>朋友登录后打开链接，就能加入当前队列并同步播放。</p>
+              <p>{localSolo ? '朋友打开链接并接受邀请后，你们会一起进入房间，接着看当前队列。' : '朋友登录后打开链接，就能加入当前队列并同步播放。'}</p>
               <input className="input" aria-label="邀请链接" readOnly value={inviteUrl} onFocus={e => e.target.select()} />
               {inviteError && <p role="status">{inviteError}</p>}
               <button className="btn primary" onClick={async () => {
@@ -1073,23 +1083,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
           {currentItem ? (
             <>
-              {nativeSite ? <section ref={playerRef} className={'native-site-player' + (theater ? ' theater' : '')} aria-label={embeddedSite.label}>
-                {localPlaybackEnabled && <iframe key={currentItem.id} src={embeddedSite.embed} title={embeddedSite.label + ' 播放器'} allow="autoplay; fullscreen; picture-in-picture" allowFullScreen />}
-                <div className="native-site-actions">
-                  <button type="button" aria-pressed={infoHidden} onClick={toggleInfo}>{infoHidden ? '显示简介' : '隐藏简介'}</button>
-                  <button type="button" onClick={toggleFullscreen}>{isFullscreen || theater ? '退出全屏' : '全屏播放'}</button>
-                  <AuthorAction item={currentItem} onToggle={onToggleFollowAuthor} />
-                  <button type="button" aria-pressed={favoriteActive} onClick={favoriteCurrentItem}>{favoriteActive ? '已收藏' : '收藏'}</button>
-                  <a href={embeddedSite.url} target="_blank" rel="noreferrer">在{embeddedSite.label}打开</a>
-                  <button type="button" onClick={() => queuePrev()} disabled={queueCursor < 1}>上一条</button>
-                  <button type="button" onClick={() => queueNext()} disabled={!nextItem}>下一条</button>
-                </div>
-                {!infoHidden && <div className="native-site-caption">
-                  <strong>{currentItem.text || embeddedSite.label}</strong>
-                  {currentItem.handle && <span>{currentItem.handle}</span>}
-                  <small>{localPlaybackEnabled ? '房间同步选片，各自控制播放进度' : '本机播放已关闭'}</small>
-                </div>}
-              </section> : <Player
+              <Player
                 videoRef={videoRef}
                 onVideoRef={bindVideoElement}
                 playerRef={playerRef}
@@ -1114,6 +1108,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
                 isEmbedded={controlledEmbed}
+                nativeEmbed={nativeEmbed}
                 onHostRef={setEmbedHost}
                 generation={roomSyncRef.current.generation}
                 preloadAuto={isSoloRoom || waitRef.current?.generation === roomSyncRef.current.generation}
@@ -1153,7 +1148,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 syncLabel={syncStatus.label}
                 syncTone={syncStatus.tone}
                 syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}${peerWatch.detail ? `；同伴${peerWatch.detail}` : ''}`}
-              />}
+              />
 
               <div className="stage-dock">
                 {stageQueueBar ? null : queuePanelNode}
@@ -1185,7 +1180,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                   </div>
                 ) : null}
 
-                {!infoHidden && !nativeSite && <article className={`now-playing${captionExpanded ? ' is-expanded' : ''}`}>
+                {!infoHidden && <article className={`now-playing${captionExpanded ? ' is-expanded' : ''}`}>
                   <div className="now-head">
                     <strong>{currentItem.handle ? '@' + currentItem.handle : SITE_NAMES[currentItem.platform] || '视频'}</strong>
                     <span className="meta">
@@ -1223,7 +1218,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
             <div className="screen-empty">
               <span className="empty-icon"><Icon name="film" size={22} /></span>
               <p className="empty-lead">
-                {role === 'host'
+                {localSolo ? '粘贴视频链接开始观看，或从「找片」挑一条。' : role === 'host'
                   ? '还没有视频，粘贴一条视频链接就能开始。'
                   : agentConnected
                     ? '找一条视频，开始观看。'
@@ -1374,7 +1369,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         bulkLinks={bulkLinks}
         onBulkLinksChange={(value) => { setDialogError(''); setBulkLinks(value); }}
         onCloseBulk={() => setBulkOpen(false)}
-        onSubmitBulk={addLinksToQueue}
+          onSubmitBulk={addLinksToQueue}
+          localSolo={localSolo}
         agentConnected={agentConnected}
         dialogError={dialogError}
         confirmation={confirmation}

@@ -8,7 +8,7 @@ import { keyFromHash } from '../utils/room-url.js';
 // Owns room key setup, cipher creation, room metadata fetch, owner room-key
 // delivery to the computer account, invite sharing, and room management.
 export function useRoomBootstrap({
-  roomId,
+  roomId, localSolo,
   account,
   user,
   cipherRef,
@@ -16,6 +16,7 @@ export function useRoomBootstrap({
   onRoomClosed,
 }) {
   const [roomKey, setRoomKey] = useState(() => {
+    if (localSolo) return '';
     const fromHash = keyFromHash();
     if (fromHash) sessionStorage.setItem(`wt:key:${roomId}`, fromHash);
     // Explicitly do not fall back to localStorage: older builds cached room
@@ -25,14 +26,11 @@ export function useRoomBootstrap({
       || sessionStorage.getItem(`wt:key:${roomId}`)
       || '';
   });
-  useEffect(() => {
-    sessionStorage.setItem(`wt:homeSeen:${user.id}`, '1');
-  }, [user.id]);
   const [manualKey, setManualKey] = useState('');
   const [keyReady, setKeyReady] = useState(false);
   const [keyError, setKeyError] = useState('');
-  const [roomInfo, setRoomInfo] = useState(null);
-  const [roomInfoState, setRoomInfoState] = useState('loading');
+  const [roomInfo, setRoomInfo] = useState(() => localSolo ? { mode: 'solo', ownerUserId: user.id } : null);
+  const [roomInfoState, setRoomInfoState] = useState(localSolo ? 'ready' : 'loading');
   const [roomInfoRetry, setRoomInfoRetry] = useState(0);
 
   const [ownerToken, setOwnerToken] = useState(
@@ -80,6 +78,7 @@ export function useRoomBootstrap({
   // Public rooms have no secret link: the key is derived from the room number.
   // Ask the server whether this room is public before demanding a key.
   useEffect(() => {
+    if (localSolo) return;
     let alive = true;
     setRoomInfoState('loading');
     fetch(`${SERVER_URL}/api/rooms/${roomId}`)
@@ -107,14 +106,14 @@ export function useRoomBootstrap({
     return () => {
       alive = false;
     };
-  }, [roomId, roomInfoRetry]);
+  }, [roomId, roomInfoRetry, localSolo]);
 
   // The room owner re-delivers the room key whenever the computer's current
   // keypair differs from the one this room remembers. That covers a fresh
   // room, an extension reinstall, and a computer that was offline at creation.
   const computerDeliveryBusyRef = useRef(false);
   useEffect(() => {
-    if (!ownerToken || !roomKey || roomInfoState !== 'ready' || user.isComputer) {
+    if ((!ownerToken && roomInfo?.ownerUserId !== user.id) || !roomKey || roomInfoState !== 'ready' || user.isComputer) {
       return undefined;
     }
     let alive = true;
@@ -155,6 +154,7 @@ export function useRoomBootstrap({
     roomKey,
     roomInfoState,
     roomInfo?.computerKeyId,
+    roomInfo?.ownerUserId, user.id,
     roomId,
     account.token,
     user.isComputer,
@@ -195,7 +195,7 @@ export function useRoomBootstrap({
 
   async function renameRoom(event) {
     event.preventDefault();
-    if (!ownerToken) return;
+    if (!ownerToken && roomInfo?.ownerUserId !== user.id) return;
     const nextName = manageName.trim();
     if (!nextName) {
       setManageError('名称不能为空');
@@ -209,6 +209,7 @@ export function useRoomBootstrap({
         headers: {
           'Content-Type': 'application/json',
           'X-Owner-Token': ownerToken,
+          Authorization: `Bearer ${account.token}`,
         },
         body: JSON.stringify({ name: nextName }),
       });
@@ -226,13 +227,13 @@ export function useRoomBootstrap({
   }
 
   async function destroyRoom() {
-    if (!ownerToken) return;
+    if (!ownerToken && roomInfo?.ownerUserId !== user.id) return;
     setManageBusy(true);
     setManageError('');
     try {
       const response = await fetch(`${SERVER_URL}/api/rooms/${roomId}`, {
         method: 'DELETE',
-        headers: { 'X-Owner-Token': ownerToken },
+        headers: { 'X-Owner-Token': ownerToken, Authorization: `Bearer ${account.token}` },
       });
       if (response.status === 403) throw new Error('这个浏览器没有房主权限');
       if (!response.ok) throw new Error(`HTTP ${response.status}`);

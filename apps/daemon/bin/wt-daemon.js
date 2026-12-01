@@ -725,7 +725,7 @@ async function commandStart(flags, runtime) {
     config,
     storage,
     xProvider: hybrid,
-    bilibiliHome: siteSessions.bilibiliHome,
+    accountHomes: siteSessions.accountHomes,
     logger: runtime.logger,
     fetchImpl: daemonFetch,
     // A token refreshed after a server-side revocation survives a restart.

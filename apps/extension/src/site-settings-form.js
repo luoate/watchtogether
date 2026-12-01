@@ -174,8 +174,8 @@ export function bindSiteAccess(root, names, instances, api) {
         if (status.textContent !== label) status.textContent = label;
         status.dataset.state = value?.state === 'signedIn' ? 'ready' : '';
       });
-      account.append(element('p', site === 'bilibili'
-        ? '登录后，房间「找片 → 哔哩哔哩 → 账号首页推荐」可读取这个账号首页的视频。关键词搜索使用本站片单。'
+      account.append(element('p', ['bilibili', 'douyin'].includes(site)
+        ? '登录后，在「找片 → ' + label + ' → 账号首页推荐」可读取这个账号推荐页展示的视频。关键词搜索使用本站片单。'
         : '在专用窗口完成登录，看到上方显示「已登录」后即可关闭。以前登录过可直接检查。'), actions, feedback);
       async function open(view) {
         login.disabled = home.disabled = true;

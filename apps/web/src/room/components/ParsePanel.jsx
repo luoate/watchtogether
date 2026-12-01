@@ -6,6 +6,7 @@ export default function ParsePanel({
   role,
   agentConnected,
   isSoloRoom,
+  localSolo,
   hostPlayback,
   onChangeHostPlayback,
   platform,
@@ -46,7 +47,7 @@ export default function ParsePanel({
           )}
         </>
       ) : (
-        <p className="panel-note">这台设备不用装扩展，粘贴链接由电脑端解析。</p>
+        <p className="panel-note">{localSolo ? '粘贴视频播放页链接。X 视频需要电脑端在线解析。' : '这台设备不用装扩展，粘贴链接由电脑端解析。'}</p>
       )}
 
       {!user.isComputer && ownerToken && computerDelivery && computerDelivery !== 'ready' ? (
@@ -71,12 +72,12 @@ export default function ParsePanel({
             spellCheck={false}
           />
         </label>
-        <button className="btn primary block" type="submit" disabled={!agentConnected}>
+        <button className="btn primary block" type="submit" disabled={!agentConnected && !localSolo}>
           解析并载入
         </button>
       </form>
 
-      {!agentConnected ? (
+      {!agentConnected && !localSolo ? (
         <p className="panel-note">电脑端不在线，链接暂时无法解析。</p>
       ) : null}
     </section>

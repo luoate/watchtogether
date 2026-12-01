@@ -151,22 +151,29 @@ pairing a new extension. Migration `0007_computer_settings.sql` adds
 `users.computer_settings` for the settings object; apply it before publishing a
 Worker that reads that column.
 
-Rooms have three modes:
+Apply `drizzle/0008_solo_viewing.sql` with the updated Worker. It adds pending
+invitations, short-lived encrypted resolver requests, and the computer's solo
+capability heartbeat. Update the daemon or reload the updated extension to
+enable computer-assisted search while watching alone.
+
+Viewers start with a device-local queue. Opening an invitation displays the
+confirmation page. The first guest account to accept creates the private
+shared room with the encrypted queue and playback snapshot. Pending invitations
+expire after 24 hours. Existing server rooms retain their three modes.
 
 - `solo` — one owner account plus the computer resolver. Not listed publicly,
   capacity is one viewer, other accounts get 403 `room_private` even with the room
   ID and key. Meant for one person watching while the PC provides the queue.
-- `shared` — default; invite-link room, up to three viewers, not listed.
+- `shared` — invite-link room for up to three viewers.
 - `public` — listed in `GET /api/rooms/public`, key derived from the room ID.
 
-`POST /api/rooms` accepts `{ mode, name? }`; `mode` defaults to `shared`. The
+`POST /api/rooms` accepts `{ mode, name? }`. Legacy callers that omit the mode get a `solo` room. The
 `mode` and `ownerUserId` are returned by `GET /api/rooms/:id` and include
 `room:snapshot` in the polling transport. PATCH/DELETE accept either the legacy
 `X-Owner-Token` or the owner account's Bearer token; a different account is
-refused even when it can join the room. Solo room keys are also kept in the
-browser's `localStorage` (`wt:solo-key:<roomId>`) so the creating device can
-reopen the room without the fragment; the resolver picks the room up through its
-key list, so no page needs to be opened on the PC.
+refused even when it can join the room. The viewer retains a private room key
+in session storage after opening the link. The paired computer receives its own
+wrapped copy.
 
 D1 migrations under `drizzle/` are applied on publication: `0001_accounts.sql`
 (`users`, `account_tokens`, room `owner_user_id`, session account columns),

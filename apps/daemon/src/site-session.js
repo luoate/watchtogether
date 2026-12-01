@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { PEER_INSTANCES, SITE_NAMES, siteAccountUrl } from '@wt/shared';
 import { CdpConnection, findBrowserPath } from './cdp-client.js';
-import { fetchBilibiliHome } from './bilibili-home.js';
+import { fetchAccountHome } from './account-home.js';
 
 // Runs inside an isolated world in the dedicated Bilibili window. Only the
 // boolean account status crosses the pipe back to the console.
@@ -32,7 +32,10 @@ const accountControls = {
   peertube: ['.buttons-container .logged-in-container .username', '.buttons-container my-login-link a'],
   twitch: ['[data-a-target="user-menu-item-logout"]', '[data-a-target="login-button"]'],
   tiktok: ['[data-e2e="logout"], a[data-e2e="nav-profile"][href^="/@"]', '[data-e2e="top-login-button"], [data-e2e="nav-login-button"]'],
-  douyin: ['header a[href^="/logout"], [data-e2e="user-menu-logout"]', '[data-e2e="top-login-button"], header [data-e2e="login-button"]'],
+  douyin: [
+    'header a[href^="/logout"], [data-e2e="user-menu-logout"], [data-e2e="top-avatar"] a[href*="/user/"], [data-e2e="top-avatar"] img[src], [data-e2e="user-menu"] a[href*="/user/self"]',
+    '[data-e2e="top-login-button"], [data-e2e="login-button"]',
+  ],
   vimeo: ['header a[href^="/log_out"], nav a[href^="/log_out"], [role="menu"] a[href^="/log_out"]', 'header a[href^="/log_in"], nav a[href^="/log_in"]'],
 };
 
@@ -49,6 +52,11 @@ function readAccountControls(origin, selectors) {
   }
   if (member === guest) return null;
   return member;
+}
+
+function loginExpression(site, origin) {
+  return site === 'bilibili' ? '(' + readLoginFlag.toString() + ')()'
+    : '(' + readAccountControls.toString() + ')(' + JSON.stringify(origin) + ',' + JSON.stringify(accountControls[site]) + ')';
 }
 
 function connectPipe(child) {
@@ -101,8 +109,7 @@ async function checkPage(send, target, site, origin, multiplePages) {
     const { executionContextId } = await send('Page.createIsolatedWorld', {
       frameId: frameTree.frame.id, worldName: 'WatchTogether account status',
     }, sessionId);
-    const expression = site === 'bilibili' ? '(' + readLoginFlag.toString() + ')()'
-      : '(' + readAccountControls.toString() + ')(' + JSON.stringify(origin) + ',' + JSON.stringify(accountControls[site]) + ')';
+    const expression = loginExpression(site, origin);
     const { result } = await send('Runtime.evaluate', {
       expression: multiplePages && site !== 'bilibili' ? 'document.visibilityState === "visible" ? ' + expression + ' : null' : expression,
       contextId: executionContextId,
@@ -117,6 +124,7 @@ async function checkPage(send, target, site, origin, multiplePages) {
 async function createSession({ dataDir, browserPath, storage, launch }, site, instance) {
   const key = 'siteLogin:' + (instance || site);
   const origin = new URL(siteAccountUrl(site, 'home', instance)).origin;
+  const profile = path.resolve(dataDir, 'site-profiles', site, instance || '');
   let active = null;
   let starting = null;
   let openingView;
@@ -131,6 +139,11 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
   let background;
 
   function snapshot() { return { state, lastCheck }; }
+  async function recordCheck(signedIn) {
+    if (signedIn === lastCheck?.signedIn && Date.now() - lastCheck.at <= 60_000) return;
+    lastCheck = { signedIn, at: Date.now() };
+    await storage.set({ [key]: lastCheck });
+  }
   function finish(connection) {
     if (connection !== active) return;
     clearTimeout(timer);
@@ -146,10 +159,7 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
     let nextCheckMs = site === 'bilibili' ? 6000 : 2000;
     if (typeof value === 'boolean') {
       nextCheckMs = value ? 15_000 : 3000;
-      if (value !== lastCheck?.signedIn || Date.now() - lastCheck.at > 60_000) {
-        lastCheck = { signedIn: value, at: Date.now() };
-        await storage.set({ [key]: lastCheck });
-      }
+      await recordCheck(value);
       if (connection !== active || version !== generation) return;
       state = value ? 'signedIn' : 'signedOut';
     } else {
@@ -164,7 +174,6 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
   async function launchProfile(url, headless) {
     const executable = findBrowserPath(browserPath());
     if (!executable) throw new Error('请安装 Chrome 或 Edge，或在本机配置中填写浏览器路径。');
-    const profile = path.resolve(dataDir, 'site-profiles', site, instance || '');
     await mkdir(profile, { recursive: true, mode: 0o700 });
     if (stopped) throw new Error('服务正在关闭');
     const child = launch(executable, [
@@ -220,16 +229,20 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
       const pendingOpen = starting;
       feedJob = (async () => {
         if (pendingOpen) await pendingOpen;
-        if (active && !active.closed) return fetchBilibiliHome(active, readLoginFlag);
-        if (!lastCheck?.signedIn) throw new Error('请先在电脑端登录哔哩哔哩并检查登录状态');
+        const expression = loginExpression(site, origin);
+        if (active && !active.closed) return fetchAccountHome(active, site, expression, true);
+        // The owner may close the login window immediately after scanning the
+        // QR code, before the periodic check sees the newly signed-in page.
+        if (!lastCheck?.signedIn && !(await stat(profile).catch(() => null))?.isDirectory()) {
+          throw new Error('请先在电脑端登录' + SITE_NAMES[site] + '并检查登录状态');
+        }
         try {
           const connection = await launchProfile('about:blank', true);
-          return await fetchBilibiliHome(connection, readLoginFlag);
+          const page = await fetchAccountHome(connection, site, expression, false);
+          await recordCheck(true);
+          return page;
         } catch (error) {
-          if (error.code === 'login_required') {
-            lastCheck = { signedIn: false, at: Date.now() };
-            await storage.set({ [key]: lastCheck });
-          }
+          if (error.code === 'login_required') await recordCheck(false);
           throw error;
         } finally {
           if (background) {
@@ -260,11 +273,12 @@ export async function createSiteSessions({ dataDir, browserPath, storage, launch
       sessions.set(instance || site, await createSession({ dataDir, browserPath, storage, launch }, site, instance));
     }
   }
+  const accountHomes = Object.fromEntries(['bilibili', 'douyin'].map(site => [site, {
+    available: () => sessions.get(site).snapshot().lastCheck?.signedIn === true,
+    fetchPage: () => sessions.get(site).homepage(),
+  }]));
   return {
-    bilibiliHome: {
-      available: () => sessions.get('bilibili').snapshot().lastCheck?.signedIn === true,
-      fetchPage: () => sessions.get('bilibili').homepage(),
-    },
+    accountHomes, bilibiliHome: accountHomes.bilibili,
     open(site, view, instance) {
       if (site === 'x' || !siteAccountUrl(site, view, instance)) {
         throw Object.assign(new Error('站点、实例或打开方式无效'), { status: 400 });

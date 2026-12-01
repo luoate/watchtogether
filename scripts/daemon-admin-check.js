@@ -143,6 +143,7 @@ const calls = [];
 const loginStorage = new MemoryStore();
 let biliResponse = { code: -101, data: { isLogin: false } };
 let accountControl = 'none';
+let backgroundGuest = false;
 let youtubeLogin;
 function launchSiteFixture(_exe, args) {
   calls.push(['site-window', args]);
@@ -169,16 +170,21 @@ function launchSiteFixture(_exe, args) {
     if (method === 'Page.createIsolatedWorld') result = { executionContextId: 1 };
     if (method === 'Runtime.evaluate') {
       const value = await runInNewContext(params.expression, {
-        location: new URL(command.sessionId === 'homepage' ? homeUrl : url), AbortSignal,
+        location: new URL(command.sessionId === 'homepage' ? homeUrl : url), URL, AbortSignal,
         fetch: async () => ({ ok: true, json: async () => biliResponse }),
         window: { ytcfg: { get: key => key === 'LOGGED_IN' ? youtubeLogin : undefined } },
-        document: { visibilityState: 'visible', readyState: 'complete', querySelectorAll(selector) {
+        document: { visibilityState: 'visible', readyState: 'complete', querySelector: () => null, querySelectorAll(selector) {
+          if (selector.includes('a[href*="modal_id="]')) {
+            return ['/video/7356906132482428172', '/?modal_id=7356906132482428172', '/note/7356906132482428173', 'https://other.invalid/video/7356906132482428174'].map(href =>
+              Object.assign(new URL(href, homeUrl), { title: '海岸日出', closest: () => null, querySelector: () => null }));
+          }
           if (selector.includes('.bili-feed-card')) return [{ querySelector(css) {
             if (css.includes('/video/BV')) return new URL('/video/BV1xx411c7mF/', homeUrl);
             if (css.includes('space.bilibili')) return new URL('https://space.bilibili.com/123/');
             return { textContent: css.includes('author') ? '测试作者' : '首页推荐视频' };
           } }];
-          return selector.includes(accountControl) ? [{ getClientRects: () => [1] }] : [];
+          const control = backgroundGuest && command.sessionId === 'homepage' ? 'top-login-button' : accountControl;
+          return selector.includes(control) ? [{ getClientRects: () => [1] }] : [];
         } },
         getComputedStyle: () => ({ visibility: 'visible' }),
       });
@@ -378,11 +384,11 @@ const port = admin.port;
   await waitForState('bilibili', 'signedOut');
   biliResponse = { code: 0, data: { isLogin: true, privateField: 'fixture' } };
   await waitForState('bilibili', 'signedIn'); // The still-open login window is rechecked automatically.
-  const [homePage, concurrentPage] = await Promise.all([siteSessions.bilibiliHome.fetchPage(), siteSessions.bilibiliHome.fetchPage()]);
+  const [homePage, concurrentPage] = await Promise.all([siteSessions.accountHomes.bilibili.fetchPage(), siteSessions.accountHomes.bilibili.fetchPage()]);
   assert(homePage === concurrentPage && homePage.items[0]?.id === 'bilibili:BV1xx411c7mF'
     && homePage.items[0].authorId === '123' && homePage.items[0].text === '首页推荐视频', 'one authenticated page supplies clean playable cards to concurrent room requests');
   const restored = await createSiteSessions(siteSessionOptions);
-  assert((await restored.bilibiliHome.fetchPage()).items[0]?.handle === '测试作者', 'closed login window can reuse the stored profile for the feed');
+  assert((await restored.accountHomes.bilibili.fetchPage()).items[0]?.handle === '测试作者', 'closed login window can reuse the stored profile for the feed');
   restored.close();
   const confirmed = siteSessions.snapshot().bilibili.lastCheck;
   assert(confirmed.signedIn && confirmed.at > 0 && Object.keys(confirmed).length === 2, 'only a dated boolean is persisted');
@@ -394,7 +400,7 @@ const port = admin.port;
   await post('/api/site-window/bilibili', { view: 'home' });
   await waitForState('bilibili', 'signedOut');
   let guestRejected = false;
-  try { await siteSessions.bilibiliHome.fetchPage(); } catch (error) { guestRejected = error.message.includes('登录'); }
+  try { await siteSessions.accountHomes.bilibili.fetchPage(); } catch (error) { guestRejected = error.message.includes('登录'); }
   assert(guestRejected, 'an anonymous homepage never becomes an account recommendation');
   accountControl = 'logged-in-container';
   await post('/api/site-window/peertube', { view: 'home', instance: 'tilvids.com' });
@@ -404,20 +410,39 @@ const port = admin.port;
   await post('/api/site-window/youtube', { view: 'home' });
   await waitForState('youtube', 'signedIn');
   for (const [site, member, guest] of [
-    ['twitch', 'user-menu-item-logout', 'login-button'], ['douyin', 'user-menu-logout', 'top-login-button'],
+    ['twitch', 'user-menu-item-logout', 'login-button'], ['douyin', 'top-avatar', 'top-login-button'],
     ['tiktok', 'data-e2e="logout"', 'top-login-button'], ['vimeo', '/log_out', '/log_in'],
   ]) {
     accountControl = member;
     await post('/api/site-window/' + site, { view: 'home' });
     await waitForState(site, 'signedIn');
+    if (site === 'douyin') {
+      const feed = await siteSessions.accountHomes.douyin.fetchPage();
+      assert(feed.items.length === 1 && feed.items[0].id === 'douyin:7356906132482428172' && feed.items[0].text === '海岸日出',
+        'the logged-in Douyin homepage returns distinct native video cards and excludes other hosts and posts');
+      backgroundGuest = true;
+      const visible = await siteSessions.accountHomes.douyin.fetchPage();
+      assert(visible.items[0]?.id === feed.items[0].id, 'the already-open recommendation page works when the new tab shows a sign-in prompt');
+      backgroundGuest = false;
+    }
     accountControl = guest;
     await post('/api/site-window/' + site, { view: 'home' });
     await waitForState(site, 'signedOut');
+    if (site === 'douyin') {
+      let refused = false;
+      try { await siteSessions.accountHomes.douyin.fetchPage(); } catch (error) { refused = error.code === 'login_required'; }
+      assert(refused, 'signed-out Douyin cards are never sent as account recommendations');
+    }
   }
   siteSessions.close();
   const restarted = await createSiteSessions(siteSessionOptions);
   assert(restarted.snapshot().bilibili.state === 'idle' && restarted.snapshot().bilibili.lastCheck.signedIn === false,
     'the next service run restores only the last observation');
+  accountControl = 'top-avatar';
+  assert(!restarted.accountHomes.douyin.available(), 'the saved observation still predates login');
+  const fresh = await restarted.accountHomes.douyin.fetchPage();
+  assert(fresh.items.length === 1 && restarted.accountHomes.douyin.available(),
+    'an explicit request rechecks an existing profile after the login window was closed before polling');
   restarted.close();
   const cookie = await post('/api/x/cookie', { text: 'auth_token=aaa; ct0=bbb' });
   assert(cookie.status === 200 && cookie.json.accepted === 2, 'cookie import returns the count');

@@ -374,6 +374,8 @@ assert.deepEqual(eventFields({ type: MSG.RECOMMEND_SETTINGS }, 'x'), []);
 
 assert.equal(recommendationSourceLabel({ kind: 'interest', topic: 'cats' }), '兴趣 · cats');
 assert.equal(recommendationSourceLabel({ kind: 'related' }), '相似视频');
+assert.equal(recommendationSourceLabel({ kind: 'account' }, 'douyin'), '抖音账号首页');
+assert.equal(recommendationSourceLabel({ kind: 'account' }, 'bilibili'), 'B 站账号首页');
 assert.equal(recommendationSourceLabel({ kind: 'explore', topic: 'space' }), '探索 · space');
 assert.equal(recommendationSourceLabel(null), '推荐');
 

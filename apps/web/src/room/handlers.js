@@ -60,9 +60,12 @@ function handleQueueAdd(event, envelope, ctx) {
   const incoming = sanitizeItems(event.items);
   if (!incoming.length) return null;
   const afterItemId = typeof event.afterItemId === 'string' ? event.afterItemId : '';
+  // A deferred invitation replays an already admitted queue before the
+  // computer's site settings arrive. Restore up to the supported hard cap.
+  const limit = ctx.replayingRef.current && envelope.senderId.startsWith('invite-') ? 200 : ctx.maxQueueItems;
   const items = afterItemId
     ? insertQueue(queueRef.current, incoming, afterItemId, ctx.maxQueueItems).items
-    : mergeQueue(queueRef.current, incoming, ctx.maxQueueItems);
+    : mergeQueue(queueRef.current, incoming, limit);
   let index = queueCursorRef.current;
   if (index < 0) index = 0;
   if (typeof event.selectItemId === 'string') {
@@ -117,6 +120,10 @@ function handleQueueEdit(event, envelope, ctx) {
       videoRef.current?.pause();
       commitQueue([]);
       setQueueCursor(-1);
+      currentItemRef.current = null;
+      playbackRef.current = null;
+      ctx.setCurrentItem(null);
+      ctx.setPlayback(null);
       setPositionMs(0);
       setDuration(0);
     } else if (result.items[result.index]?.id !== currentId) {

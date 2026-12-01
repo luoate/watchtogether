@@ -20,7 +20,7 @@ function Player({
   positionStore, api,
   // Item
   currentItem, variant, isSoloRoom, localPlaybackEnabled, generation, preloadAuto,
-  isEmbedded, onHostRef,
+  isEmbedded, nativeEmbed, onHostRef,
   // Stage rail
   stageMode, stageFill, stageImmersive, stageTrackRef, stagePrevItem, stageNextItem,
   // Playback state
@@ -89,7 +89,12 @@ function Player({
   // div replaces the <video> element and videoRef.current points at the shim,
   // which exposes the same property surface to the sync loop.
   const media = localPlaybackEnabled ? (
-    isEmbedded ? (
+    nativeEmbed ? (
+      <div className="site-picture">
+        <iframe key={currentItem.id} src={nativeEmbed.embed} title={nativeEmbed.label + ' 播放器'}
+          allow="autoplay; fullscreen; picture-in-picture" allowFullScreen />
+      </div>
+    ) : isEmbedded ? (
       <div
         key={generation}
         className={`yt-frame-host${(autoplayBlocked || mediaError) ? ' allow-native' : ''}`}
@@ -232,14 +237,14 @@ function Player({
 
   return (
     <div
-      className={`player${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${!controlsAwake ? ' controls-idle' : ''}`}
+      className={`player${nativeEmbed ? ' site-controls' : ''}${isFullscreen ? ' is-fullscreen' : ''}${theater ? ' theater' : ''}${!controlsAwake ? ' controls-idle' : ''}`}
       ref={playerRef}
     >
       <div
         className="video-frame"
         style={{ '--aspect': videoAspect || 16 / 9 }}
         onPointerDown={stageMode ? (event) => api.current.stagePointerDown(event) : undefined}
-        onClick={isEmbedded ? undefined : (event) => api.current.onVideoClick(event)}
+        onClick={nativeEmbed || isEmbedded ? undefined : (event) => api.current.onVideoClick(event)}
       >
         {stageMode ? (
           <StageTrack
@@ -253,7 +258,7 @@ function Player({
           </StageTrack>
         ) : media}
 
-        {stageMode ? (
+        {stageMode && !nativeEmbed ? (
           // The transport's own play button is hidden in stage mode; this is
           // the only play control there. It stays in the DOM while playing so
           // a keyboard can still reach it, and only draws while paused.
@@ -271,7 +276,7 @@ function Player({
           </button>
         ) : null}
 
-        {soundPrompt && !autoplayBlocked && !mediaError ? (
+        {!nativeEmbed && soundPrompt && !autoplayBlocked && !mediaError ? (
           <button
             type="button"
             className="sound-pill"
@@ -285,7 +290,7 @@ function Player({
           </button>
         ) : null}
 
-        {autoplayBlocked && !mediaError ? (
+        {!nativeEmbed && autoplayBlocked && !mediaError ? (
           <button
             type="button"
             className="tap-gate"
@@ -300,7 +305,7 @@ function Player({
           </button>
         ) : null}
 
-        {mediaError ? (
+        {!nativeEmbed && mediaError ? (
           <div className="media-error" role="alert">
             <span className="media-error-icon"><Icon name="alert" size={22} /></span>
             <strong>视频无法播放</strong>
@@ -330,14 +335,14 @@ function Player({
           </div>
         ) : null}
 
-        {(loading || buffering) && !mediaError && !autoplayBlocked && !playbackPaused ? (
+        {!nativeEmbed && (loading || buffering) && !mediaError && !autoplayBlocked && !playbackPaused ? (
           <div className="buffer-overlay" role="status" aria-live="polite">
             <span className="buffer-spinner" aria-hidden="true" />
             <span>{loading ? '载入中' : '缓冲中'}</span>
           </div>
         ) : null}
 
-        {debugVisible ? (
+        {!nativeEmbed && debugVisible ? (
           <div className="player-debug" aria-hidden="true">
             {debugStats ? (
               <>
@@ -357,7 +362,7 @@ function Player({
       </div>
 
       <div className="transport" onPointerDown={() => api.current.wakeControls()}>
-        <input
+        {!nativeEmbed && <input
           ref={seekInputRef}
           className="seek"
           type="range"
@@ -378,7 +383,7 @@ function Player({
           onChange={(event) => api.current.onSeek(event)}
           onKeyUp={() => api.current.commitSeekDebounced()}
           onBlur={() => api.current.endSeek()}
-        />
+        />}
 
         <div className="transport-row">
           <div className="transport-group">
@@ -392,37 +397,39 @@ function Player({
             >
               <Icon name="chevron-left" size={19} />
             </button>
-            <button
-              type="button"
-              className="icon-button skip-button"
-              onClick={() => api.current.seekBy(-10)}
-              title="快退 10 秒"
-              aria-label="快退 10 秒"
-            >
-              <Icon name="rewind" size={17} />
-            </button>
-            <button
-              type="button"
-              className="play-button"
-              disabled={roomState !== 'connected'}
-              onClick={() => api.current.togglePlay()}
-              title={playbackPaused ? '播放' : '暂停'}
-              aria-label={playbackPaused ? '播放' : '暂停'}
-            >
-              <Icon
-                name={playbackPaused ? 'play' : 'pause'}
-                size={playbackPaused ? 20 : 18}
-              />
-            </button>
-            <button
-              type="button"
-              className="icon-button skip-button seek-forward-button"
-              onClick={() => api.current.seekBy(10)}
-              title="快进 10 秒"
-              aria-label="快进 10 秒"
-            >
-              <Icon name="forward" size={17} />
-            </button>
+            {!nativeEmbed && <>
+              <button
+                type="button"
+                className="icon-button skip-button"
+                onClick={() => api.current.seekBy(-10)}
+                title="快退 10 秒"
+                aria-label="快退 10 秒"
+              >
+                <Icon name="rewind" size={17} />
+              </button>
+              <button
+                type="button"
+                className="play-button"
+                disabled={roomState !== 'connected'}
+                onClick={() => api.current.togglePlay()}
+                title={playbackPaused ? '播放' : '暂停'}
+                aria-label={playbackPaused ? '播放' : '暂停'}
+              >
+                <Icon
+                  name={playbackPaused ? 'play' : 'pause'}
+                  size={playbackPaused ? 20 : 18}
+                />
+              </button>
+              <button
+                type="button"
+                className="icon-button skip-button seek-forward-button"
+                onClick={() => api.current.seekBy(10)}
+                title="快进 10 秒"
+                aria-label="快进 10 秒"
+              >
+                <Icon name="forward" size={17} />
+              </button>
+            </>}
             <button
               type="button"
               className="icon-button"
@@ -435,14 +442,19 @@ function Player({
             </button>
           </div>
 
-          <span className="timecode">
+          {nativeEmbed ? (
+            <a className="site-player-link" href={nativeEmbed.url} target="_blank" rel="noreferrer"
+              title={isSoloRoom ? '播放、进度和音量可在画面内调节' : '房间同步选片，播放进度可在画面内调节'}>
+              {!isSoloRoom && '同步选片 · '}在{nativeEmbed.label}打开 <Icon name="external" size={13} />
+            </a>
+          ) : <span className="timecode">
             {formatTime(positionMs / 1000)}
             <span>/</span>
             {formatTime(duration)}
-          </span>
+          </span>}
 
           <div className="transport-group end">
-            {isSoloRoom ? null : (
+            {isSoloRoom || nativeEmbed ? null : (
               <>
                 <button
                   type="button"
@@ -490,7 +502,7 @@ function Player({
             >
               <Icon name="sparkles" size={17} />
             </button>
-            <div className="volume-control">
+            {!nativeEmbed && <div className="volume-control">
               <button
                 type="button"
                 className="icon-button mute-button"
@@ -515,7 +527,7 @@ function Player({
                 aria-label="音量"
                 title={`音量 ${Math.round((isMuted ? 0 : volume) * 100)}%`}
               />
-            </div>
+            </div>}
             <div className="menu-anchor" ref={moreMenuRef}>
               <button
                 type="button"
@@ -530,7 +542,7 @@ function Player({
               </button>
               {moreOpen ? (
                 <div className="menu-popover more-popover" role="menu" aria-label="更多播放操作">
-                  {stageMode && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
+                  {stageMode && !nativeEmbed && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
                     onClick={() => api.current.toggleMute()}>{isMuted ? '打开声音' : '静音'}</button>}
                   {stageMode && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
                     disabled={queueCursor <= 0 || roomState !== 'connected'}
@@ -560,7 +572,7 @@ function Player({
                       {qualityPref === 'data' ? <Icon name="check" size={15} /> : null}
                     </button>
                   </div> : null}
-                  {isSoloRoom && !['twitch', 'tiktok'].includes(currentItem?.platform) ? (
+                  {isSoloRoom && !nativeEmbed && !['twitch', 'tiktok'].includes(currentItem?.platform) ? (
                     <div className="menu-group">
                       <span className="menu-label">倍速</span>
                       {[0.75, 1, 1.25, 1.5, 2].map((rate) => (
@@ -578,7 +590,7 @@ function Player({
                       ))}
                     </div>
                   ) : null}
-                  {stageMode ? (
+                  {stageMode && !nativeEmbed ? (
                     <div className="menu-group">
                       <span className="menu-label">画面</span>
                       <button
@@ -618,7 +630,7 @@ function Player({
                       <span>批量加入链接</span>
                     </button>
                   </div>
-                  <div className="menu-group">
+                  {!nativeEmbed && <div className="menu-group">
                     <button
                       type="button"
                       role="menuitem"
@@ -628,7 +640,7 @@ function Player({
                       <Icon name="activity" size={15} />
                       <span>{debugVisible ? '隐藏播放信息' : '显示播放信息'}</span>
                     </button>
-                  </div>
+                  </div>}
                 </div>
               ) : null}
             </div>
@@ -641,7 +653,7 @@ function Player({
             >
               <Icon name={isFullscreen || theater ? 'minimize' : 'maximize'} size={18} />
             </button>
-            {nativeFullscreenAvailable ? (
+            {nativeFullscreenAvailable && !nativeEmbed ? (
               // iPhone Safari only: the native video fullscreen is the only
               // path that offers the floating picture-in-picture window when
               // the user switches away. Hidden entirely on other platforms.

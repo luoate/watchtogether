@@ -168,10 +168,17 @@ export function useRecommendation(deps) {
     }
   }
 
+  function beginRecommendRequest(request) {
+    clearRecommendTimeout();
+    recommendPendingRef.current = request.requestId;
+    updateRecommendation(state => ({ ...state, pendingOrigin: request.origin }));
+  }
+
   function finishRecommendRequest(requestId = '') {
     if (!requestId || recommendPendingRef.current === requestId) {
       recommendPendingRef.current = '';
       clearRecommendTimeout();
+      updateRecommendation(state => state.pendingOrigin ? { ...state, pendingOrigin: '' } : state);
     }
     if (recommendAutoRef.current?.requestId === requestId) recommendAutoRef.current = null;
     if (recommendInitialRef.current?.requestId === requestId) recommendInitialRef.current = null;
@@ -223,8 +230,9 @@ export function useRecommendation(deps) {
 
     const seed = Math.floor(Math.random() * 0x7fffffff);
     const settings = roomSettings();
-    const sources = mode === 'account' && depsRef.current.platformRef?.current === 'bilibili'
-      ? [{ kind: 'account', platform: 'bilibili', weight: 100 }]
+    const platform = depsRef.current.platformRef?.current;
+    const sources = mode === 'account' && settings.accountHomeSites?.includes(platform)
+      ? [{ kind: 'account', platform, weight: 100 }]
       : planRecommendationSources({
       topics: topicsRef.current,
       currentItem: currentItemRef.current,
@@ -267,8 +275,7 @@ export function useRecommendation(deps) {
       ...recommendationRequestFields(seed),
     };
 
-    recommendPendingRef.current = requestId;
-    clearRecommendTimeout();
+    beginRecommendRequest(request);
     if (automatic) {
       recommendAutoRef.current = { requestId, batchId, mode, requester: depsRef.current.clientIdRef.current };
     } else {
@@ -369,14 +376,13 @@ export function useRecommendation(deps) {
       ...recommendationRequestFields(seed),
     };
 
-    recommendPendingRef.current = requestId;
+    beginRecommendRequest(request);
     recommendQuickRef.current = {
       requestId,
       batchId,
       requester: depsRef.current.clientIdRef.current,
       afterItemId: current.id,
     };
-    clearRecommendTimeout();
     setExploreNextBusy(true);
     setStatus(`正在找 ${settings.exploreNextLimit} 条探索内容，排到下一条…`);
 
@@ -414,8 +420,9 @@ export function useRecommendation(deps) {
     }
     const seed = Math.floor(Math.random() * 0x7fffffff);
     const settings = roomSettings();
-    const sources = !topicsRef.current.length && depsRef.current.platformRef?.current === 'bilibili' && settings.bilibiliHomeSupported
-      ? [{ kind: 'account', platform: 'bilibili', weight: 100 }]
+    const platform = depsRef.current.platformRef?.current;
+    const sources = !topicsRef.current.length && settings.accountHomeSites?.includes(platform)
+      ? [{ kind: 'account', platform, weight: 100 }]
       : planInitialSources({
       topics: topicsRef.current,
       seed,
@@ -448,15 +455,14 @@ export function useRecommendation(deps) {
       ...recommendationRequestFields(seed),
     };
 
-    recommendPendingRef.current = requestId;
+    beginRecommendRequest(request);
     recommendInitialRef.current = {
       requestId,
       batchId,
       requester: depsRef.current.clientIdRef.current,
     };
-    clearRecommendTimeout();
-    setStatus(`正在从“${sources.map(source => source.topic).join('、')}”准备初始队列…`);
-    setRequestFeedback({ message: '正在通过电脑端准备新房间的初始推荐…', retry: false });
+    setStatus('正在通过电脑端获取首批视频…');
+    setRequestFeedback({ message: '正在获取首批视频…', retry: false });
 
     const outcome = await sendEvent(request);
     if (recommendPendingRef.current !== requestId) return false;

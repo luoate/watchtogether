@@ -426,12 +426,12 @@ export function cooldownKeys(records) {
   return [...new Set(keys)];
 }
 
-export function recommendationSourceLabel(source) {
+export function recommendationSourceLabel(source, platform) {
   const kind = source?.kind;
   const topic = String(source?.topic || '').trim();
   if (kind === 'interest') return topic ? `兴趣 · ${topic}` : '兴趣';
   if (kind === 'related') return '相似视频';
-  if (kind === 'account') return 'B 站账号首页';
+  if (kind === 'account') return platform === 'douyin' ? '抖音账号首页' : 'B 站账号首页';
   if (kind === 'explore') return topic ? `探索 · ${topic}` : '探索';
   return '推荐';
 }

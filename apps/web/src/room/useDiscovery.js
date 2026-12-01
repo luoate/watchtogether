@@ -121,8 +121,8 @@ export function useDiscovery(deps) {
   }
 
   function canRequestDiscovery() {
-    const { cipherRef, socketRef, roomClosedRef, setStatus } = depsRef.current;
-    if (cipherRef.current && socketRef.current?.connected && !roomClosedRef.current) return true;
+    const { localSolo, cipherRef, socketRef, roomClosedRef, setStatus } = depsRef.current;
+    if ((localSolo || cipherRef.current) && socketRef.current?.connected && !roomClosedRef.current) return true;
     const message = '尚未连接房间，请恢复连接后重试';
     setStatus(message);
     setRequestFeedback({ message, retry: Boolean(lastDiscoveryRef.current) });
