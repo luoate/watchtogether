@@ -10,6 +10,7 @@ import {
   computerKeyId,
   generateComputerKeyPair,
   normalizeAgentSettings,
+  validateSiteCatalogs,
   resetAgentSettings,
   unwrapRoomKey,
 } from '../shared.js';
@@ -236,6 +237,7 @@ export function createComputerController({
 
   async function saveComputerSettings(input) {
     if (!config) throw new Error('请先在主页配对电脑端');
+    validateSiteCatalogs(input?.sites);
     const next = normalizeAgentSettings(input);
     const data = await api('/api/computer/settings', { method: 'PUT', body: next });
     settingsSavedAt = now();

@@ -288,6 +288,7 @@ export function useRoomCollections({
       return parseFollowInput(raw, { defaultPlatform });
     }
     if (raw && typeof raw === 'object') {
+      if (raw.platform && !['x', 'youtube'].includes(raw.platform)) return null;
       if (raw.platform === 'youtube' || raw.channelId) {
         return parseFollowInput(raw.channelId || raw.handle, { defaultPlatform: 'youtube' })
           || (raw.handle ? { platform: 'youtube', handle: raw.handle, channelId: raw.channelId || '' } : null);

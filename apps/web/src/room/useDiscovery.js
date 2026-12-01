@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   MSG,
+  SITE_NAMES,
   buildSeenBloom,
   isValidItemId,
   randomId,
@@ -148,7 +149,7 @@ export function useDiscovery(deps) {
     query,
     autoPlay = false,
     insertAfterId = '',
-    platform = 'x',
+    platform,
   } = {}) {
     const { setStatus, agentConnectedRef, currentItemRef, sendEvent, platformRef } = depsRef.current;
     if (!canRequestDiscovery()) return;
@@ -171,14 +172,7 @@ export function useDiscovery(deps) {
     searchPendingRef.current = true;
     setSearchBusy(true);
     const current = currentItemRef.current;
-    const rawPlatform = platform === 'youtube' || platform === 'mixed'
-      ? platform
-      : platformRef?.current;
-    const source = rawPlatform === 'youtube'
-      ? 'youtube'
-      : rawPlatform === 'mixed'
-        ? 'mixed'
-        : 'x';
+    const source = platform || platformRef?.current || 'x';
     const anchorId = isValidItemId(String(insertAfterId || ''))
       ? String(insertAfterId)
       : current?.id || '';
@@ -201,11 +195,8 @@ export function useDiscovery(deps) {
       setRequestFeedback({ message: outcome.message, retry: true });
       return;
     }
-    setStatus(source === 'youtube'
-      ? `正在通过电脑端在 YouTube 搜索“${text}”`
-      : source === 'mixed'
-        ? `正在通过电脑端在 X 与 YouTube 混合搜索“${text}”`
-        : `正在通过电脑端在 x.com 搜索“${text}”`);
+    const siteLabel = source === 'mixed' ? '已启用的站点' : SITE_NAMES[source];
+    setStatus('正在通过电脑端搜索' + siteLabel + '上的“' + text + '”');
     clearTimeout(searchTimeoutRef.current);
     searchTimeoutRef.current = setTimeout(() => {
       if (searchRequestIdRef.current !== requestId) return;

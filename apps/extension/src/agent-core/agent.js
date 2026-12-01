@@ -23,6 +23,8 @@ import { createFollowFeed } from './follow-feed.js';
 import { applyRecommendationSettings, createSettingsStore } from './settings.js';
 import { resolveTweet } from './syndication.js';
 import { createMemoryStorage } from './storage.js';
+import { sitePage } from './site-discovery.js';
+import { SITE_NAMES, siteSettings, sitePlayer, cleanFeedItem } from '../shared.js';
 import { youTubeProviderEnabled, resolveYouTubeItem, youTubeSearchVideos, youTubeFetchRelated } from './youtube.js';
 
 const CONFIG_KEY = 'wtAgent';
@@ -232,12 +234,17 @@ export class RoomAgent {
       if (!this.youTubeEnabled) throw new Error('当前运行时不支持 YouTube 搜索');
       return null;
     }
-    return this.requireProvider();
+    return platform === 'x' ? this.requireProvider() : null;
   }
 
   // One page of search results for the given platform, in the {items, cursor}
   // shape discover() expects.
-  async searchPage(platform, { query, cursor, filters, settings }) {
+  async searchPage(platform, { query, cursor, filters, settings, browse = false }) {
+    settings = siteSettings(settings, platform);
+    if (!settings.enabled) throw new Error(SITE_NAMES[platform] + ' 已在电脑端关闭');
+    if (platform !== 'x' && platform !== 'youtube') {
+      return sitePage(platform, { query, cursor, settings, browse, fetchImpl: this.fetch, env: globalThis.process?.env });
+    }
     if (platform === 'youtube') {
       return youTubeSearchVideos({
         query,
@@ -253,6 +260,8 @@ export class RoomAgent {
 
   // One page of related videos. platform comes from the seed id's prefix.
   async relatedPage(platform, { seedId, seedHandle, cursor, filters, settings }) {
+    if (!siteSettings(settings, platform).enabled) throw new Error(SITE_NAMES[platform] + ' 已在电脑端关闭');
+    if (platform !== 'x' && platform !== 'youtube') return this.searchPage(platform, { query: seedHandle || '', cursor, filters, settings, browse: true });
     if (platform === 'youtube') {
       return youTubeFetchRelated({
         rawId: parseItemId(seedId)?.rawId || '',
@@ -278,10 +287,20 @@ export class RoomAgent {
   // Publish the account's tunables to every member of this room. The payload is
   // identical to the computer's local copy, so the console's card and in-room
   // behavior can never disagree.
+  availableSites(settings) {
+    const env = globalThis.process?.env || {};
+    return Object.keys(SITE_NAMES).filter(site => siteSettings(settings, site).enabled && (
+      (site === 'x' && this.xProvider) || (site === 'youtube' && this.youTubeEnabled) || site === 'peertube'
+      || settings.sites?.[site]?.catalog?.length || (site === 'vimeo' && env.WT_VIMEO_ACCESS_TOKEN)
+      || (site === 'twitch' && env.WT_TWITCH_CLIENT_ID && env.WT_TWITCH_APP_TOKEN)
+    ));
+  }
+
   async sendSettings(settings = null) {
     if (!this.ws || this.ws.readyState !== OPEN || !this.cipher) return;
-    const value = toClientAgentSettings(settings || await this.settings.load());
-    await this.reply({ type: 'agent:settings', settings: value, at: this.now() });
+    const saved = settings || await this.settings.load();
+    const value = toClientAgentSettings(saved);
+    await this.reply({ type: 'agent:settings', settings: value, availableSites: this.availableSites(saved), at: this.now() });
   }
 
   async onSettingsChanged(settings) {
@@ -530,6 +549,12 @@ export class RoomAgent {
       return;
     }
     const parsed = parseItemId(tweetId);
+    const settings = siteSettings(await this.settings.load(), parsed.platform);
+    if (!settings.enabled) { await this.replyError(requestId, SITE_NAMES[parsed.platform] + ' 已在电脑端关闭'); return; }
+    if (sitePlayer(parsed)) {
+      await this.reply({ type: 'item', requestId, item: cleanFeedItem(parsed), mode: event.mode === 'append' ? 'append' : 'play' });
+      return;
+    }
     if (parsed.platform === 'youtube') {
       await this.handleFetchYouTube(event, requestId, parsed.rawId);
       return;
@@ -624,8 +649,6 @@ export class RoomAgent {
       await this.replyError(requestId, '电脑端设置已关闭相似推荐');
       return;
     }
-    this.requireDiscovery(platform);
-
     const seedHandle = String(event.seedHandle || '')
       .replace(/[^A-Za-z0-9_]/g, '')
       .slice(0, 30);
@@ -640,7 +663,7 @@ export class RoomAgent {
       const filters = contentFilters(settings);
       const result = await this.discoverForRoom(event, `feed:${seedId}`,
         cursor => this.relatedPage(platform, { seedId, seedHandle, cursor, filters, settings }), seedId, {
-          convert: platform === 'youtube'
+          convert: platform !== 'x'
             ? raw => raw
             : raw => toFeedItem(raw, filters),
           discovery: discoveryOptions(settings),
@@ -695,16 +718,7 @@ export class RoomAgent {
       return;
     }
     // Cross-platform: the page's source switcher picks 'x', 'youtube', or 'mixed'.
-    const platform = event.platform === 'youtube'
-      ? 'youtube'
-      : event.platform === 'mixed'
-        ? 'mixed'
-        : 'x';
-    if (platform !== 'mixed') {
-      this.requireDiscovery(platform);
-    } else {
-      this.requireDiscovery('x');
-    }
+    const platform = Object.hasOwn(SITE_NAMES, event.platform) || event.platform === 'mixed' ? event.platform : 'x';
 
     const insertAfterId = isValidItemId(String(event.insertAfterId || ''))
       ? String(event.insertAfterId)
@@ -717,44 +731,26 @@ export class RoomAgent {
       let items;
       let rawCount = 0;
       let cursor = '';
-      if (platform === 'mixed') {
-        const [xRes, ytRes] = await Promise.allSettled([
-          this.discoverForRoom(event, `search:${query.toLowerCase()}`,
-            c => this.searchPage('x', { query, cursor: c, filters, settings }),
-            '', { convert: raw => toFeedItem(raw, filters), discovery: discoveryOptions(settings) }),
-          this.discoverForRoom(event, `search:yt:${query.toLowerCase()}`,
-            c => this.searchPage('youtube', { query, cursor: c, filters, settings }),
-            '', { convert: raw => raw, discovery: discoveryOptions(settings) }),
-        ]);
-        if (xRes.status !== 'fulfilled' && ytRes.status !== 'fulfilled') {
-          throw xRes.reason || ytRes.reason;
+      const sources = platform === 'mixed'
+        ? this.availableSites(settings)
+        : [platform];
+      const settled = await Promise.allSettled(sources.map(name => this.discoverForRoom(event,
+        'search:' + name + ':' + query.toLowerCase(),
+        c => this.searchPage(name, { query, cursor: c, filters, settings }), '',
+        { convert: name === 'x' ? raw => toFeedItem(raw, filters) : raw => raw, discovery: discoveryOptions(settings) })));
+      const pages = settled.filter(result => result.status === 'fulfilled').map(result => result.value);
+      if (!pages.length) throw settled[0]?.reason || new Error('电脑端没有启用任何站点');
+      items = [];
+      const pageLength = Math.max(...pages.map(page => page.items.length));
+      const limit = discoveryOptions(settings).limit;
+      for (let index = 0; index < pageLength && items.length < limit; index++) {
+        for (const page of pages) {
+          if (page.items[index]) items.push(page.items[index]);
+          if (items.length === limit) break;
         }
-        const xItems = xRes.status === 'fulfilled' ? xRes.value.items : [];
-        const ytItems = ytRes.status === 'fulfilled' ? ytRes.value.items : [];
-        rawCount = (xRes.status === 'fulfilled' ? xRes.value.rawCount : 0)
-          + (ytRes.status === 'fulfilled' ? ytRes.value.rawCount : 0);
-        const interleaved = [];
-        const maxLen = Math.max(xItems.length, ytItems.length);
-        for (let i = 0; i < maxLen; i += 1) {
-          if (i < xItems.length) interleaved.push(xItems[i]);
-          if (i < ytItems.length) interleaved.push(ytItems[i]);
-        }
-        items = interleaved.slice(0, Math.max(xItems.length, ytItems.length));
-      } else {
-        const result = await this.discoverForRoom(event, `search:${query.toLowerCase()}`,
-          c => this.searchPage(platform, { query, cursor: c, filters, settings }),
-          '', {
-            // YouTube results arrive pre-converted to the shared shape; X still
-            // goes through the tweet-shaped toFeedItem.
-            convert: platform === 'youtube'
-              ? raw => raw
-              : raw => toFeedItem(raw, filters),
-            discovery: discoveryOptions(settings),
-          });
-        items = result.items;
-        rawCount = result.rawCount;
-        cursor = result.cursor || '';
       }
+      rawCount = pages.reduce((sum, page) => sum + page.rawCount, 0);
+      cursor = pages.length === 1 ? pages[0].cursor : '';
 
       await this.reply({
         type: 'search:items',
@@ -902,9 +898,7 @@ export class RoomAgent {
     // A source carries its platform explicitly ('interest'/'explore') or
     // infers it from the seed id ('related': yt:… seeds recommend YouTube).
     const parsedSeed = parseItemId(String(source.seedId || ''));
-    const platform = source.platform === 'youtube' || parsedSeed?.platform === 'youtube'
-      ? 'youtube'
-      : 'x';
+    const platform = parsedSeed?.platform || source.platform || 'x';
     const queries = kind === 'related'
       ? ['']
       : (Array.isArray(source.queries) ? source.queries : [])
@@ -936,12 +930,12 @@ export class RoomAgent {
           filters,
           settings: context.settings,
         })
-        : cursor => this.searchPage(platform, { query, cursor, filters, settings: context.settings });
+        : cursor => this.searchPage(platform, { query, cursor, filters, settings: context.settings, browse: true });
       let result;
       try {
         result = await discover({
           fetchPage,
-          convert: platform === 'youtube'
+          convert: platform !== 'x'
             ? raw => raw
             : raw => toFeedItem(raw, filters),
           excludeIds: context.excludeIds,
@@ -995,7 +989,8 @@ export class RoomAgent {
         : event.origin === 'quick' ? 'quick' : 'manual';
     // The account's saved batch sizes are authoritative. A request may ask for
     // less (an old page sends its own constant) but never for more.
-    const settings = await this.settings.load();
+    const baseSettings = await this.settings.load();
+    const settings = siteSettings(baseSettings, event.platform);
     const cap = origin === 'auto'
       ? settings.autoLimit
       : origin === 'initial'
@@ -1028,8 +1023,11 @@ export class RoomAgent {
       .slice(0, RECOMMEND_MAX_SOURCES);
     // The page sends the plan and its weights; the computer-side settings decide
     // which source kinds are allowed and which topics an explore source uses.
-    const sources = applyRecommendationSettings(requestedSources, settings, shuffleSeed)
-      .slice(0, RECOMMEND_MAX_SOURCES);
+    const allowed = requestedSources.filter(source => siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x').enabled);
+    const sources = allowed.flatMap(source => {
+      const profile = siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x');
+      return applyRecommendationSettings([source], profile, shuffleSeed, allowed);
+    }).slice(0, RECOMMEND_MAX_SOURCES);
     const pools = [];
     const failures = [];
     if (!sources.length && requestedSources.length) {
@@ -1097,6 +1095,7 @@ export class RoomAgent {
 
     await this.reply({
       type: 'recommend:items',
+      platform: Object.hasOwn(SITE_NAMES, event.platform) ? event.platform : 'mixed',
       requestId,
       batchId,
       requester,

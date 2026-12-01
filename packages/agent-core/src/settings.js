@@ -50,7 +50,7 @@ export function chooseExploreTopics({
   ).slice(0, wanted);
 }
 
-export function applyRecommendationSettings(sources, settings, seed) {
+export function applyRecommendationSettings(sources, settings, seed, allSources = sources) {
   const relatedEnabled = settings?.relatedEnabled !== false;
   const exploreEnabled = settings?.exploreEnabled !== false;
   const topics = effectiveExploreTopics(settings);
@@ -58,8 +58,8 @@ export function applyRecommendationSettings(sources, settings, seed) {
     .filter(source => source && typeof source === 'object')
     .filter(source => source.kind !== 'related' || relatedEnabled)
     .filter(source => source.kind !== 'explore' || exploreEnabled);
-  const interestTopics = base
-    .filter(source => source.kind === 'interest')
+  const interestTopics = (Array.isArray(allSources) ? allSources : [])
+    .filter(source => source?.kind === 'interest')
     .flatMap(source => (Array.isArray(source.queries) ? source.queries : []));
   return base.flatMap(source => {
     if (source.kind !== 'explore') return [source];

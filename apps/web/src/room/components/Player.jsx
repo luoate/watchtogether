@@ -1,3 +1,4 @@
+import { itemExternalUrl, SITE_NAMES } from '@wt/shared';
 // Player — the video stage: video element, overlays, and transport bar.
 // Owns the playback-position subscription so timeupdate never re-renders the
 // rest of the room. Handlers come in through the stable `api` ref, so memo()
@@ -18,7 +19,7 @@ function Player({
   positionStore, api,
   // Item
   currentItem, variant, isSoloRoom, localPlaybackEnabled, generation, preloadAuto,
-  isYouTube, onHostRef,
+  isEmbedded, onHostRef,
   // Stage rail
   stageMode, stageFill, stageImmersive, stageTrackRef, stagePrevItem, stageNextItem,
   // Playback state
@@ -87,7 +88,7 @@ function Player({
   // div replaces the <video> element and videoRef.current points at the shim,
   // which exposes the same property surface to the sync loop.
   const media = localPlaybackEnabled ? (
-    isYouTube ? (
+    isEmbedded ? (
       <div
         key={generation}
         className={`yt-frame-host${(autoplayBlocked || mediaError) ? ' allow-native' : ''}`}
@@ -237,7 +238,7 @@ function Player({
         className="video-frame"
         style={{ '--aspect': videoAspect || 16 / 9 }}
         onPointerDown={stageMode ? (event) => api.current.stagePointerDown(event) : undefined}
-        onClick={isYouTube ? undefined : (event) => api.current.onVideoClick(event)}
+        onClick={isEmbedded ? undefined : (event) => api.current.onVideoClick(event)}
       >
         {stageMode ? (
           <StageTrack
@@ -303,7 +304,7 @@ function Player({
             <span className="media-error-icon"><Icon name="alert" size={22} /></span>
             <strong>视频无法播放</strong>
             <p>{mediaError}</p>
-            {!isYouTube ? (
+            {!isEmbedded ? (
               <p className="media-error-hint">
                 电脑能播、手机黑屏时，通常是手机网络无法访问 X 的 CDN
                 （video.twimg.com）。本应用只转发加密链接，不代理视频。
@@ -313,9 +314,9 @@ function Player({
               <button type="button" className="btn primary" onClick={() => api.current.retryVideo()}>
                 重试
               </button>
-              {isYouTube ? (
-                <a href={`https://www.youtube.com/watch?v=${String(currentItem?.id || '').slice(3)}`} target="_blank" rel="noreferrer">
-                  在 YouTube 打开
+              {isEmbedded ? (
+                <a href={itemExternalUrl(currentItem)} target="_blank" rel="noreferrer">
+                  在 {SITE_NAMES[currentItem?.platform] || '原站'} 打开
                   <Icon name="external" size={14} />
                 </a>
               ) : variant?.url ? (
@@ -463,7 +464,7 @@ function Player({
               type="button"
               className={`icon-button follow-author-icon${followAuthorActive ? ' active' : ''}`}
               onClick={() => api.current.toggleFollowAuthor(currentItem)}
-              disabled={!currentItem?.handle}
+              disabled={!currentItem?.handle || (currentItem.platform && !['x','youtube'].includes(currentItem.platform))}
               title={followAuthorActive ? `取消关注 @${currentItem?.handle || ''}` : `关注 @${currentItem?.handle || ''}，在“关注”里看新视频`}
               aria-label={followAuthorActive ? '取消关注这个作者' : '关注这个作者'}
               aria-pressed={followAuthorActive}
@@ -507,6 +508,7 @@ function Player({
               </button>
               <input
                 type="range"
+                hidden={currentItem?.platform === 'tiktok'}
                 className="volume-slider"
                 min="0"
                 max="1"
@@ -540,7 +542,7 @@ function Player({
                     onClick={() => { api.current.setMoreOpen(false); api.current.queuePrev(); }}>上一条</button>}
                   {stageMode && <button type="button" className="menu-item feed-fullscreen" role="menuitem"
                     onClick={() => { api.current.setMoreOpen(false); api.current.toggleFullscreen(); }}>全屏播放</button>}
-                  {!isYouTube && currentItem?.variants?.length > 1 && localPlaybackEnabled ? <div className="menu-group">
+                  {!isEmbedded && currentItem?.variants?.length > 1 && localPlaybackEnabled ? <div className="menu-group">
                     <span className="menu-label">画质</span>
                     <button
                       type="button"
@@ -563,7 +565,7 @@ function Player({
                       {qualityPref === 'data' ? <Icon name="check" size={15} /> : null}
                     </button>
                   </div> : null}
-                  {isSoloRoom ? (
+                  {isSoloRoom && !['twitch', 'tiktok'].includes(currentItem?.platform) ? (
                     <div className="menu-group">
                       <span className="menu-label">倍速</span>
                       {[0.75, 1, 1.25, 1.5, 2].map((rate) => (

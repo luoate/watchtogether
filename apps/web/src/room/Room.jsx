@@ -22,6 +22,8 @@ import { createValueStore } from './position-store.js';
 import { createEnvelopeLog } from './envelope-log.js';
 import { useEvent } from './useEvent.js';
 import { dispatchRoomEvent } from './handlers.js';
+import { sitePlayer } from '@wt/shared';
+import { createSiteShim } from './site-player.js';
 import { createYouTubeShim, isYouTubeItem } from './media-shim.js';
 import { RoomDialog } from '../RoomDialog.jsx';
 import Player from './components/Player.jsx';
@@ -107,7 +109,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const replayingRef = useRef(false);
   // Playback source for discovery + bare-id parsing. Kept in a ref too so
   // non-reactive consumers (useQueueActions closures) read the live value.
-  const { platform, setPlatform: selectPlatform, isYouTube: platformIsYouTube } = useRoomPlatform();
+  const { platform, setPlatform: selectPlatform } = useRoomPlatform();
   const platformRef = useRef(platform);
   platformRef.current = platform;
   const moreMenuRef = useRef(null);
@@ -335,7 +337,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     setDuration(0);
     setBuffering(false);
     bufferingRef.current = false;
-    setLoading(true);
+    setLoading(item.playback !== "site-native");
     setVideoAspect(item.aspect || 16 / 9);
     setAutoplayBlocked(false);
     setSoundPrompt(false);
@@ -345,7 +347,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
       itemId: item.id,
       generation: options.generation || roomSyncRef.current.generation,
       positionMs: initialPositionMs,
-      paused: Boolean(options.paused),
+      paused: item.playback === "site-native" || Boolean(options.paused),
       anchorServerMs: Number(options.anchorServerMs) || serverNow(),
       rate: 1,
       updatedBy: options.updatedBy || clientIdRef.current,
@@ -464,8 +466,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     defaultPlatform: platformRef.current,
   });
 
-  const [ytHost, setYtHost] = useState(null);
-  const ytShimRef = useRef(null);
+  const [embedHost, setEmbedHost] = useState(null);
+  const embedShimRef = useRef(null);
 
   const handleMediaEnded = useEvent((video) => {
     if (!video || video !== videoRef.current || !localPlaybackEnabledRef.current || seekingRef.current) return;
@@ -489,31 +491,32 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const bindVideoElement = useCallback((el) => {
     videoElementRef.current = el;
     if (el) {
-      if (!ytShimRef.current) videoRef.current = el;
-    } else if (videoRef.current !== ytShimRef.current) {
+      if (!embedShimRef.current) videoRef.current = el;
+    } else if (videoRef.current !== embedShimRef.current) {
       videoRef.current = null;
     }
   }, []);
 
-  // Swap videoRef.current between the real <video> element (X) and the
-  // YouTube shim (yt:*). Every consumer of the ref — sync loop, seek, status
-  // publishing — reads the same property surface, so nothing else changes.
-  const ytActive = isYouTubeItem(currentItem);
-  const ytItemId = ytActive ? String(currentItem?.id || '') : '';
+  // Controlled embeds use the same playback ref as the native video element.
+  const embeddedSite = sitePlayer(currentItem, location.hostname);
+  const nativeSite = embeddedSite && !embeddedSite.interactive;
+  const controlledEmbed = Boolean(isYouTubeItem(currentItem) || embeddedSite?.interactive);
+  const embedItemId = controlledEmbed ? String(currentItem?.id || '') : '';
   useEffect(() => {
-    if (!ytHost || !ytItemId || !localPlaybackEnabled) return undefined;
-    const shim = createYouTubeShim({
+    if (!embedHost || !embedItemId || !localPlaybackEnabled) return undefined;
+    const createShim = embeddedSite ? createSiteShim : createYouTubeShim;
+    const shim = createShim({
       host: 'https://www.youtube-nocookie.com',
-      itemId: ytItemId,
-      hostEl: ytHost,
+      itemId: embedItemId,
+      hostEl: embedHost,
       onAutoplayBlocked: () => {
-        if (ytShimRef.current === shim && playbackRef.current?.paused === false) {
+        if (embedShimRef.current === shim && playbackRef.current?.paused === false) {
           setAutoplayBlocked(true);
           setSoundPrompt(false);
         }
       },
       onReady: () => {
-        if (ytShimRef.current !== shim) return;
+        if (embedShimRef.current !== shim) return;
         setMediaError('');
         setLoading(false);
         bufferingRef.current = false;
@@ -521,7 +524,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         playerApiRef.current.onLoadedMetadata({ currentTarget: shim });
       },
       onStateChange: (flags) => {
-        if (ytShimRef.current !== shim) return;
+        if (embedShimRef.current !== shim) return;
         if (flags.playing) {
           setAutoplayBlocked(false);
           startGraceUntilRef.current = Math.max(startGraceUntilRef.current, serverNow() + START_GRACE_MS);
@@ -542,10 +545,11 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         }
       },
       onError: (code) => {
-        if (ytShimRef.current !== shim) return;
+        if (embedShimRef.current !== shim) return;
         setLoading(false);
         bufferingRef.current = false;
         setBuffering(false);
+        if (embeddedSite) { setMediaError(String(code)); return; }
         const reasons = {
           2: '视频 ID 无效',
           5: 'HTML5 播放器异常，可重试一次',
@@ -560,10 +564,11 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
         setMediaError(msg);
       },
     });
-    ytShimRef.current = shim;
+    embedShimRef.current = shim;
     videoRef.current = shim;
     const onTimeUpdate = () => {
       if (videoRef.current !== shim || seekingRef.current) return;
+      if (Number.isFinite(shim.duration) && shim.duration > 0) setDuration(shim.duration);
       playerApiRef.current.notePlaybackProgress(shim);
       setPositionMs(Math.round(shim.currentTime * 1000));
     };
@@ -571,12 +576,12 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
     shim.addEventListener('ended', () => handleMediaEnded(shim));
     shim.mount();
     return () => {
-      ytShimRef.current = null;
+      embedShimRef.current = null;
       if (videoRef.current === shim) videoRef.current = videoElementRef.current;
       shim.destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ytHost, ytItemId, localPlaybackEnabled, handleMediaEnded]);
+  }, [embedHost, embedItemId, localPlaybackEnabled, handleMediaEnded]);
 
   const seekOriginRef = useRef(null);
   function beginSeek() {
@@ -877,8 +882,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   const variant = currentItem?.variants?.[variantIndex] || null;
   // X items must match the variant URL exactly; the shim matches by its own
   // currentSrc marker so mediaReady() can distinguish them.
-  expectedSourceRef.current = ytActive
-    ? `youtube:${currentItem?.id || ''}`
+  expectedSourceRef.current = controlledEmbed
+    ? (embeddedSite ? 'embed:' : 'youtube:') + currentItem.id
     : variant?.url ? new URL(variant.url, location.href).href : '';
   const favoriteActive = Boolean(currentItem && favoriteIds.has(currentItem.id));
   const playbackState = localPlaybackState({
@@ -1060,7 +1065,15 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
           {currentItem ? (
             <>
-              <Player
+              {nativeSite ? <section className="native-site-player" aria-label={embeddedSite.label}>
+                {localPlaybackEnabled && <iframe key={currentItem.id} src={embeddedSite.embed} title={embeddedSite.label + ' 播放器'} allow="autoplay; fullscreen; picture-in-picture" allowFullScreen />}
+                <div className="native-site-actions">
+                  <span>{localPlaybackEnabled ? '房间同步选片，播放进度由每个人单独控制。' : '本机播放已关闭'}</span>
+                  <a href={embeddedSite.url} target="_blank" rel="noreferrer">在{embeddedSite.label}打开</a>
+                  <button type="button" onClick={() => queuePrev()} disabled={queueCursor < 1}>上一条</button>
+                  <button type="button" onClick={() => queueNext()} disabled={!nextItem}>下一条</button>
+                </div>
+              </section> : <Player
                 videoRef={videoRef}
                 onVideoRef={bindVideoElement}
                 playerRef={playerRef}
@@ -1084,8 +1097,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 stageNextItem={stageQueueNext}
                 isSoloRoom={isSoloRoom}
                 localPlaybackEnabled={localPlaybackEnabled}
-                isYouTube={ytActive}
-                onHostRef={setYtHost}
+                isEmbedded={controlledEmbed}
+                onHostRef={setEmbedHost}
                 generation={roomSyncRef.current.generation}
                 preloadAuto={isSoloRoom || waitRef.current?.generation === roomSyncRef.current.generation}
                 playbackPaused={playback?.paused !== false}
@@ -1122,7 +1135,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 syncLabel={syncStatus.label}
                 syncTone={syncStatus.tone}
                 syncTitle={`${syncStatus.detail}：${localPlaybackLabel(playbackState)}${peerWatch.detail ? `；同伴${peerWatch.detail}` : ''}`}
-              />
+              />}
 
               <div className="stage-dock">
                 {stageQueueBar ? null : queuePanelNode}
@@ -1193,7 +1206,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
               <span className="empty-icon"><Icon name="film" size={22} /></span>
               <p className="empty-lead">
                 {role === 'host'
-                  ? '还没有视频，粘贴一条 X 链接就能开始。'
+                  ? '还没有视频，粘贴一条视频链接就能开始。'
                   : agentConnected
                     ? '找一条视频，开始观看。'
                     : '解析端离线，暂时不能载入新视频；队列里的视频仍可播放。'}

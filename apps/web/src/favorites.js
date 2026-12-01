@@ -4,6 +4,8 @@
 // item, so a favorite can be replayed or pushed into a room queue without
 // contacting x.com again.
 
+import { cleanFeedItem, parseItemId } from '@wt/shared';
+
 const STORAGE_PREFIX = 'wt:favorites:v1:';
 export const FAVORITES_LIMIT = 300;
 // One encrypted room message is capped at 64 KiB. Leave room for the event
@@ -20,7 +22,9 @@ function storageKey(userId) {
 function cleanItem(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = String(raw.id || '');
-  if (!/^\d{5,25}$/.test(id)) return null;
+  const parsed = parseItemId(id);
+  if (!parsed) return null;
+  if (parsed.platform !== 'x') return cleanFeedItem({ ...raw, platform: parsed.platform });
 
   const seen = new Set();
   const variants = (Array.isArray(raw.variants) ? raw.variants : [])

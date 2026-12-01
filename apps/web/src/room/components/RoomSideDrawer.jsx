@@ -199,6 +199,7 @@ export default function RoomSideDrawer({
         />
 
         <ParsePanel
+          sites={recommendation.settings.sites}
           visible={role === 'host' && sideTab === 'parse'}
           role={role}
           agentConnected={agentConnected}

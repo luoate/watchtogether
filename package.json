@@ -13,6 +13,7 @@
     "dev:web": "npm --workspace @wt/web run dev",
     "build": "node scripts/build-sites.js",
     "build:web": "npm --workspace @wt/web run build",
+    "media-sites:check": "node scripts/media-sites-check.js",
     "sites:check": "node --experimental-sqlite scripts/sites-check.js",
     "signals:check": "node --experimental-sqlite scripts/signals-check.js",
     "polling:check": "node scripts/polling-lifecycle-check.js",

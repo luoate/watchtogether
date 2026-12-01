@@ -123,7 +123,7 @@ export function mediaReady(video, expectedSource, blocked, targetSeconds = 0) {
   if (!video || !expectedSource || blocked) return false;
   // The YouTube shim has no real src/readyState/buffered semantics; treat a
   // mounted iframe as ready once it is advancing near the room position.
-  if (video.isYouTubeShim) {
+  if (video.isYouTubeShim || video.isEmbeddedShim) {
     if (video.currentSrc !== expectedSource || video.error || video.readyState < 3) return false;
     return Math.abs(video.currentTime - targetSeconds) <= 1.5;
   }

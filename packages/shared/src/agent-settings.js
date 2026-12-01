@@ -2,6 +2,9 @@
 // Worker's D1 row is the source of truth and every paired computer endpoint
 // reads the same normalized shape. The extension keeps a local cache only so
 // room agents can read it without an extra request per recommendation.
+import { SITE_NAMES, PEER_INSTANCES, parseSiteLink } from './sites.js';
+
+export const COMPUTER_SETTINGS_MAX_BYTES = 256 * 1024;
 export const MAX_EXPLORE_TOPICS = 30;
 export const MAX_TOPIC_LENGTH = 40;
 
@@ -123,13 +126,60 @@ export function normalizeAgentSettings(value) {
     next.mixedRelatedWeight = 30;
     next.mixedExploreWeight = 30;
   }
+  next.sites = {};
+  for (const site of Object.keys(SITE_NAMES)) {
+    const input = raw.sites?.[site];
+    if (!input || typeof input !== 'object') continue;
+    const profile = {};
+    if (input.enabled === false) profile.enabled = false;
+    for (const key of ['manualLimit', 'autoLimit']) {
+      if (input[key] != null && input[key] !== '') profile[key] = normalizeField(FIELD_BY_PATH.get(key), input[key]);
+    }
+    const topics = parseAgentTopics(input.exploreTopics);
+    if (topics.length) profile.exploreTopics = topics;
+    if (site === 'peertube' && PEER_INSTANCES.includes(input.instance)) profile.instance = input.instance;
+    if (Array.isArray(input.catalog)) {
+      const seen = new Set();
+      const catalog = [];
+      for (const line of input.catalog) {
+        const entry = String(line).trim().slice(0, 400);
+        const target = parseSiteLink(entry.split(/\s+/)[0]);
+        if (target?.platform !== site || seen.has(target.id)) continue;
+        seen.add(target.id);
+        catalog.push(entry);
+        if (catalog.length >= 100) break;
+      }
+      if (catalog.length) profile.catalog = catalog;
+    }
+    if (Object.keys(profile).length) next.sites[site] = profile;
+  }
   return next;
+}
+
+export function validateSiteCatalogs(sites) {
+  for (const [site, label] of Object.entries(SITE_NAMES)) {
+    const catalog = sites?.[site]?.catalog;
+    if (!Array.isArray(catalog)) continue;
+    if (catalog.length > 100) throw new Error(label + '片单最多可保存 100 条视频');
+    for (const [index, line] of catalog.entries()) {
+      const value = String(line).trim();
+      if (value.length > 400 || parseSiteLink(value.split(/\s+/)[0])?.platform !== site) {
+        throw new Error(label + '片单第 ' + (index + 1) + ' 行需要本站完整视频链接，整行最多 400 字符');
+      }
+    }
+  }
+}
+
+export function siteSettings(settings, platform) {
+  return { ...settings, enabled: true, ...settings.sites?.[platform] };
 }
 
 // Everything in this shape is safe to broadcast to every room member: it holds
 // no credentials, tokens, paths or account identifiers.
 export function toClientAgentSettings(value) {
-  return normalizeAgentSettings(value);
+  const settings = normalizeAgentSettings(value);
+  for (const profile of Object.values(settings.sites)) delete profile.catalog;
+  return settings;
 }
 
 // Restore every tunable to its default. The user's explore topics survive
@@ -138,6 +188,12 @@ export function toClientAgentSettings(value) {
 export function resetAgentSettings(value, { keepTopics = true } = {}) {
   const raw = value && typeof value === 'object' ? value : {};
   const next = normalizeAgentSettings({});
+  for (const [site, profile] of Object.entries(normalizeAgentSettings(raw).sites)) {
+    const kept = {};
+    if (profile.catalog) kept.catalog = profile.catalog;
+    if (keepTopics && profile.exploreTopics) kept.exploreTopics = profile.exploreTopics;
+    if (Object.keys(kept).length) next.sites[site] = kept;
+  }
   if (keepTopics) next.exploreTopics = parseAgentTopics(raw.exploreTopics);
   return next;
 }

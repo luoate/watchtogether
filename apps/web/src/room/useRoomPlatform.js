@@ -1,11 +1,10 @@
-// Room-wide playback-source preference ('x' | 'youtube' | 'mixed'). It only
-// decides where discovery (search, topics, "随便看看", recommendations) and
-// bare-id parsing look next; the queue itself stays mixed-platform. Persisted
-// per browser like the other wt:* preferences.
+// Discovery follows this browser's preferred source. Queues can contain any supported site.
 import { useCallback, useMemo, useState } from 'react';
 
+import { SITE_NAMES } from '@wt/shared';
+
 const STORAGE_KEY = 'wt:platform';
-const PLATFORMS = new Set(['x', 'youtube', 'mixed']);
+const PLATFORMS = new Set([...Object.keys(SITE_NAMES), 'mixed']);
 
 function readStoredPlatform() {
   try {

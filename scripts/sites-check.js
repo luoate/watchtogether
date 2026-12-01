@@ -199,7 +199,7 @@ try {
     'SELECT computer_settings AS settings FROM users WHERE id = ?').get('u-computer').settings),
   savedSettings.data.settings);
   assert.equal((await request('/api/computer/settings',
-    { exploreTopics: 'x'.repeat(20_000) }, computer.token, 'PUT')).status, 413);
+    { exploreTopics: 'x'.repeat(256 * 1024 + 1) }, computer.token, 'PUT')).status, 413);
   console.log('[ok] D1 computer settings: computer-only access, normalization, bounded body and account-wide persistence');
 
   const keyA = generateRoomKey();

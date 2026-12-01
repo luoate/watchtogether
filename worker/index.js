@@ -3,6 +3,7 @@ import { ROOM_CAPACITY, ROOM_ID_ALPHABET, ENVELOPE_LOG_LIMIT, MAX_ENVELOPE_BYTES
 } from '../packages/shared/src/protocol.js';
 import { LIBRARY_BODY_MAX_BYTES, cleanLibraryPayload, isLibraryKind } from '../packages/shared/src/library.js';
 import {
+  COMPUTER_SETTINGS_MAX_BYTES,
   normalizeAgentSettings,
   parseStoredAgentSettings,
   serializeAgentSettings,
@@ -359,7 +360,7 @@ export async function api(request, env, ctx) {
       if (request.method === 'GET') {
         return json({ settings: settingsFor(user) });
       }
-      const settings = normalizeAgentSettings(await body(request, 16 * 1024));
+      const settings = normalizeAgentSettings(await body(request, COMPUTER_SETTINGS_MAX_BYTES));
       await run(db, 'UPDATE users SET computer_settings = ? WHERE id = ?',
         serializeAgentSettings(settings), user.id);
       return json({ settings });

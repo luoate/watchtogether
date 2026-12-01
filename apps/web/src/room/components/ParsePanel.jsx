@@ -10,6 +10,7 @@ export default function ParsePanel({
   onChangeHostPlayback,
   platform,
   onPlatformChange,
+  sites,
   user,
   ownerToken,
   computerDelivery,
@@ -56,18 +57,16 @@ export default function ParsePanel({
         </p>
       ) : null}
 
-      <PlatformSwitcher platform={platform} onChange={onPlatformChange} />
+      <PlatformSwitcher platform={platform} sites={sites} onChange={onPlatformChange} />
 
       <form className="form-stack" onSubmit={onResolve}>
         <label className="field">
-          <span>视频链接（X 或 YouTube）</span>
+          <span>视频链接</span>
           <input
             className="input"
             value={tweetId}
             onChange={(event) => onTweetId(event.target.value)}
-            placeholder={platform === 'youtube'
-              ? 'youtube.com/watch?v=… 或 youtu.be/…（11 位视频 ID 也可）'
-              : 'x.com/xxx/status/111…（纯推文 ID 也可）'}
+            placeholder="粘贴视频的完整播放页链接"
             autoComplete="off"
             spellCheck={false}
           />

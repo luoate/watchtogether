@@ -4,6 +4,8 @@
 // browsing trail, not account data — so it never joins the encrypted library.
 // Newest first, capped hard at 100 records.
 
+import { cleanFeedItem, parseItemId } from '@wt/shared';
+
 const STORAGE_PREFIX = 'wt:seen-history:v1:';
 export const SEEN_HISTORY_LIMIT = 100;
 
@@ -14,7 +16,13 @@ function storageKey(userId) {
 function cleanEntry(raw, seenAt = 0) {
   if (!raw || typeof raw !== 'object') return null;
   const id = String(raw.id || '');
-  if (!/^\d{5,25}$/.test(id)) return null;
+  const parsed = parseItemId(id);
+  if (!parsed) return null;
+  if (parsed.platform !== 'x') {
+    const item = cleanFeedItem({ ...raw, platform: parsed.platform });
+    const at = seenAt || Number(raw.seenAt);
+    return item && { ...item, seenAt: Number.isFinite(at) && at > 0 ? at : Date.now() };
+  }
 
   const seen = new Set();
   const variants = (Array.isArray(raw.variants) ? raw.variants : [])

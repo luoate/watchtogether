@@ -5557,3 +5557,9 @@ html[data-theme="light"] .stage-ambient {
   .stage-shell .stage-dock .now-head strong { color: #fff; text-shadow: 0 1px 4px #000, 0 2px 10px #000; }
   .stage-shell .transport-row { justify-content: center; }
 }
+
+.native-site-player { width: 100%; display: grid; align-content: center; background: #101114; color: #fff; }
+.native-site-player iframe { width: 100%; height: min(66dvh, 70vw); min-height: 240px; border: 0; }
+.native-site-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; padding: .75rem 1rem; }
+.native-site-actions a { color: inherit; }
+.yt-frame-mount > div { width: 100%; height: 100%; }

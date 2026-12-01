@@ -4,7 +4,8 @@
 // interpolated into HTML. It is deliberately plain: one file, no bundler, and
 // it never leaves the loopback interface.
 
-import { AGENT_SETTINGS_FIELDS } from '@wt/shared';
+import { bindSiteSettings } from '../../../packages/shared/src/site-settings-form.js';
+import { AGENT_SETTINGS_FIELDS, SITE_NAMES, PEER_INSTANCES } from '@wt/shared';
 
 const ENUM_LABELS = {
   defaultRecommendMode: {
@@ -129,7 +130,8 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     color: var(--muted); }
   details[open] summary { margin-bottom: 10px; }
   @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
-</style>
+#site-settings [hidden] { display: none !important; }
+    </style>
 </head>
 <body>
 <header>
@@ -201,6 +203,7 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     <div class="grid">
 ${SETTINGS_COMMON_HTML}
     </div>
+    <details><summary>分站点设置与片单</summary><div class="grid" id="site-settings"></div></details>
     <details>
       <summary>高级参数</summary>
       <div class="grid">
@@ -381,9 +384,11 @@ ${SETTINGS_ADVANCED_HTML}
     try { render(await api('/api/state')); }
     catch (error) { $('dot').className = 'dot off'; text('chip', '本页面已断开'); }
   }
+  var siteEditor = (${bindSiteSettings.toString()})(document.getElementById('site-settings'), ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)});
   function settingsInputs() { return document.querySelectorAll('[data-setting]'); }
   function fillSettings(settings) {
     var values = settings || {};
+    siteEditor.fill(values.sites);
     Array.prototype.forEach.call(settingsInputs(), function (el) {
       var path = el.getAttribute('data-setting');
       var type = el.getAttribute('data-type');
@@ -394,7 +399,7 @@ ${SETTINGS_ADVANCED_HTML}
     });
   }
   function collectSettings() {
-    var payload = {};
+    var payload = { sites: siteEditor.read() };
     Array.prototype.forEach.call(settingsInputs(), function (el) {
       var path = el.getAttribute('data-setting');
       var type = el.getAttribute('data-type');

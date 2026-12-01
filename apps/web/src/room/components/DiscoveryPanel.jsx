@@ -57,7 +57,7 @@ function DiscoveryPanel({
         <button type="button" className="text-button" onClick={search.openLinks}>粘贴链接</button>
         <span className="meta">{isPublicRoom ? '公开房间' : '经电脑端搜索'}</span>
       </div>
-      <PlatformSwitcher platform={platform} onChange={onPlatformChange} />
+      <PlatformSwitcher platform={platform} sites={recommendation.settings.sites} onChange={onPlatformChange} />
       <form
         className="form-stack"
         onSubmit={(event) => {
@@ -75,7 +75,7 @@ function DiscoveryPanel({
             className="input"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder={platform === 'youtube' ? '例如 猫、街舞、宇宙' : '例如 猫、街舞、宇宙'}
+            placeholder="例如 猫、街舞、宇宙"
             maxLength={MAX_SEARCH_QUERY}
             autoComplete="off"
             spellCheck={false}

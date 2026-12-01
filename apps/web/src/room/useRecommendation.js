@@ -6,7 +6,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   MSG,
+  isValidItemId,
   RECOMMEND_REQUEST_TTL_MS,
+  siteSettings,
   planInitialSources,
   planRecommendationSources,
   prioritizeFavoriteAuthor,
@@ -63,7 +65,7 @@ export function useRecommendation(deps) {
   // The room's live tunables (from the computer's agent:settings broadcast).
   // Read at call time so every request and queue check sees the latest values.
   function roomSettings() {
-    return recommendationRef.current.settings;
+    return siteSettings(recommendationRef.current.settings, depsRef.current.platformRef?.current);
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -228,6 +230,7 @@ export function useRecommendation(deps) {
       mode,
       seed,
       platform: depsRef.current.platformRef?.current || 'x',
+      availableSites: settings.availableSites,
       weights: {
         interest: settings.mixedInterestWeight,
         related: settings.mixedRelatedWeight,
@@ -244,6 +247,7 @@ export function useRecommendation(deps) {
     const now = Date.now();
     const request = {
       type: MSG.RECOMMEND_REQUEST,
+      platform: depsRef.current.platformRef?.current,
       requestId,
       batchId,
       requester: depsRef.current.clientIdRef.current,
@@ -338,6 +342,7 @@ export function useRecommendation(deps) {
       currentItem: null,
       mode: 'explore',
       platform: depsRef.current.platformRef?.current || 'x',
+      availableSites: settings.availableSites,
       seed,
     });
     const requestId = randomId('rc-');
@@ -346,6 +351,7 @@ export function useRecommendation(deps) {
     const now = Date.now();
     const request = {
       type: MSG.RECOMMEND_REQUEST,
+      platform: depsRef.current.platformRef?.current,
       requestId,
       batchId,
       requester: depsRef.current.clientIdRef.current,
@@ -412,6 +418,7 @@ export function useRecommendation(deps) {
       count: settings.initialTopics,
       favorites: depsRef.current.favorites,
       platform: depsRef.current.platformRef?.current || 'x',
+      availableSites: settings.availableSites,
     });
     if (!sources.length) return false;
 
@@ -421,6 +428,7 @@ export function useRecommendation(deps) {
     const now = Date.now();
     const request = {
       type: MSG.RECOMMEND_REQUEST,
+      platform: depsRef.current.platformRef?.current,
       requestId,
       batchId,
       requester: depsRef.current.clientIdRef.current,
@@ -483,7 +491,7 @@ export function useRecommendation(deps) {
     if (!recommendationRequestIdValid(event.requestId) || !recommendationRequestIdValid(event.batchId)) return;
     recommendClock().observe(event.version);
 
-    const settings = roomSettings();
+    const settings = event.platform ? siteSettings(recommendationRef.current.settings, event.platform) : roomSettings();
     const quick = recommendQuickRef.current;
     if (quick && quick.requestId === event.requestId && quick.batchId === event.batchId) {
       finishRecommendRequest(event.requestId);
@@ -663,7 +671,7 @@ export function useRecommendation(deps) {
       return;
     }
     const placement = event.placement === 'tail' ? 'tail' : 'next';
-    const afterItemId = /^\d{5,25}$/.test(String(event.afterItemId || ''))
+    const afterItemId = isValidItemId(event.afterItemId)
       ? String(event.afterItemId)
       : (currentItemRef.current?.id || '');
     const result = placement === 'tail'

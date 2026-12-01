@@ -8,6 +8,7 @@ import {
   RECOMMEND_REJECT_TTL_MS,
   RECOMMEND_REQUEST_TTL_MS,
   addCooldown,
+  SITE_NAMES,
   buildSeenBloom,
   cooldownKeys,
   normalizeAgentSettings,
@@ -165,6 +166,9 @@ export function acceptAgentSettings(state, event) {
   const at = Number(event?.at) || 0;
   if (at && state.settingsAt && at < state.settingsAt) return state;
   const settings = normalizeAgentSettings(event?.settings);
+  if (Array.isArray(event.availableSites)) {
+    settings.availableSites = Object.keys(SITE_NAMES).filter(site => event.availableSites.includes(site) && settings.sites[site]?.enabled !== false);
+  }
   return {
     ...state,
     settings,

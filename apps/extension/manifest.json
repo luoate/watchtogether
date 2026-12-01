@@ -18,7 +18,11 @@
     "https://pbs.twimg.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*",
-    "https://watchtogether.flaredpond2.chatgpt.site/*"
+    "https://watchtogether.flaredpond2.chatgpt.site/*",
+    "https://www.youtube.com/*",
+    "https://framatube.org/*",
+    "https://tilvids.com/*",
+    "https://peertube.tv/*"
   ],
   "content_scripts": [
     {

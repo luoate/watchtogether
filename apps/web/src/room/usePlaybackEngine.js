@@ -206,7 +206,7 @@ function sampleMedia({ serverNow = null, roomPositionMs = null, debugVisibleRef 
       duration: video.duration,
       ready: video.readyState >= (next.paused ? 1 : 3),
       blocked: seekingRef.current || video.seeking || bufferingRef.current,
-      supportsRateNudge: !video.isYouTubeShim,
+      supportsRateNudge: !video.isYouTubeShim && !video.isEmbeddedShim,
       clockFresh: fresh,
       sampled,
       force: remoteSeekRef.current === next || followPendingRef.current,

@@ -34,6 +34,7 @@ function handleItem(event, envelope, ctx) {
     ? replaceQueueItems(queueRef.current, [item], ctx.maxQueueItems)
     : mergeQueue(queueRef.current, [item], ctx.maxQueueItems);
   const index = items.findIndex(entry => entry.id === item.id);
+  const title = item.handle ? '@' + item.handle : item.text || item.id;
   const shouldSelect = event.mode === 'replace' || mode === 'play' || queueCursorRef.current < 0;
   if (shouldSelect) {
     showItem(items, index, { paused: true, anchorServerMs: envelope.serverTime, updatedBy: envelope.senderId });
@@ -43,14 +44,14 @@ function handleItem(event, envelope, ctx) {
         setStatus(`直链已刷新：@${item.handle || 'unknown'}`);
       };
     }
-    return () => setStatus(`已载入 @${item.handle || 'unknown'} 的视频`);
+    return () => setStatus(`已载入 ${title}`);
   }
   return () => {
     commitQueue(items);
     if (event.mode === 'replace' && typeof onReresolvedItem === 'function') {
       onReresolvedItem(item);
     }
-    setStatus(`已加入队列：@${item.handle || 'unknown'}（共 ${items.length} 条）`);
+    setStatus(`已加入队列：${title}（共 ${items.length} 条）`);
   };
 }
 

@@ -84,7 +84,7 @@ function QueuePanel({
                   <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : index < queueCursor ? '已播' : item.text || item.id}</small></span>
                 </button>
                 <div className="queue-manager-buttons">
-                  {item.handle || item.channelId ? (() => {
+                  {(!item.platform || ['x', 'youtube'].includes(item.platform)) && (item.handle || item.channelId) ? (() => {
                     const followed = followHandles?.has(followKey(item));
                     return (
                       <button

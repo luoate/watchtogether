@@ -12,6 +12,8 @@ const SHARED_FILES = [
   'crypto.js',
   'follows.js',
   'media.js',
+  'sites.js',
+  'site-settings-form.js',
   'polling.js',
   'recommendation.js',
   'seen.js',

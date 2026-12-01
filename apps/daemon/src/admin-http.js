@@ -7,6 +7,7 @@
 // cannot trigger an action.
 
 import http from 'node:http';
+import { COMPUTER_SETTINGS_MAX_BYTES } from '@wt/shared';
 
 import { adminPage } from './admin-page.js';
 import { readRecentLogs } from './logs.js';
@@ -70,7 +71,7 @@ function sendHtml(res, body) {
   res.end(body);
 }
 
-function readBody(req) {
+function readBody(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -78,7 +79,7 @@ function readBody(req) {
     req.on('data', (chunk) => {
       if (tooLarge) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         // Keep draining so the client receives the 413 instead of a reset.
         tooLarge = true;
         chunks.length = 0;
@@ -97,12 +98,12 @@ function readBody(req) {
   });
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   const type = String(req.headers['content-type'] || '').toLowerCase();
   if (!type.startsWith('application/json')) {
     throw Object.assign(new Error('写操作需要 Content-Type: application/json'), { status: 415 });
   }
-  const text = await readBody(req);
+  const text = await readBody(req, maxBytes);
   if (!text.trim()) return {};
   try {
     const value = JSON.parse(text);
@@ -255,7 +256,7 @@ export async function startAdminServer({
     }
 
     if (req.method === 'PUT' && pathName === '/api/settings') {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, COMPUTER_SETTINGS_MAX_BYTES);
       if (!actions.saveSettings) return sendJson(res, 501, { error: '设置接口不可用' });
       const settings = await actions.saveSettings(body);
       return sendJson(res, 200, { ok: true, settings });

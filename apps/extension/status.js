@@ -3,6 +3,10 @@ import {
   parseTopics,
 } from './src/settings.js';
 
+import { SITE_NAMES, PEER_INSTANCES } from './src/sites.js';
+import { bindSiteSettings } from './src/site-settings-form.js';
+const siteEditor = bindSiteSettings(document.getElementById('site-settings'), SITE_NAMES, PEER_INSTANCES);
+let loadedSettings = {};
 function text(id, value) {
   const element = document.getElementById(id);
   if (element) element.textContent = value;
@@ -120,6 +124,8 @@ function settingsNote(message, isError = false) {
 }
 
 function fillSettings(settings) {
+  loadedSettings = settings;
+  siteEditor.fill(settings.sites);
   if (settingsFields.topics) {
     settingsFields.topics.value = effectiveExploreTopics(settings).join('\n');
   }
@@ -136,6 +142,8 @@ function readSettingsForm() {
   const isBuiltin = topics.length === builtin.length
     && topics.every((topic, index) => topic.toLowerCase() === builtin[index].toLowerCase());
   return {
+    ...loadedSettings,
+    sites: siteEditor.read(),
     exploreTopics: isBuiltin ? [] : topics,
     relatedEnabled: Boolean(settingsFields.related?.checked),
     exploreEnabled: Boolean(settingsFields.explore?.checked),

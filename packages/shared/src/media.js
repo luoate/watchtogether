@@ -8,7 +8,8 @@
 // A `platform` field plus a per-platform URL allowlist keeps a hostile search
 // result from pointing the player anywhere else.
 
-export const PLATFORMS = Object.freeze(['x', 'youtube']);
+import { SITE_NAMES, parseSiteId, parseSiteLink, sitePlayer } from './sites.js';
+export const PLATFORMS = Object.freeze(Object.keys(SITE_NAMES));
 
 const X_ID_RE = /^\d{5,25}$/;
 const YT_RAW_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -19,7 +20,7 @@ export function parseItemId(value) {
   if (X_ID_RE.test(id)) return { platform: 'x', id, rawId: id };
   const yt = id.match(YT_ITEM_ID_RE);
   if (yt) return { platform: 'youtube', id, rawId: yt[1] };
-  return null;
+  return parseSiteId(id);
 }
 
 export function isValidItemId(value) {
@@ -91,6 +92,11 @@ export function extractMediaTargets(text, { defaultPlatform = 'x' } = {}) {
   const seen = new Set();
   for (const token of String(text || '').split(/[\s,，;；]+/)) {
     if (!token) continue;
+    const site = parseSiteLink(token) || parseItemId(token);
+    if (site) {
+      if (!seen.has(site.id)) { seen.add(site.id); out.push(site); }
+      continue;
+    }
     const yt = parseYouTubeUrl(token);
     if (yt) {
       const id = youTubeItemId(yt.rawId);
@@ -177,6 +183,13 @@ export function cleanFeedItem(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const parsed = parseItemId(raw.id);
   if (!parsed) return null;
+  const embedded = sitePlayer(parsed);
+  if (embedded) return {
+    ...parsed, playback: embedded.interactive ? 'site-iframe' : 'site-native',
+    text: cleanMultiline(raw.text, 300) || embedded.label + ' · ' + parsed.rawId,
+    handle: cleanText(raw.handle, 60), variants: [], poster: '', aspect: 0,
+    durationMs: timestamp(raw.durationMs), createdAt: timestamp(raw.createdAt),
+  };
   const platform = raw.platform === 'youtube' && parsed.platform === 'youtube' ? 'youtube' : 'x';
   if (platform === 'youtube') {
     const poster = String(raw.poster || '');
@@ -232,6 +245,8 @@ export function cleanFeedItem(raw) {
 export function itemExternalUrl(item) {
   const parsed = parseItemId(item?.id);
   if (!parsed) return '';
+  const embedded = sitePlayer(parsed);
+  if (embedded) return embedded.url;
   if (parsed.platform === 'youtube') return `https://www.youtube.com/watch?v=${parsed.rawId}`;
   return `https://x.com/i/status/${parsed.rawId}`;
 }

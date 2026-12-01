@@ -135,8 +135,8 @@ export function useQueueActions({
     const eligible = auto && socketRef.current?.signalSupported ? eligiblePeers(participantsRef.current, peerStatusRef.current, serverNow()) : null;
     const self = `${clientIdRef.current}/${sessionIdRef.current}`;
     if (auto && eligible?.length > 1 && eligible[0] !== self) return;
-    const coordinate = auto && eligible?.length > 1 && playbackRef.current?.paused === false;
-    const paused = coordinate ? true : Boolean(playbackRef.current?.paused ?? true);
+    const coordinate = target.playback !== 'site-native' && auto && eligible?.length > 1 && playbackRef.current?.paused === false;
+    const paused = target.playback === 'site-native' || coordinate || Boolean(playbackRef.current?.paused ?? true);
     const intent = stampIntent({ type: MSG.QUEUE_NEXT, fromItemId: current.id, toItemId: target.id, paused });
     if (coordinate) {
       intent.advance = {
@@ -222,7 +222,7 @@ export function useQueueActions({
     event?.preventDefault();
     const target = extractMediaTargets(tweetId, { defaultPlatform })[0];
     if (!target) {
-      setStatus('没有识别到视频链接，支持 X 推文链接和 YouTube 链接');
+      setStatus('没有识别到视频，请粘贴支持站点的完整播放页链接');
       return;
     }
     if (!agentConnectedRef.current) {
@@ -247,7 +247,7 @@ export function useQueueActions({
   async function addLinksToQueue() {
     if (actionBusyRef.current) return;
     const targets = extractMediaTargets(bulkLinks, { defaultPlatform });
-    if (!targets.length) { setDialogError('没有识别到视频链接，支持 X 推文链接和 YouTube 链接'); return; }
+    if (!targets.length) { setDialogError('没有识别到视频，请粘贴支持站点的完整播放页链接'); return; }
     if (!agentConnectedRef.current) { setDialogError('电脑端解析端不在线，请先连接扩展'); return; }
     actionBusyRef.current = true;
     setBulkBusy(true);
@@ -270,7 +270,7 @@ export function useQueueActions({
         setBulkOpen(false);
         setStatus(`已发送 ${sent} 条解析请求，成功解析后会加入队列`);
       } else {
-        setBulkLinks(targets.slice(sent).map(t => t.rawId).join('\n'));
+        setBulkLinks(targets.slice(sent).map(t => t.id).join('\n'));
         setDialogError(`已发送 ${sent} 条，其余请求未发出；输入已保留，可恢复连接后重试`);
       }
     } finally {

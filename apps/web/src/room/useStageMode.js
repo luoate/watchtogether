@@ -172,7 +172,7 @@ export function useStageMode({
     trackRef: stageTrackRef,
     canPrev: Boolean(stageQueuePrev),
     canNext: Boolean(stageQueueNext),
-    canHoldRate: isSoloRoom,
+    canHoldRate: isSoloRoom && !['twitch', 'tiktok'].includes(currentItem?.platform) && currentItem?.playback !== 'site-native',
     baseRate: isSoloRoom ? localRate : 1,
     onGestureStart: wakeControls,
     onPrev: queuePrev,

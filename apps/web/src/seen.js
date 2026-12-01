@@ -1,5 +1,6 @@
 import {
   SEEN_HISTORY_LIMIT,
+  isValidItemId,
   rememberSeenKeys,
   seenKeysForItem,
 } from '@wt/shared';
@@ -14,7 +15,7 @@ function cap(seen) {
 export function cleanSeenKeys(values) {
   const seen = new Set();
   for (const value of Array.isArray(values) ? values : []) {
-    if (typeof value !== 'string' || (!/^\d{5,25}$/.test(value) && !value.startsWith('m:'))) continue;
+    if (typeof value !== 'string' || (!isValidItemId(value) && !value.startsWith('m:'))) continue;
     seen.delete(value);
     seen.add(value);
   }

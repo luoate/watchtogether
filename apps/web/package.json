@@ -12,6 +12,8 @@
     "@noble/ciphers": "^2.4.0",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
+    "@peertube/embed-api": "^0.2.0",
+    "@vimeo/player": "^2.30.4",
     "@wt/shared": "*",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

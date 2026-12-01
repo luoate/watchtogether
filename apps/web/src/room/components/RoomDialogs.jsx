@@ -35,7 +35,7 @@ export default function RoomDialogs({
               </button>
             </div>
             <label className="field">
-              <span>每行一条 X 链接，最多 {MAX_FEED_BATCH} 条</span>
+              <span>每行一条完整视频链接，最多 {MAX_FEED_BATCH} 条</span>
               <textarea
                 data-initial-focus
                 className="input bulk-input"
@@ -43,7 +43,7 @@ export default function RoomDialogs({
                 value={bulkLinks}
                 disabled={bulkBusy}
                 onChange={(event) => onBulkLinksChange(event.target.value)}
-                placeholder={'https://x.com/...\nhttps://x.com/...'}
+                placeholder={'https://www.bilibili.com/video/…\nhttps://youtu.be/…'}
                 spellCheck={false}
               />
             </label>

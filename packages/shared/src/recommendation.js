@@ -154,7 +154,7 @@ function pickInterestTopics(topics, count, random, favorites) {
 // preferences: sources that are missing (no topics, no current video) give
 // their share to the remaining ones instead of asking X for an empty query.
 // `weights` overrides the mixed-mode split from the account's saved settings.
-export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null, platform = 'x', favorites = [] } = {}) {
+export function planRecommendationSources({ topics = [], currentItem = null, mode = 'mixed', seed = 0, weights = null, platform = 'x', availableSites = ['x', 'youtube', 'peertube'], favorites = [] } = {}) {
   const chosenMode = MODES.includes(mode) ? mode : 'mixed';
   const random = recommendationRandom(seed);
   const interestTopics = pickInterestTopics(topics, 2, random, chosenMode === 'mixed' ? favorites : []);
@@ -162,10 +162,10 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
   // A yt:… current item seeds YouTube related; an X snowflake seeds X.
   // Interest/explore sources follow the room's selected playback source.
   const parsedSeed = parseItemId(String(currentItem?.id || ''));
-  const seedPlatform = parsedSeed?.platform === 'youtube' ? 'youtube' : 'x';
+  const seedPlatform = parsedSeed?.platform || 'x';
   const seedId = parsedSeed ? String(currentItem.id) : '';
   const seedHandle = String(currentItem?.handle || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 30);
-  const related = seedId && (platform === 'mixed' || platform === seedPlatform) ? { kind: 'related', seedId, seedHandle } : null;
+  const related = seedId && ((platform === 'mixed' && availableSites.includes(seedPlatform)) || platform === seedPlatform) ? { kind: 'related', seedId, seedHandle } : null;
 
   const interestKeys = new Set(interestTopics.map(topic => topic.toLowerCase()));
   const explorePool = EXPLORE_TOPICS.filter(topic => !interestKeys.has(topic.toLowerCase()));
@@ -179,16 +179,9 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
       ? { interest: 20, related: 20, explore: 60 }
       : normaliseMixedWeights(weights);
 
-  const interestPlatform = platform === 'youtube'
-    ? 'youtube'
-    : platform === 'mixed'
-      ? (random() < 0.5 ? 'x' : 'youtube')
-      : 'x';
-  const explorePlatform = platform === 'youtube'
-    ? 'youtube'
-    : platform === 'mixed'
-      ? (interestPlatform === 'x' ? 'youtube' : 'x')
-      : 'x';
+  if (platform === 'mixed' && !availableSites.length) return [];
+  const platforms = platform === 'mixed' ? recommendationShuffle(availableSites, random) : [platform];
+  const [interestPlatform, explorePlatform = interestPlatform] = platforms;
   const available = [];
   if (platform === 'mixed' && interestTopics.length >= 2 && !related) {
     const half = Math.floor(base.interest / 2);
@@ -211,23 +204,20 @@ export function planRecommendationSources({ topics = [], currentItem = null, mod
 // keyword, then interleave the candidates across topics before enqueuing
 // it. Only saved keywords are used: an account with no keyword buttons keeps
 // its previous empty-room start rather than receiving unrelated content.
-export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS, platform = 'x', favorites = [] } = {}) {
+export function planInitialSources({ topics = [], seed = 0, count = RECOMMEND_INITIAL_TOPICS, platform = 'x', availableSites = ['x', 'youtube', 'peertube'], favorites = [] } = {}) {
   const wanted = Number.isFinite(Number(count))
     ? Math.max(0, Math.floor(Number(count)))
     : RECOMMEND_INITIAL_TOPICS;
   const chosen = pickInterestTopics(topics, wanted, recommendationRandom(seed), favorites);
-  if (!chosen.length) return [];
+  const platforms = platform === 'mixed' ? recommendationShuffle(availableSites, recommendationRandom(seed)) : [platform];
+  if (!chosen.length || !platforms.length) return [];
   const base = Math.floor(100 / chosen.length);
   const extra = 100 - base * chosen.length;
   return chosen.map((topic, index) => ({
     kind: 'interest',
     topic,
     queries: [topic],
-    platform: platform === 'youtube'
-      ? 'youtube'
-      : platform === 'mixed'
-        ? (index % 2 === 0 ? 'x' : 'youtube')
-        : 'x',
+    platform: platforms[index % platforms.length],
     weight: base + (index < extra ? 1 : 0),
   }));
 }

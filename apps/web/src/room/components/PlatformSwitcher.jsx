@@ -1,36 +1,13 @@
-// The resident playback-source segmented switcher, `[ X | YouTube | 混合 ]`.
-// Selecting a source only aims discovery and bare-id parsing at that
-// platform; it never clears the (mixed-platform) queue.
-export default function PlatformSwitcher({ platform, onChange, className = '' }) {
-  return (
-    <div className={`platform-switch${className ? ` ${className}` : ''}`} role="tablist" aria-label="播放源">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={platform === 'x'}
-        className={`platform-switch-option${platform === 'x' ? ' active' : ''}`}
-        onClick={() => onChange('x')}
-      >
-        X
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={platform === 'youtube'}
-        className={`platform-switch-option${platform === 'youtube' ? ' active' : ''}`}
-        onClick={() => onChange('youtube')}
-      >
-        YouTube
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={platform === 'mixed'}
-        className={`platform-switch-option${platform === 'mixed' ? ' active' : ''}`}
-        onClick={() => onChange('mixed')}
-      >
-        混合
-      </button>
-    </div>
-  );
+import { SITE_NAMES } from '@wt/shared';
+
+export default function PlatformSwitcher({ platform, onChange, sites = {}, className = '' }) {
+  return <label className={'field ' + className}>
+    <span>找片站点</span>
+    <select className="input" value={platform} onChange={event => onChange(event.target.value)}>
+      {Object.entries({ ...SITE_NAMES, mixed: '混合来源' }).map(([id, label]) =>
+        <option key={id} value={id} disabled={sites[id]?.enabled === false}>
+          {label}{sites[id]?.enabled === false ? '（已关闭）' : ''}
+        </option>)}
+    </select>
+  </label>;
 }
