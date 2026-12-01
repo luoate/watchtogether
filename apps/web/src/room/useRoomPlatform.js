@@ -9,9 +9,9 @@ const PLATFORMS = new Set([...Object.keys(SITE_NAMES), 'mixed']);
 function readStoredPlatform() {
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
-    return PLATFORMS.has(stored) ? stored : 'x';
+    return PLATFORMS.has(stored) ? stored : 'mixed';
   } catch {
-    return 'x';
+    return 'mixed';
   }
 }
 
@@ -19,7 +19,7 @@ export function useRoomPlatform() {
   const [platform, setPlatform] = useState(readStoredPlatform);
 
   const selectPlatform = useCallback((next) => {
-    const value = PLATFORMS.has(next) ? next : 'x';
+    const value = PLATFORMS.has(next) ? next : 'mixed';
     setPlatform(value);
     try {
       localStorage.setItem(STORAGE_KEY, value);

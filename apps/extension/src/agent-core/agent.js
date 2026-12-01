@@ -17,6 +17,7 @@ import {
   sealFollowReply,
   selectRecommendations,
   toClientAgentSettings,
+  variantResolution,
 } from '../shared.js';
 import { discover, mulberry32 } from './discovery.js';
 import { createFollowFeed } from './follow-feed.js';
@@ -104,6 +105,7 @@ export function toFeedItem(raw, filters = {}) {
     .map((variant) => ({
       url: variant.url,
       bitrate: Number(variant.bitrate) || 0,
+      ...(variantResolution(variant) ? { resolution: variantResolution(variant) } : {}),
       contentType: 'video/mp4',
     }))
     .sort((a, b) => b.bitrate - a.bitrate);
@@ -153,6 +155,7 @@ export class RoomAgent {
     computerPrivateKey = null,
     storage = null,
     xProvider = null,
+    bilibiliHome = null,
     settings = null,
     fetch = globalThis.fetch,
     createSocket = null,
@@ -168,6 +171,7 @@ export class RoomAgent {
     this.legacyStorage = legacyStorage;
     this.storage = storage || createMemoryStorage();
     this.xProvider = xProvider;
+    this.bilibiliHome = bilibiliHome;
     // YouTube discovery rides on anonymous InnerTube over this.fetch — the
     // daemon routes it through the proxy like x.com, the extension asks the
     // browser directly. No provider object is needed for it.
@@ -288,10 +292,11 @@ export class RoomAgent {
   // Publish the account's tunables to every member of this room. The payload is
   // identical to the computer's local copy, so the console's card and in-room
   // behavior can never disagree.
-  async availableSites(settings) {
+  async availableSites(settings, forSearch = false) {
     const env = await discoveryCredentials(this.storage.local);
     return Object.keys(SITE_NAMES).filter(site => siteSettings(settings, site).enabled && (
       (site === 'x' && this.xProvider) || (site === 'youtube' && this.youTubeEnabled) || site === 'peertube'
+      || (site === 'bilibili' && !forSearch && this.bilibiliHome?.available())
       || settings.sites?.[site]?.catalog?.length || (site === 'vimeo' && env.WT_VIMEO_ACCESS_TOKEN)
       || (site === 'twitch' && env.WT_TWITCH_CLIENT_ID && env.WT_TWITCH_APP_TOKEN)
     ));
@@ -301,7 +306,8 @@ export class RoomAgent {
     if (!this.ws || this.ws.readyState !== OPEN || !this.cipher) return;
     const saved = settings || await this.settings.load();
     const value = toClientAgentSettings(saved);
-    await this.reply({ type: 'agent:settings', settings: value, availableSites: await this.availableSites(saved), at: this.now() });
+    await this.reply({ type: 'agent:settings', settings: value, availableSites: await this.availableSites(saved),
+      bilibiliHomeSupported: Boolean(this.bilibiliHome), at: this.now() });
   }
 
   async onSettingsChanged(settings) {
@@ -391,7 +397,7 @@ export class RoomAgent {
         this.reconnectStableTimer = null;
         this.reconnectAttempts = 0;
       }, 60_000);
-      socket.send(JSON.stringify({
+      const joined = socket.send(JSON.stringify({
         type: 'agent:hello',
         roomId: this.cfg.roomId,
         roomToken: this.cfg.roomToken,
@@ -399,7 +405,9 @@ export class RoomAgent {
       this.report({ connected: true, roomId: this.cfg.roomId, code: 0, reason: '', at: this.now() });
       // Every new connection gets the current settings so a member who joined
       // after the last save still sees the room's real limits.
-      this.sendSettings().catch(() => {});
+      Promise.resolve(joined).then(ready => {
+        if (ready !== false && this.ws === socket) return this.sendSettings();
+      }).catch(() => {});
     };
 
     socket.onmessage = (event) => {
@@ -733,7 +741,7 @@ export class RoomAgent {
       let rawCount = 0;
       let cursor = '';
       const sources = platform === 'mixed'
-        ? await this.availableSites(settings)
+        ? await this.availableSites(settings, true)
         : [platform];
       const settled = await Promise.allSettled(sources.map(name => this.discoverForRoom(event,
         'search:' + name + ':' + query.toLowerCase(),
@@ -900,6 +908,15 @@ export class RoomAgent {
     // infers it from the seed id ('related': yt:… seeds recommend YouTube).
     const parsedSeed = parseItemId(String(source.seedId || ''));
     const platform = parsedSeed?.platform || source.platform || 'x';
+    if (kind === 'account') {
+      if (platform !== 'bilibili' || !this.bilibiliHome) throw new Error('账号首页推荐需要连接支持此功能的电脑端 daemon');
+      const result = await discover({
+        fetchPage: () => this.bilibiliHome.fetchPage(), convert: item => item,
+        excludeIds: context.excludeIds, excludeFilters: context.excludeFilters,
+        ...discoveryOptions(context.settings),
+      });
+      return { rawCount: result.rawCount, failures: [], pools: [{ kind, weight: context.weight, items: result.items }] };
+    }
     const queries = kind === 'related'
       ? ['']
       : (Array.isArray(source.queries) ? source.queries : [])
@@ -1020,15 +1037,23 @@ export class RoomAgent {
     }
 
     const requestedSources = (Array.isArray(event.sources) ? event.sources : [])
-      .filter(source => source && ['interest', 'related', 'explore'].includes(source.kind))
+      .filter(source => source && (['interest', 'related', 'explore'].includes(source.kind)
+        || (source.kind === 'account' && source.platform === 'bilibili' && !source.seedId)))
       .slice(0, RECOMMEND_MAX_SOURCES);
     // The page sends the plan and its weights; the computer-side settings decide
     // which source kinds are allowed and which topics an explore source uses.
     const allowed = requestedSources.filter(source => siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x').enabled);
-    const sources = allowed.flatMap(source => {
+    let sources = allowed.flatMap(source => {
       const profile = siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x');
       return applyRecommendationSettings([source], profile, shuffleSeed, allowed);
     }).slice(0, RECOMMEND_MAX_SOURCES);
+    if (this.bilibiliHome?.available() && event.mode !== 'similar') {
+      const homeSources = sources.filter(s => (parseItemId(s.seedId)?.platform || s.platform) === 'bilibili');
+      if (homeSources.length) {
+        sources = sources.filter(s => !homeSources.includes(s));
+        sources.push({ kind: 'account', platform: 'bilibili', weight: homeSources.reduce((sum, s) => sum + (Number(s.weight) || 1), 0) });
+      }
+    }
     const pools = [];
     const failures = [];
     if (!sources.length && requestedSources.length) {

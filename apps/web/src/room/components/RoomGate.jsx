@@ -143,7 +143,7 @@ export default function RoomGate({
                   ? '不需要密码。密钥由房间号推导，任何拿到房间号的人都能解码。'
                   : isSoloRoom
                     ? '只有你能进入。电脑端负责解析视频和队列，不参与人数。'
-                    : `${ROOM_CAPACITY} 人以内 · 端到端加密 · 视频直连 X CDN`}
+                    : `${ROOM_CAPACITY} 人以内 · 端到端加密 · 多站点共享队列`}
               </p>
             </div>
 

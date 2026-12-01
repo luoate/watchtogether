@@ -8,6 +8,19 @@ import { createMemoryStorage } from '../packages/agent-core/src/storage.js';
 import { sitePage } from '../packages/agent-core/src/site-discovery.js';
 import { cleanFavorites } from '../apps/web/src/favorites.js';
 import { cleanSeenKeys } from '../apps/web/src/seen.js';
+import { qualityIndex, sdkQuality } from '../apps/web/src/room/quality.js';
+
+const streams = [2160, 1080, 720].map(resolution => ({ resolution }));
+assert.equal(qualityIndex(streams), 1);
+assert.equal(qualityIndex([streams[0], streams[2]]), 1);
+assert.equal(qualityIndex([{ width: 1080, height: 1920 }, ...streams]), 0);
+assert.equal(qualityIndex([{ url: '/vid/3840x2160/sample' }, { url: '/vid/1280x720/sample' }]), 1);
+assert.equal(qualityIndex([{ resolution: 2160 }, { resolution: 1440 }]), 1);
+assert.equal(qualityIndex(streams, 'data'), 2);
+assert.equal(qualityIndex([{ bitrate: 200 }, { bitrate: 100 }]), 0);
+assert.equal(sdkQuality(['auto', '2160p', '720p60', '1080p60']), '1080p60');
+assert.equal(sdkQuality(['auto', '4K', '2K']), '2K');
+assert.equal(sdkQuality([{ id: 1080 }, { id: 1440 }]).id, 1080);
 
 const links = [
   ['https://www.bilibili.com/video/BV1xx411c7mD?p=2', 'bilibili:BV1xx411c7mD~2', false],

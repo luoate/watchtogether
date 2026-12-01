@@ -182,6 +182,12 @@ export async function startAdminServer({
       return sendJson(res, 200, readRecentLogs(dataDir, { lines }));
     }
 
+    const siteWindow = /^\/api\/site-window\/([a-z]+)$/.exec(pathName);
+    if (siteWindow && req.method === 'POST') {
+      const { view, instance } = await readJsonBody(req, 1024);
+      if (!actions.openSite) return sendJson(res, 501, { error: '站点窗口不可用' });
+      return sendJson(res, 200, await actions.openSite(siteWindow[1], view, instance));
+    }
     const siteAccess = /^\/api\/site-access\/(twitch|vimeo)$/.exec(pathName);
     if (siteAccess && req.method === 'GET') {
       if (!actions.getSiteAccess) return sendJson(res, 501, { error: '本机授权接口不可用' });
@@ -199,7 +205,7 @@ export async function startAdminServer({
       const value = await actions.getSettings();
       const settings = value?.settings || value || {};
       const defaults = value?.defaults || (actions.getDefaults ? await actions.getDefaults() : null);
-      return sendJson(res, 200, { settings, defaults });
+      return sendJson(res, 200, { settings, defaults, writable: value?.writable !== false });
     }
 
     if (req.method === 'GET' && pathName === '/api/config') {

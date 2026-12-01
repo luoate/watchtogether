@@ -1,4 +1,5 @@
 import { sitePlayer } from '@wt/shared';
+import { sdkQuality } from './quality.js';
 
 let twitchLoader;
 function loadTwitch() {
@@ -18,6 +19,8 @@ function loadTwitch() {
 
 async function connect(host, item, state, signal, blocked, fail) {
   const site = sitePlayer(item, location.hostname);
+  let preference = 'auto';
+  try { if (localStorage.getItem('wt:quality') === 'data') preference = 'data'; } catch { /* Default on restricted browsers. */ }
   const frame = document.createElement('iframe');
   frame.title = site.label + ' 播放器';
   frame.allow = 'autoplay; fullscreen; picture-in-picture';
@@ -28,15 +31,24 @@ async function connect(host, item, state, signal, blocked, fail) {
     const target = document.createElement('div');
     host.replaceChildren(target);
     const player = new Twitch(target, { video: item.id.split(':v')[1], parent: [location.hostname], width: '100%', height: '100%', autoplay: false });
+    let qualityApplied = false;
+    function applyQuality() {
+      if (qualityApplied || signal.aborted) return;
+      try {
+        const pick = sdkQuality(player.getQualities(), preference);
+        if (pick) { player.setQuality(typeof pick === 'string' ? pick : pick.group || pick.name); qualityApplied = true; }
+      } catch { /* Keep the platform default if quality selection is unavailable. */ }
+    }
     await new Promise(resolve => {
       let timer;
       signal.addEventListener('abort', () => { clearInterval(timer); target.remove(); resolve(); }, { once: true });
       player.addEventListener(Twitch.READY, () => {
         if (signal.aborted) return;
+        applyQuality();
         timer = setInterval(() => state({ time: player.getCurrentTime(), duration: player.getDuration() }), 500);
         resolve();
       });
-      player.addEventListener(Twitch.PLAYING, () => state({ paused: false }));
+      player.addEventListener(Twitch.PLAYING, () => { applyQuality(); state({ paused: false }); });
       player.addEventListener(Twitch.PAUSE, () => state({ paused: true }));
       player.addEventListener(Twitch.ENDED, () => state({ ended: true }));
       player.addEventListener(Twitch.PLAYBACK_BLOCKED, blocked);
@@ -80,6 +92,10 @@ async function connect(host, item, state, signal, blocked, fail) {
     player.on('ended', () => state({ ended: true }));
     player.on('error', () => fail('该 Vimeo 视频无法嵌入播放'));
     await player.ready();
+    void player.getQualities().then(options => {
+      const pick = sdkQuality(options, preference);
+      if (pick && !signal.aborted) return player.setQuality(pick.id);
+    }).catch(() => {});
     state({ duration: await player.getDuration() });
     return { play: () => player.play(), pause: () => player.pause(), seek: t => player.setCurrentTime(t), volume: v => player.setVolume(v), rate: v => player.setPlaybackRate(v) };
   }
@@ -98,6 +114,10 @@ async function connect(host, item, state, signal, blocked, fail) {
     time: data.position, duration: data.duration, paused: data.playbackState !== 'playing', ended: data.playbackState === 'ended',
   }));
   await player.ready;
+  void player.getResolutions().then(options => {
+    const pick = sdkQuality(options, preference);
+    if (pick && !signal.aborted) return player.setResolution(pick.id);
+  }).catch(() => {});
   return { play: () => player.play(), pause: () => player.pause(), seek: t => player.seek(t), volume: v => player.setVolume(v), rate: v => player.setPlaybackRate(v) };
 }
 

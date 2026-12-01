@@ -3,7 +3,7 @@ import {
   parseTopics,
 } from './src/settings.js';
 
-import { SITE_NAMES, PEER_INSTANCES } from './src/sites.js';
+import { SITE_NAMES, PEER_INSTANCES, siteAccountUrl } from './src/sites.js';
 import { siteSettingsCss } from './src/site-settings-style.js';
 import { bindSiteAccess, bindSiteSettings } from './src/site-settings-form.js';
 async function siteAccess(site, input) {
@@ -15,7 +15,7 @@ const style = document.createElement('style');
 style.textContent = siteSettingsCss;
 document.head.append(style);
 const siteEditor = bindSiteSettings(document.getElementById('site-settings'), SITE_NAMES, PEER_INSTANCES,
-  root => bindSiteAccess(root, SITE_NAMES, PEER_INSTANCES, { status: siteAccess, save: siteAccess }));
+  root => bindSiteAccess(root, SITE_NAMES, PEER_INSTANCES, { status: siteAccess, save: siteAccess, siteAccountUrl }));
 let loadedSettings = {};
 function text(id, value) {
   const element = document.getElementById(id);

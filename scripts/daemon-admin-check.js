@@ -10,6 +10,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -32,6 +35,8 @@ import { HybridXProvider } from '../apps/daemon/src/x-hybrid.js';
 import { readRecentLogs } from '../apps/daemon/src/logs.js';
 import { createLogger } from '../apps/daemon/src/logger.js';
 import { createMemoryProbe } from '../apps/daemon/src/process-info.js';
+import { createSiteSessions } from '../apps/daemon/src/site-session.js';
+import { MemoryStore } from '../apps/daemon/src/storage.js';
 import {
   buildLaunchScript,
   buildTaskXml,
@@ -135,6 +140,61 @@ fs.writeFileSync(
 );
 
 const calls = [];
+const loginStorage = new MemoryStore();
+let biliResponse = { code: -101, data: { isLogin: false } };
+let accountControl = 'none';
+let youtubeLogin;
+function launchSiteFixture(_exe, args) {
+  calls.push(['site-window', args]);
+  const child = new EventEmitter();
+  const reader = new PassThrough();
+  let url = args.at(-1);
+  let homeUrl = 'about:blank';
+  async function reply(command) {
+    const { id, method, params } = command;
+    let result = {};
+    if (method === 'Target.getTargets') result = { targetInfos: [{ type: 'page', targetId: 'page', url }] };
+    if (method === 'Target.createTarget') {
+      if (params.background) {
+        result = { targetId: 'homepage' };
+      } else {
+        url = params.url;
+        calls.push(['site-tab', url]);
+        result = { targetId: 'page' };
+      }
+    }
+    if (method === 'Target.attachToTarget') result = { sessionId: params.targetId };
+    if (method === 'Page.navigate') { homeUrl = params.url; result = { frameId: 'frame' }; }
+    if (method === 'Page.getFrameTree') result = { frameTree: { frame: { id: 'frame' } } };
+    if (method === 'Page.createIsolatedWorld') result = { executionContextId: 1 };
+    if (method === 'Runtime.evaluate') {
+      const value = await runInNewContext(params.expression, {
+        location: new URL(command.sessionId === 'homepage' ? homeUrl : url), AbortSignal,
+        fetch: async () => ({ ok: true, json: async () => biliResponse }),
+        window: { ytcfg: { get: key => key === 'LOGGED_IN' ? youtubeLogin : undefined } },
+        document: { visibilityState: 'visible', readyState: 'complete', querySelectorAll(selector) {
+          if (selector.includes('.bili-feed-card')) return [{ querySelector(css) {
+            if (css.includes('/video/BV')) return new URL('/video/BV1xx411c7mF/', homeUrl);
+            if (css.includes('space.bilibili')) return new URL('https://space.bilibili.com/123/');
+            return { textContent: css.includes('author') ? '测试作者' : '首页推荐视频' };
+          } }];
+          return selector.includes(accountControl) ? [{ getClientRects: () => [1] }] : [];
+        } },
+        getComputedStyle: () => ({ visibility: 'visible' }),
+      });
+      result = { result: { value } };
+    }
+    reader.write(JSON.stringify({ id, result }) + '\0');
+  }
+  const writer = new Writable({
+    write(chunk, _encoding, done) { reply(JSON.parse(chunk.toString().replace(/\0$/, ''))).then(() => done(), done); },
+    final(done) { reader.end(); child.emit('exit', 0); done(); },
+  });
+  child.stdio = [null, null, null, writer, reader];
+  return child;
+}
+const siteSessionOptions = { dataDir, storage: loginStorage, browserPath: () => process.execPath, launch: launchSiteFixture };
+const siteSessions = await createSiteSessions(siteSessionOptions);
 const settings = { exploreTopics: ['Cats'], relatedEnabled: true, exploreEnabled: true, autoOpenXTab: true };
 const daemonConfig = normalizeConfig({
   serverUrl: 'https://example.test',
@@ -164,6 +224,9 @@ const admin = await startAdminServer({
     async loginX() {
       calls.push(['login']);
       return { ok: true, verified: true, cookies: 5, screenName: 'tester' };
+    },
+    openSite(site, view, instance) {
+      return siteSessions.open(site, view, instance);
     },
     importCookies(text) {
       calls.push(['cookie', text]);
@@ -226,6 +289,9 @@ const port = admin.port;
   assert(page.body.includes('活跃房间'), 'the page shows the room section');
   assert(page.body.includes('btnReconnect') && page.body.includes('btnLogin'), 'the page has the control buttons');
   assert(page.body.includes('本机服务与 X 引擎配置') && page.body.includes('btnSaveConfig'), 'the page has the local config section');
+  assert(page.body.includes('href="#settingsSection">各网站配置</a>'), 'the console header links to site settings');
+  assert(page.body.indexOf('id="site-settings"') < page.body.indexOf('运行总览')
+    && page.body.includes('<div class="site-disclosure"><div id="site-settings">'), 'site settings open on the first screen');
   assert(page.body.includes('推荐与房间策略设置') && page.body.includes('btnResetSettings'), 'the page has the account settings section');
   assert(page.body.includes('data-setting="maxQueueItems"') && page.body.includes('data-setting="prefetchTargetSeconds"'), 'the settings form is built from the shared schema');
   assert(page.body.includes('<summary>高级参数</summary>'), 'the advanced tunables live behind a disclosure');
@@ -278,6 +344,81 @@ const port = admin.port;
   const post = async (requestPath, body = {}) => jsonRequest({ port, path: requestPath, method: 'POST', body });
   assert((await post('/api/reconnect')).json.ok, 'reconnect succeeds');
   assert((await post('/api/x/login')).json.verified, 'login returns the verification result');
+  const profiles = new Set();
+  for (const [site, instance, loginHost] of [
+    ['youtube', undefined, 'accounts.google.com'], ['bilibili', undefined, 'passport.bilibili.com'],
+    ['douyin', undefined, 'www.douyin.com'], ['tiktok', undefined, 'www.tiktok.com'],
+    ['twitch', undefined, 'www.twitch.tv'], ['vimeo', undefined, 'vimeo.com'],
+    ['peertube', 'framatube.org', 'framatube.org'], ['peertube', 'tilvids.com', 'tilvids.com'],
+    ['peertube', 'peertube.tv', 'peertube.tv'],
+  ]) {
+    const endpoint = '/api/site-window/' + site;
+    assert((await post(endpoint, { view: 'login', instance })).json.opened, site + ' launches a login window');
+    const loginArgs = calls.at(-1)[1];
+    assert(new URL(loginArgs.at(-1)).hostname === loginHost, site + ' opens its official login page');
+    const profile = loginArgs.find(arg => arg.startsWith('--user-data-dir='));
+    assert(profile && !profiles.has(profile), site + ' uses a separate browser profile');
+    profiles.add(profile);
+    assert((await post(endpoint, { view: 'home', instance })).json.opened, site + ' can reopen its homepage');
+    const [event, homeUrl] = calls.at(-1);
+    assert(event === 'site-tab' && new URL(homeUrl).pathname === '/', site + ' opens the homepage inside the same browser');
+  }
+  const launchCount = calls.length;
+  for (const [site, view, instance] of [
+    ['peertube', 'login', '../other'], ['peertube', 'login', 'example.org'], ['unknown', 'home'],
+    ['x', 'login'], ['youtube', 'https://example.org/'], ['constructor', 'login'],
+  ]) {
+    assert((await post('/api/site-window/' + site, { view, instance })).status === 400, 'invalid browser target is rejected');
+  }
+  assert(calls.length === launchCount, 'invalid targets never launch the browser');
+  async function waitForState(key, expected) {
+    for (let i = 0; i < 120 && siteSessions.snapshot()[key].state !== expected; i++) await delay(50);
+    assert(siteSessions.snapshot()[key].state === expected, key + ' detects ' + expected);
+  }
+  await waitForState('bilibili', 'signedOut');
+  biliResponse = { code: 0, data: { isLogin: true, privateField: 'fixture' } };
+  await waitForState('bilibili', 'signedIn'); // The still-open login window is rechecked automatically.
+  const [homePage, concurrentPage] = await Promise.all([siteSessions.bilibiliHome.fetchPage(), siteSessions.bilibiliHome.fetchPage()]);
+  assert(homePage === concurrentPage && homePage.items[0]?.id === 'bilibili:BV1xx411c7mF'
+    && homePage.items[0].authorId === '123' && homePage.items[0].text === '首页推荐视频', 'one authenticated page supplies clean playable cards to concurrent room requests');
+  const restored = await createSiteSessions(siteSessionOptions);
+  assert((await restored.bilibiliHome.fetchPage()).items[0]?.handle === '测试作者', 'closed login window can reuse the stored profile for the feed');
+  restored.close();
+  const confirmed = siteSessions.snapshot().bilibili.lastCheck;
+  assert(confirmed.signedIn && confirmed.at > 0 && Object.keys(confirmed).length === 2, 'only a dated boolean is persisted');
+  biliResponse = { code: -412, data: { isLogin: false } };
+  await post('/api/site-window/bilibili', { view: 'home' });
+  await waitForState('bilibili', 'unavailable');
+  assert(siteSessions.snapshot().bilibili.lastCheck === confirmed, 'an inconclusive result preserves the dated last check');
+  biliResponse = { code: -101, data: { isLogin: false } };
+  await post('/api/site-window/bilibili', { view: 'home' });
+  await waitForState('bilibili', 'signedOut');
+  let guestRejected = false;
+  try { await siteSessions.bilibiliHome.fetchPage(); } catch (error) { guestRejected = error.message.includes('登录'); }
+  assert(guestRejected, 'an anonymous homepage never becomes an account recommendation');
+  accountControl = 'logged-in-container';
+  await post('/api/site-window/peertube', { view: 'home', instance: 'tilvids.com' });
+  await waitForState('tilvids.com', 'signedIn');
+  assert(!siteSessions.snapshot()['peertube.tv'].lastCheck, 'a PeerTube result is isolated to its instance');
+  youtubeLogin = true;
+  await post('/api/site-window/youtube', { view: 'home' });
+  await waitForState('youtube', 'signedIn');
+  for (const [site, member, guest] of [
+    ['twitch', 'user-menu-item-logout', 'login-button'], ['douyin', 'user-menu-logout', 'top-login-button'],
+    ['tiktok', 'data-e2e="logout"', 'top-login-button'], ['vimeo', '/log_out', '/log_in'],
+  ]) {
+    accountControl = member;
+    await post('/api/site-window/' + site, { view: 'home' });
+    await waitForState(site, 'signedIn');
+    accountControl = guest;
+    await post('/api/site-window/' + site, { view: 'home' });
+    await waitForState(site, 'signedOut');
+  }
+  siteSessions.close();
+  const restarted = await createSiteSessions(siteSessionOptions);
+  assert(restarted.snapshot().bilibili.state === 'idle' && restarted.snapshot().bilibili.lastCheck.signedIn === false,
+    'the next service run restores only the last observation');
+  restarted.close();
   const cookie = await post('/api/x/cookie', { text: 'auth_token=aaa; ct0=bbb' });
   assert(cookie.status === 200 && cookie.json.accepted === 2, 'cookie import returns the count');
   assert(calls.some(([name, text]) => name === 'cookie' && text.includes('auth_token=aaa')), 'cookie text reaches the action');

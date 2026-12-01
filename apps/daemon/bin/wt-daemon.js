@@ -26,6 +26,8 @@ import { XBrowserProvider } from '../src/x-browser.js';
 import { HybridXProvider } from '../src/x-hybrid.js';
 import { runLoginHelper } from '../src/x-login.js';
 import { findBrowserPath } from '../src/cdp-client.js';
+import { createSiteSessions } from '../src/site-session.js';
+import { createComputerController } from '../../../packages/agent-core/src/index.js';
 import {
   DEFAULT_CONFIG,
   applyConfigPatch,
@@ -701,11 +703,12 @@ async function commandStart(flags, runtime) {
   if (!cookies.hasLogin()) {
     runtime.logger.warn('尚未登录 X：运行 wt-daemon login-x 或 set-cookie 后再开始服务');
   }
-  if (!config.serverUrl) {
+  const setupOnly = !config.serverUrl && !flags.once && !flags.noAdmin && config.adminHttp.enabled;
+  if (!config.serverUrl && !setupOnly) {
     throw new Error('未配置站点地址：请在 config.json 填写 serverUrl，或设置 WT_SERVER_URL');
   }
 
-  const health = await hybrid.healthCheck();
+  const health = setupOnly ? { ok: false, reason: '本机设置模式' } : await hybrid.healthCheck();
   runtime.logger.info(health.ok ? 'X 引擎可用' : 'X 引擎当前不可用', {
     engine: health.engine,
     screenName: health.screenName || '',
@@ -717,10 +720,12 @@ async function commandStart(flags, runtime) {
   // of the top-level imports keeps the engine-only commands independent.
   const { startRoomService } = await import('../src/index.js');
   const daemonFetch = createProxiedFetch({ config, logger: runtime.logger });
+  const localController = setupOnly ? createComputerController({ storage, fetch: daemonFetch }) : null;
   const startService = () => startRoomService({
     config,
     storage,
     xProvider: hybrid,
+    bilibiliHome: siteSessions.bilibiliHome,
     logger: runtime.logger,
     fetchImpl: daemonFetch,
     // A token refreshed after a server-side revocation survives a restart.
@@ -735,6 +740,9 @@ async function commandStart(flags, runtime) {
     startedAt: Date.now(),
   };
   const memoryProbe = createMemoryProbe();
+  const siteSessions = await createSiteSessions({
+    dataDir: runtime.dataDir, storage: storage.local, browserPath: () => config.x.browserPath,
+  });
 
   // `wt-daemon stop` reaches the process through the loopback console; this
   // promise lets that request take the same exit path as Ctrl+C.
@@ -746,6 +754,7 @@ async function commandStart(flags, runtime) {
   let clock = null;
   const finish = async () => {
     clock?.stop();
+    siteSessions.close();
     if (admin) await admin.close().catch(() => {});
     if (service) {
       runtime.logger.info('正在退出：先离开所有房间');
@@ -754,6 +763,7 @@ async function commandStart(flags, runtime) {
     runtime.logger.info('wt-daemon 已退出');
   };
   const controller = () => {
+    if (setupOnly) return localController;
     if (!service) throw new Error('电脑端服务尚未就绪');
     return service.controller;
   };
@@ -806,7 +816,11 @@ async function commandStart(flags, runtime) {
   }
 
   const adminActions = {
+    openSite(site, view, instance) {
+      return siteSessions.open(site, view, instance);
+    },
     async reconnect() {
+      if (setupOnly) throw new Error('请先按照「本机服务」里的步骤配对电脑账号');
       direct.invalidateShell();
       await browser.reset();
       await controller().reconnect();
@@ -912,6 +926,7 @@ async function commandStart(flags, runtime) {
     getSettings: () => ({
       settings: controller().computerSettings(),
       defaults: controller().computerDefaults(),
+      writable: !setupOnly,
     }),
     getSiteAccess: site => controller().getSiteAccess(site),
     saveSiteAccess: (site, input) => controller().saveSiteAccess(site, input),
@@ -941,7 +956,7 @@ async function commandStart(flags, runtime) {
   async function adminState() {
     const computer = service
       ? await service.controller.computerState()
-      : { configured: false, running: false, online: false, keyId: '', rooms: [], error: '服务启动中' };
+      : { configured: false, running: false, online: false, keyId: '', rooms: [], error: setupOnly ? '尚未配对' : '服务启动中' };
     const engine = hybrid.state();
     const browserState = browser.engineState();
     const memoryMb = engine.engine === 'browser' && browserState.pid
@@ -969,6 +984,7 @@ async function commandStart(flags, runtime) {
         names: cookies.names(),
         screenName: session.screenName,
       },
+      siteLogins: siteSessions.snapshot(),
       admin: {
         host: config.adminHttp.host,
         port: config.adminHttp.port,
@@ -998,7 +1014,7 @@ async function commandStart(flags, runtime) {
   }
 
   try {
-    service = await startService();
+    if (!setupOnly) service = await startService();
   } catch (error) {
     if (admin) await admin.close().catch(() => {});
     throw error;
@@ -1018,7 +1034,7 @@ async function commandStart(flags, runtime) {
   clock.start();
 
   if (!flags.json) {
-    print(flags, `电脑端已登记（keyId ${service.keyId}），正在服务站点 ${config.serverUrl}`);
+    print(flags, setupOnly ? '本机设置模式：完成电脑账号配对后即可连接房间' : `电脑端已登记（keyId ${service.keyId}），正在服务站点 ${config.serverUrl}`);
     if (admin) print(flags, `本地控制台 ${admin.url}`);
     print(flags, '按 Ctrl+C 退出');
   }

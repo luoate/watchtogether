@@ -116,11 +116,11 @@ export default function Home({ account, onLogout }) {
           <p className="eyebrow">远程同步放映</p>
           <h1>一台电脑解析，<br />所有设备同看</h1>
           <p className="entry-lede">
-            Chrome 扩展从 X 取视频、搜索和推荐流。房间消息
-            <span className="term">端到端加密</span>，视频直连 X CDN，不经过服务器。
+            从哔哩哔哩、YouTube、X 等站点找片，加入同一个待播队列。
+            私人房间的消息<span className="term">端到端加密</span>。
           </p>
           <ol className="steps">
-            <li>电脑端用预设账号登录，在主页配对扩展一次，之后保持在线</li>
+            <li>连接电脑端服务或 Chrome 扩展，让电脑在线找片</li>
             <li>创建房间，电脑端自动接管视频解析和队列</li>
             <li>一起看时把链接发给对方，播放与进度保持同步</li>
           </ol>

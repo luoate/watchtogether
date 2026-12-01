@@ -2,6 +2,7 @@
 // reorder/remove controls, and the per-item favorite toggle.
 
 import { memo, useEffect, useRef, useState } from 'react';
+import AuthorAction from './AuthorAction.jsx';
 import { followKey } from '@wt/shared';
 import { Icon } from '../../icons.jsx';
 
@@ -84,21 +85,8 @@ function QueuePanel({
                   <span>@{item.handle || item.id}<small>{index === queueCursor ? '当前播放' : index < queueCursor ? '已播' : item.text || item.id}</small></span>
                 </button>
                 <div className="queue-manager-buttons">
-                  {(!item.platform || ['x', 'youtube'].includes(item.platform)) && (item.handle || item.channelId) ? (() => {
-                    const followed = followHandles?.has(followKey(item));
-                    return (
-                      <button
-                        type="button"
-                        className={`text-button follow-author-toggle${followed ? ' active' : ''}`}
-                        onClick={() => onToggleFollowAuthor(item)}
-                        aria-pressed={followed}
-                        title={followed ? `取消关注 @${item.handle}` : `关注 @${item.handle}`}
-                      >
-                        <Icon name={followed ? 'user-check' : 'user-plus'} size={13} />
-                        {followed ? '已关注' : '关注'}
-                      </button>
-                    );
-                  })() : null}
+                  <AuthorAction item={item} followed={followHandles?.has(followKey(item))}
+                    onToggle={onToggleFollowAuthor} className="text-button follow-author-toggle" />
                   <button
                     type="button"
                     className={`text-button favorite-toggle${favoriteIds.has(item.id) ? ' active' : ''}`}

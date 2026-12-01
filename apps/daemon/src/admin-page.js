@@ -74,6 +74,8 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
   header { display: flex; align-items: center; gap: 12px; padding: 18px 24px;
     border-bottom: 1px solid var(--line); background: var(--panel); }
+  .header-settings { color: var(--accent); font-size: 13px; font-weight: 650; white-space: nowrap; }
+  #settingsSection details > .grid { margin-top: 12px; }
   header h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: .01em; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.on { background: var(--accent); } .dot.off { background: var(--bad); }
@@ -131,6 +133,11 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     color: var(--muted); }
   details[open] summary { margin-bottom: 10px; }
   @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
+  .console-nav { display: flex; gap: .3rem; flex-wrap: wrap; max-width: 980px; margin: 16px auto 0; padding: 0 24px; }
+  .console-nav a { color: var(--muted); font-weight: 600; padding: .55rem .9rem; text-decoration: none; border-radius: 7px; }
+  .console-nav a[aria-current="page"] { background: var(--accent); color: var(--bg); }
+  main > section[hidden] { display: none; }
+  @media (max-width: 520px) { .console-nav { padding: 0 12px; gap: 2px; } .console-nav a { padding: .55rem .5rem; } }
 ${siteSettingsCss}
 </style>
 </head>
@@ -142,12 +149,45 @@ ${siteSettingsCss}
   <span style="flex:1"></span>
   <span id="clock" class="chip"></span>
 </header>
+<nav class="console-nav" aria-label="电脑端控制台">
+  <a href="#settingsSection">各网站配置</a>
+  <a href="#policy">推荐与房间</a>
+  <a href="#service">本机服务</a>
+  <a href="#diagnostics">运行诊断</a>
+</nav>
 <main>
   <section id="restartBanner" class="banner" hidden>
     <strong>以下修改需重启后台服务后生效：</strong><span id="restartFields"></span>
   </section>
 
-  <section>
+  <section class="wide" id="settingsSection" data-view="settingsSection" aria-labelledby="siteSettingsTitle">
+    <h2 id="siteSettingsTitle">各网站配置</h2>
+    <p class="hint">选择视频来源，登录账号或编辑本站片单。登录在本机生效；片单和推荐条数保存后同步到房间。</p>
+    <p class="hint" id="pairingHint" hidden>可以先登录视频站点。要保存片单并在房间使用，请先<a href="#service">配对这台电脑</a>。</p>
+    <div class="site-disclosure"><div id="site-settings"></div></div>
+    <div class="row">
+      <button id="btnSaveSettings" class="primary" disabled>保存站点设置</button>
+    </div>
+    <div id="settingsMsg" class="msg" role="status"></div>
+  </section>
+  <section id="policy" data-view="policy" class="wide" hidden>
+      <h2>推荐与房间策略设置</h2>
+      <p class="hint">这些是所有站点共用的默认值。单个站点填写的值优先生效。</p>
+      <div class="grid">
+${SETTINGS_COMMON_HTML}
+      </div>
+      <details>
+        <summary>高级参数</summary>
+        <div class="grid">
+${SETTINGS_ADVANCED_HTML}
+        </div>
+      </details>
+      <div class="row"><button id="btnSavePolicy" class="primary" disabled>保存通用设置</button>
+        <button id="btnResetSettings" disabled>恢复通用默认值</button></div>
+      <div id="policyMsg" class="msg" role="status"></div>
+  </section>
+
+  <section id="diagnostics" data-view="diagnostics" hidden>
     <h2>运行总览</h2>
     <dl>
       <dt>站点</dt><dd id="serverUrl">—</dd>
@@ -158,7 +198,7 @@ ${siteSettingsCss}
     </dl>
   </section>
 
-  <section>
+  <section data-view="diagnostics" hidden>
     <h2>X 引擎</h2>
     <dl>
       <dt>引擎</dt><dd id="engine">—</dd>
@@ -177,7 +217,7 @@ ${siteSettingsCss}
     <div class="row"><button id="btnCookie">导入 Cookie</button></div>
   </section>
 
-  <section>
+  <section data-view="diagnostics" hidden>
     <h2>YouTube 解析</h2>
     <dl>
       <dt>状态</dt><dd id="ytStatus">可用（匿名 InnerTube / oEmbed / RSS）</dd>
@@ -190,7 +230,7 @@ ${siteSettingsCss}
     <div id="ytMsg" class="msg"></div>
   </section>
 
-  <section class="wide">
+  <section class="wide" data-view="diagnostics" hidden>
     <h2>活跃房间</h2>
     <table>
       <thead><tr><th>房间</th><th>模式</th><th>人数</th><th>状态</th><th>最近错误</th></tr></thead>
@@ -198,28 +238,12 @@ ${siteSettingsCss}
     </table>
   </section>
 
-  <section class="wide" id="settingsSection">
-    <h2>推荐与房间策略设置</h2>
-    <p class="hint">这些设置属于账号，保存后同步到所有房间：在线房间立即生效，其他设备下次进入房间时生效。</p>
-    <div class="grid">
-${SETTINGS_COMMON_HTML}
-    </div>
-    <details class="site-disclosure"><summary>分站点设置与片单 · 登录与授权</summary><div id="site-settings"></div></details>
-    <details>
-      <summary>高级参数</summary>
-      <div class="grid">
-${SETTINGS_ADVANCED_HTML}
-      </div>
-    </details>
-    <div class="row">
-      <button id="btnSaveSettings" class="primary">保存设置</button>
-      <button id="btnResetSettings">恢复默认（保留话题）</button>
-    </div>
-    <div id="settingsMsg" class="msg"></div>
-  </section>
-
-  <section class="wide">
+  <section class="wide" id="service" data-view="service" hidden>
     <h2>本机服务与 X 引擎配置</h2>
+    <div id="setupHelp" hidden>
+      <p class="hint">首次配对时，在 daemon 目录依次运行以下命令。初始化时填写 WatchTogether 站点地址和电脑账号。命令会沿用这次登录视频站点时使用的资料目录。</p>
+      <pre id="setupCommands"></pre>
+    </div>
     <p class="hint">保存后写入本机 config.json。标「实时生效」的立即应用；标「需重启」的要重启 wt-daemon。</p>
     <details open>
       <summary>代理与电脑端轮询</summary>
@@ -244,7 +268,7 @@ ${SETTINGS_ADVANCED_HTML}
         </label>
       </div>
     </details>
-    <details open>
+    <details>
       <summary>X 引擎与限流</summary>
       <div class="grid">
         <label class="field"><span>引擎模式</span>
@@ -306,7 +330,7 @@ ${SETTINGS_ADVANCED_HTML}
     <div id="configMsg" class="msg"></div>
   </section>
 
-  <section>
+  <section class="wide" data-view="diagnostics" hidden>
     <h2>日志与控制</h2>
     <div class="row" style="margin-top:0">
       <button id="btnReconnect">手动重连</button>
@@ -319,6 +343,18 @@ ${SETTINGS_ADVANCED_HTML}
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
+  function selectView() {
+    var links = Array.from(document.querySelectorAll('.console-nav a'));
+    var current = links.find(link => link.hash === location.hash) || links[0];
+    links.forEach(link => {
+      if (link === current) link.setAttribute('aria-current','page');
+      else link.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('[data-view]').forEach(section => { section.hidden = '#' + section.dataset.view !== current.hash; });
+      window.scrollTo(0, 0);
+    if (current.hash === '#diagnostics') loadLogs();
+  }
+  window.addEventListener('hashchange', selectView);
   function text(id, value) { $(id).textContent = value === undefined || value === null || value === '' ? '—' : String(value); }
   function say(id, message, kind) {
     var el = $(id); el.textContent = message || '';
@@ -344,8 +380,19 @@ ${SETTINGS_ADVANCED_HTML}
     if (state.engine === 'browser') return '无头浏览器兜底' + (state.degradeReason ? '（' + state.degradeReason + '）' : '');
     return '纯 Node 直连';
   }
+  var siteLogins, displayLogin;
   function render(state) {
+    siteLogins = state.siteLogins;
+    if (displayLogin) displayLogin(siteLogins);
     var computer = state.computer || {};
+    $('setupHelp').hidden = Boolean(state.serverUrl);
+    if (!state.serverUrl && state.dataDir) {
+      var launcher = /^[A-Za-z]:/.test(state.dataDir) ? '.\\\\wt-daemon.cmd' : 'wt-daemon';
+      $('setupCommands').textContent = ['stop','init','start'].map(command =>
+        launcher + ' ' + command + ' --data-dir "' + state.dataDir + '"').join('\\n');
+    }
+    $('pairingHint').hidden = Boolean(state.serverUrl);
+    $('btnReconnect').hidden = !state.serverUrl;
     var x = state.x || {};
     var engine = state.engine || {};
     var browser = engine.browser || {};
@@ -383,11 +430,21 @@ ${SETTINGS_ADVANCED_HTML}
   }
   async function refresh() {
     try { render(await api('/api/state')); }
-    catch (error) { $('dot').className = 'dot off'; text('chip', '本页面已断开'); }
+    catch (error) {
+      $('dot').className = 'dot off'; text('chip', '本页面已断开');
+      siteLogins = null;
+      if (displayLogin) displayLogin(siteLogins);
+    }
   }
   function mountAccess(root) {
     return (${bindSiteAccess.toString()})(root, ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)}, {
       status: site => api('/api/site-access/' + site),
+      openSite: (site, view, instance) => api('/api/site-window/' + site, { method: 'POST', body: JSON.stringify({ view, instance }) }),
+      watchLogin: (key, display) => {
+        displayLogin = values => display(values === null ? { state: 'offline' } : values && values[key]);
+        displayLogin(siteLogins);
+        return () => { displayLogin = null; };
+      },
       save: (site, input) => api('/api/site-access/' + site, { method: 'PUT', body: JSON.stringify(input) }),
       loginX: async () => {
         const result = await api('/api/x/login', { method: 'POST', body: '{}' });
@@ -398,9 +455,10 @@ ${SETTINGS_ADVANCED_HTML}
   }
   var siteEditor = (${bindSiteSettings.toString()})(document.getElementById('site-settings'), ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)}, mountAccess);
   function settingsInputs() { return document.querySelectorAll('[data-setting]'); }
-  function fillSettings(settings) {
+  function fillSettings(settings, scope) {
     var values = settings || {};
-    siteEditor.fill(values.sites);
+    if (scope !== 'policy') siteEditor.fill(values.sites);
+    if (scope === 'sites') return;
     Array.prototype.forEach.call(settingsInputs(), function (el) {
       var path = el.getAttribute('data-setting');
       var type = el.getAttribute('data-type');
@@ -431,7 +489,17 @@ ${SETTINGS_ADVANCED_HTML}
     try {
       var data = await api('/api/settings');
       fillSettings(data.settings || {});
-    } catch (error) { say('settingsMsg', '读取设置失败：' + error.message, 'err'); }
+      document.querySelectorAll('#site-settings .site-toggle input, #site-settings .site-prefs input, #site-settings .site-prefs textarea, [data-setting]').forEach(input => {
+        input.disabled = data.writable === false;
+      });
+      ['btnSaveSettings','btnSavePolicy','btnResetSettings'].forEach(id => { $(id).disabled = data.writable === false; });
+      if (data.writable === false) {
+        ['settingsMsg','policyMsg'].forEach(id => say(id, '可在本机登录站点。同步设置需要先配对电脑账号，步骤见「本机服务」。'));
+      }
+    } catch (error) {
+      ['settingsMsg','policyMsg'].forEach(id => say(id, '正在重新读取设置。' + error.message, 'err'));
+      setTimeout(loadSettings, 3000);
+    }
   }
   var CONFIG_LABELS = {
     'adminHttp.enabled': '控制台开关',
@@ -586,30 +654,35 @@ ${SETTINGS_ADVANCED_HTML}
       refresh();
     }).catch(function (error) { say('xMsg', error.message, 'err'); });
   };
-  $('btnSaveSettings').onclick = function () {
-    run(this, 'settingsMsg', async function () {
-      say('settingsMsg', '正在保存…');
-      var data = await api('/api/settings', { method: 'PUT', body: JSON.stringify(collectSettings()) });
-      fillSettings(data.settings || {});
-      say('settingsMsg', '已保存，在线房间已同步', 'ok');
-    }).catch(function (error) { say('settingsMsg', '保存失败：' + error.message, 'err'); });
-  };
+  async function saveScope(scope, reset) {
+    var msg = scope === 'sites' ? 'settingsMsg' : 'policyMsg';
+    var buttons = ['btnSaveSettings','btnSavePolicy','btnResetSettings'];
+    buttons.forEach(id => { $(id).disabled = true; });
+    try {
+      say(msg, '正在保存…');
+      var current = await api('/api/settings');
+      var draft = collectSettings();
+      var next = scope === 'sites' ? Object.assign({}, current.settings, {sites: draft.sites})
+        : Object.assign({}, reset ? current.defaults : draft, {sites: current.settings.sites});
+      if (reset) next.exploreTopics = current.settings.exploreTopics;
+      var data = await api('/api/settings', { method: 'PUT', body: JSON.stringify(next) });
+      fillSettings(data.settings, scope);
+      say(msg, '已保存，在线房间已同步', 'ok');
+    } catch (error) { say(msg, '保存失败：' + error.message, 'err'); }
+    finally { buttons.forEach(id => { $(id).disabled = false; }); }
+  }
+  $('btnSaveSettings').onclick = () => saveScope('sites');
+  $('btnSavePolicy').onclick = () => saveScope('policy');
   $('btnResetSettings').onclick = function () {
-    if (!window.confirm('把所有推荐与房间参数恢复默认（保留探索话题），继续？')) return;
-    run(this, 'settingsMsg', async function () {
-      say('settingsMsg', '正在恢复…');
-      var data = await api('/api/settings/reset', { method: 'POST', body: JSON.stringify({ keepTopics: true }) });
-      fillSettings(data.settings || {});
-      say('settingsMsg', '已恢复默认，在线房间已同步', 'ok');
-    }).catch(function (error) { say('settingsMsg', '恢复失败：' + error.message, 'err'); });
+    if (window.confirm('恢复通用策略默认值？已保存的探索话题和各站点配置会保留。')) saveScope('policy', true);
   };
   $('btnLogs').onclick = loadLogs;
   refresh();
   loadSettings();
   loadConfig();
-  loadLogs();
+  selectView();
   setInterval(refresh, 3000);
-  setInterval(loadLogs, 10000);
+  setInterval(() => { if (location.hash === '#diagnostics' && !document.hidden) loadLogs(); }, 10000);
 })();
 </script>
 </body>

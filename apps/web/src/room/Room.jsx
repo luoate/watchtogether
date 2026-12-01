@@ -22,7 +22,8 @@ import { createValueStore } from './position-store.js';
 import { createEnvelopeLog } from './envelope-log.js';
 import { useEvent } from './useEvent.js';
 import { dispatchRoomEvent } from './handlers.js';
-import { sitePlayer } from '@wt/shared';
+import { sitePlayer, SITE_NAMES } from '@wt/shared';
+import AuthorAction from './components/AuthorAction.jsx';
 import { createSiteShim } from './site-player.js';
 import { createYouTubeShim, isYouTubeItem } from './media-shim.js';
 import { RoomDialog } from '../RoomDialog.jsx';
@@ -105,6 +106,13 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
   // videoRef.current points at either this element or the YouTube shim.
   const videoElementRef = useRef(null);
   const playerRef = useRef(null);
+  const [infoHidden, setInfoHidden] = useState(() => {
+    try { return localStorage.getItem('wt:hide-video-info') === '1'; } catch { return false; }
+  });
+  const toggleInfo = useCallback(() => setInfoHidden(value => !value), []);
+  useEffect(() => {
+    try { localStorage.setItem('wt:hide-video-info', infoHidden ? '1' : '0'); } catch { /* Optional preference. */ }
+  }, [infoHidden]);
   const currentItemRef = useRef(null);
   const replayingRef = useRef(false);
   // Playback source for discovery + bare-id parsing. Kept in a ref too so
@@ -736,12 +744,12 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
   useEffect(() => {
     if (!isSoloRoom || !joined || !agentConnected || libraryState !== 'ready'
-      || roomInfo?.ownerUserId !== user.id || !topics.length
+      || roomInfo?.ownerUserId !== user.id || (!topics.length && !(platform === 'bilibili' && recommendation.settings.bilibiliHomeSupported))
       || initialQueueRoomRef.current === roomId) return;
     if (queueRef.current.length || currentItemRef.current) return;
     initialQueueRoomRef.current = roomId;
     void requestInitialQueue();
-  }, [isSoloRoom, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics]);
+  }, [isSoloRoom, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics, platform, recommendation.settings.bilibiliHomeSupported]);
 
   // Socket.IO reconnects transient failures itself. Nudge it on browser wake
   // and network restoration in case a suspended tab missed its reconnect timer.
@@ -1065,14 +1073,22 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
 
           {currentItem ? (
             <>
-              {nativeSite ? <section className="native-site-player" aria-label={embeddedSite.label}>
+              {nativeSite ? <section ref={playerRef} className={'native-site-player' + (theater ? ' theater' : '')} aria-label={embeddedSite.label}>
                 {localPlaybackEnabled && <iframe key={currentItem.id} src={embeddedSite.embed} title={embeddedSite.label + ' 播放器'} allow="autoplay; fullscreen; picture-in-picture" allowFullScreen />}
                 <div className="native-site-actions">
-                  <span>{localPlaybackEnabled ? '房间同步选片，播放进度由每个人单独控制。' : '本机播放已关闭'}</span>
+                  <button type="button" aria-pressed={infoHidden} onClick={toggleInfo}>{infoHidden ? '显示简介' : '隐藏简介'}</button>
+                  <button type="button" onClick={toggleFullscreen}>{isFullscreen || theater ? '退出全屏' : '全屏播放'}</button>
+                  <AuthorAction item={currentItem} onToggle={onToggleFollowAuthor} />
+                  <button type="button" aria-pressed={favoriteActive} onClick={favoriteCurrentItem}>{favoriteActive ? '已收藏' : '收藏'}</button>
                   <a href={embeddedSite.url} target="_blank" rel="noreferrer">在{embeddedSite.label}打开</a>
                   <button type="button" onClick={() => queuePrev()} disabled={queueCursor < 1}>上一条</button>
                   <button type="button" onClick={() => queueNext()} disabled={!nextItem}>下一条</button>
                 </div>
+                {!infoHidden && <div className="native-site-caption">
+                  <strong>{currentItem.text || embeddedSite.label}</strong>
+                  {currentItem.handle && <span>{currentItem.handle}</span>}
+                  <small>{localPlaybackEnabled ? '房间同步选片，各自控制播放进度' : '本机播放已关闭'}</small>
+                </div>}
               </section> : <Player
                 videoRef={videoRef}
                 onVideoRef={bindVideoElement}
@@ -1124,6 +1140,8 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                 qualityPref={qualityPref}
                 localRate={isSoloRoom ? localRate : 1}
                 favoriteActive={favoriteActive}
+                infoHidden={infoHidden}
+                toggleInfo={toggleInfo}
                 followAuthorActive={Boolean(currentItem?.handle || currentItem?.channelId)
                   && followHandles.has(followKey(currentItem))}
                 exploreNextBusy={exploreNextBusy}
@@ -1167,11 +1185,11 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                   </div>
                 ) : null}
 
-                <article className={`now-playing${captionExpanded ? ' is-expanded' : ''}`}>
+                {!infoHidden && !nativeSite && <article className={`now-playing${captionExpanded ? ' is-expanded' : ''}`}>
                   <div className="now-head">
-                    <strong>@{currentItem.handle || 'unknown'}</strong>
+                    <strong>{currentItem.handle ? '@' + currentItem.handle : SITE_NAMES[currentItem.platform] || '视频'}</strong>
                     <span className="meta">
-                      {currentItem.variants.length} 档清晰度
+                      {currentItem.variants.length ? currentItem.variants.length + ' 档清晰度' : SITE_NAMES[currentItem.platform]}
                       {variant ? ` · ${Math.round((variant.bitrate || 0) / 1000)} kbps` : ''}
                     </span>
                     <button
@@ -1198,7 +1216,7 @@ export default function Room({ roomId, account, onLogout, shell = '' }) {
                   ) : (
                     <p className="muted">这条视频没有文字内容</p>
                   )}
-                </article>
+                </article>}
               </div>
             </>
           ) : (

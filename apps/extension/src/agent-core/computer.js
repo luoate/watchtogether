@@ -43,6 +43,7 @@ function validateComputerConfig(input) {
 export function createComputerController({
   storage,
   xProvider = null,
+  bilibiliHome = null,
   fetch: fetchImpl = globalThis.fetch,
   logger = null,
   now = Date.now,
@@ -71,6 +72,7 @@ export function createComputerController({
   const roomAgentOptions = {
     storage,
     xProvider,
+    bilibiliHome,
     settings: settingsStore,
     fetch: fetchImpl,
     logger,

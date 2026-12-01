@@ -139,6 +139,9 @@ const paths = {
   maximize: (
     <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3" />
   ),
+  captions: (
+    <><rect x="3" y="5" width="18" height="14" rx="3" /><path d="M7 11h4m3 0h3M7 15h10" /></>
+  ),
   'picture-in-picture': (
     <>
       <path d="M21 9V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4" />

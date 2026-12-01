@@ -84,16 +84,8 @@ export function bindSiteSettings(root, names, instances, mountAccess) {
 
 // Also embedded as a standalone function in the daemon's loopback console.
 export function bindSiteAccess(root, names, instances, api) {
-  const urls = {
-    x: 'https://x.com/i/flow/login',
-    youtube: 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F',
-    bilibili: 'https://passport.bilibili.com/login',
-    douyin: 'https://www.douyin.com/',
-    tiktok: 'https://www.tiktok.com/login',
-    twitch: 'https://www.twitch.tv/login',
-    vimeo: 'https://vimeo.com/log_in',
-  };
   let active = '';
+  let stopWatching;
   function element(tag, label) {
     const el = document.createElement(tag);
     el.textContent = label;
@@ -127,6 +119,8 @@ export function bindSiteAccess(root, names, instances, api) {
     const key = site === 'peertube' ? host : site;
     if (active === key) return;
     active = key;
+    stopWatching?.();
+    stopWatching = null;
     root.replaceChildren();
     const label = names[site];
     const note = element('p', '');
@@ -148,13 +142,59 @@ export function bindSiteAccess(root, names, instances, api) {
       account.append(element('p', '使用 X 账号为电脑端找片。'), login, note);
       return;
     }
-    const href = site === 'peertube' ? 'https://' + host + '/login' : urls[site];
     const caption = site === 'douyin' ? '打开抖音并点「登录」' : '登录 ' + label + (site === 'peertube' ? ' · ' + host : '');
-    const login = link(caption, href);
-    login.className = 'site-login';
-    account.append(element('p', site === 'x'
-      ? '扩展会使用当前浏览器的 X 会话找片。'
-      : '在当前浏览器登录原站观看。房间成员各自登录。'), login);
+    if (api.openSite) {
+      const login = button(caption);
+      login.className = 'site-login';
+      const home = button('打开并检查登录状态');
+      const actions = element('div', '');
+      actions.className = 'site-actions';
+      actions.append(login, home);
+      const feedback = element('p', '');
+      feedback.setAttribute('role', 'status');
+      const status = element('p', '');
+      status.setAttribute('role', 'status');
+      account.append(status);
+      stopWatching = api.watchLogin(key, value => {
+        const last = value?.lastCheck;
+        const history = last ? '上次核验' + (last.signedIn ? '已登录' : '未登录') + '（' + new Date(last.at).toLocaleString() + '）' : '';
+        const labels = {
+          checking: '正在核验登录状态…',
+          waiting: '等待返回本站 · 请在专用窗口完成登录',
+          signedIn: site === 'bilibili' ? '已登录 · 哔哩哔哩已确认' : '已登录 · 本站页面已显示账号',
+          signedOut: '未登录 · 完成登录后会自动更新',
+          unavailable: site === 'bilibili' ? '暂时无法核验，请保持本站页面打开，稍后将自动重试。'
+            : '暂未识别账号状态。请打开原站的账号菜单，控制台会重新检查。',
+          closed: history || '窗口已关闭，本次登录尚未确认。',
+          idle: history || '尚未核验登录状态',
+          offline: '电脑端连接中断，当前状态未知',
+        };
+        let label = labels[value?.state] || '正在读取账号状态…';
+        if (history && (value.state === 'unavailable' || value.state === 'waiting')) label += ' ' + history;
+        if (status.textContent !== label) status.textContent = label;
+        status.dataset.state = value?.state === 'signedIn' ? 'ready' : '';
+      });
+      account.append(element('p', site === 'bilibili'
+        ? '登录后，房间「找片 → 哔哩哔哩 → 账号首页推荐」可读取这个账号首页的视频。关键词搜索使用本站片单。'
+        : '在专用窗口完成登录，看到上方显示「已登录」后即可关闭。以前登录过可直接检查。'), actions, feedback);
+      async function open(view) {
+        login.disabled = home.disabled = true;
+        feedback.textContent = '正在打开浏览器…';
+        try {
+          await api.openSite(site, view, site === 'peertube' ? host : undefined);
+          feedback.textContent = '';
+        } catch (error) { feedback.textContent = error.message; }
+        finally { login.disabled = home.disabled = false; }
+      }
+      login.onclick = () => open('login');
+      home.onclick = () => open('home');
+    } else {
+      const login = link(caption, api.siteAccountUrl(site, 'login', host));
+      login.className = 'site-login';
+      account.append(element('p', site === 'x'
+        ? '扩展会使用当前浏览器的 X 会话找片。'
+        : '在当前浏览器登录原站观看。房间成员各自登录。'), login);
+    }
     if (!['twitch', 'vimeo'].includes(site)) return;
 
     const auth = element('div', '');

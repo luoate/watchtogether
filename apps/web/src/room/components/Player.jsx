@@ -8,6 +8,7 @@ import { memo, useEffect, useRef, useSyncExternalStore } from 'react';
 import { START_GRACE_MS } from '../../playback-sync.js';
 import { bufferedAhead } from '../../room-sync.js';
 import { Icon } from '../../icons.jsx';
+import AuthorAction from './AuthorAction.jsx';
 import { StageTrack } from '../../stage/StageTrack.jsx';
 import { formatTime } from '../../utils/time.js';
 
@@ -31,7 +32,7 @@ function Player({
   localRate,
   // Native video fullscreen availability (iPhone Safari only)
   nativeFullscreenAvailable, nativeFullscreenActive,
-  favoriteActive, followAuthorActive, exploreNextBusy, agentConnected,
+  favoriteActive, followAuthorActive, exploreNextBusy, agentConnected, infoHidden, toggleInfo,
   queueLength, queueCursor, maxQueueItems, exploreNextLimit,
   syncLabel, syncTone, syncTitle,
 }) {
@@ -460,16 +461,10 @@ function Player({
               </>
             )}
             {stageMode && !isFullscreen && !theater && <button type="button" className="icon-button feed-chat" onClick={() => api.current.openChat()} aria-label="房间聊天"><Icon name="message" size={18} /></button>}
-            <button
-              type="button"
-              className={`icon-button follow-author-icon${followAuthorActive ? ' active' : ''}`}
-              onClick={() => api.current.toggleFollowAuthor(currentItem)}
-              disabled={!currentItem?.handle || (currentItem.platform && !['x','youtube'].includes(currentItem.platform))}
-              title={followAuthorActive ? `取消关注 @${currentItem?.handle || ''}` : `关注 @${currentItem?.handle || ''}，在“关注”里看新视频`}
-              aria-label={followAuthorActive ? '取消关注这个作者' : '关注这个作者'}
-              aria-pressed={followAuthorActive}
-            >
-              <Icon name={followAuthorActive ? 'user-check' : 'user-plus'} size={17} />
+            <AuthorAction item={currentItem} followed={followAuthorActive} onToggle={api.current.toggleFollowAuthor} className="icon-button follow-author-icon" compact />
+            <button type="button" className="icon-button info-toggle" onClick={toggleInfo} aria-pressed={infoHidden}
+              title={infoHidden ? '显示简介' : '隐藏简介'} aria-label={infoHidden ? '显示简介' : '隐藏简介'}>
+              <Icon name="captions" size={17} />
             </button>
             <button
               type="button"
@@ -551,7 +546,7 @@ function Player({
                       className={`menu-item${qualityPref === 'auto' ? ' active' : ''}`}
                       onClick={() => api.current.chooseQuality('auto')}
                     >
-                      <span>优先高清</span>
+                      <span>优先高清 · 最高 1080p</span>
                       {qualityPref === 'auto' ? <Icon name="check" size={15} /> : null}
                     </button>
                     <button

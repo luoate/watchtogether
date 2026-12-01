@@ -1,11 +1,13 @@
 import React, { memo } from 'react';
 import { Icon } from './icons.jsx';
+import AuthorAction from './room/components/AuthorAction.jsx';
 import { followKey, recommendationSourceLabel } from '@wt/shared';
 
 // One shared candidate batch. Nothing here touches the queue or playback by
 // itself: every action is an explicit click and is broadcast to the room.
 function RecommendationPanelView({
   state,
+  platform,
   agentConnected,
   currentId,
   queueIds,
@@ -32,6 +34,12 @@ function RecommendationPanelView({
       <div className="recommend-head">
         <span className="meta">视频推荐</span>
         <div className="recommend-refresh">
+          {platform === 'bilibili' && state.settings?.bilibiliHomeSupported && (
+            <button type="button" className="text-button" disabled={!agentConnected || busy}
+              onClick={() => onRefresh('account')} title="读取已配对电脑上登录的 B 站账号首页">
+              账号首页推荐
+            </button>
+          )}
           <button
             type="button"
             className="text-button"
@@ -110,9 +118,9 @@ function RecommendationPanelView({
                 <div className="recommend-body">
                   <span className="recommend-source">{recommendationSourceLabel(item.recommendSource)}</span>
                   <span className="recommend-title" title={item.text || item.id}>
-                    @{item.handle || item.id}
+                    {item.handle ? '@' + item.handle : item.text || item.id}
                   </span>
-                  {item.text ? <small className="recommend-text">{item.text}</small> : null}
+                  {item.handle && item.text ? <small className="recommend-text">{item.text}</small> : null}
                   <div className="recommend-buttons">
                     <button
                       type="button"
@@ -122,18 +130,7 @@ function RecommendationPanelView({
                     >
                       {inQueue ? '已在队列' : '加入待播'}
                     </button>
-                    {item.handle ? (
-                      <button
-                        type="button"
-                        className={`text-button follow-author-toggle${followed ? ' active' : ''}`}
-                        onClick={() => onToggleFollow(item)}
-                        aria-pressed={followed}
-                        title={followed ? `取消关注 @${item.handle}` : `关注 @${item.handle}，之后在“关注”里看新视频`}
-                      >
-                        <Icon name={followed ? 'user-check' : 'user-plus'} size={13} />
-                        {followed ? '已关注' : '关注'}
-                      </button>
-                    ) : null}
+                    <AuthorAction item={item} followed={followed} onToggle={onToggleFollow} className="text-button follow-author-toggle" />
                     <button
                       type="button"
                       className="text-button queue-remove"

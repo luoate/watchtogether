@@ -330,14 +330,18 @@ export class PollingAgent {
   send(raw) {
     const message = JSON.parse(raw);
     if (message.type === 'agent:hello') {
+      let joined;
+      const ready = new Promise(resolve => { joined = resolve; });
       this.session = new PollSession(this.base, { ...message, kind: 'agent', clientId: this.clientId }, {
         fetch: this.fetch,
-        join: () => { this.readyState = 1; },
+        join: () => { this.readyState = 1; joined(true); },
         update: async snapshot => { for (const envelope of snapshot.envelopes) this.onmessage?.({ data: JSON.stringify({ type: 'agent:msg', envelope }) }); },
         reconnect: () => { this.readyState = 1; },
         error: error => { this.readyState = 0; this.onerror?.(error); },
-        closed: error => { this.readyState = 3; this.onclose?.({ code: error.status === 404 ? 4004 : error.status === 403 ? 4003 : 4005, reason: error.message }); },
+        closed: error => { joined(false); this.readyState = 3; this.onclose?.({ code: error.status === 404 ? 4004 : error.status === 403 ? 4003 : 4005, reason: error.message }); },
       });
+      this.session.controller.signal.addEventListener('abort', () => joined(false), { once: true });
+      return ready;
     } else if (message.type === 'agent:msg') {
       return this.session?.send(message.envelope).catch(error => this.onerror?.(error));
     }

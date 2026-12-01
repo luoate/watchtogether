@@ -33,7 +33,7 @@ export const EXPLORE_TOPICS = Object.freeze([
   'science', 'comedy', 'skateboarding', 'satisfying',
 ]);
 
-const SOURCE_ORDER = ['interest', 'related', 'explore'];
+const SOURCE_ORDER = ['interest', 'related', 'explore', 'account'];
 const MODES = ['mixed', 'similar', 'explore'];
 const DEFAULT_MIXED_WEIGHTS = Object.freeze({ interest: 40, related: 30, explore: 30 });
 
@@ -431,6 +431,7 @@ export function recommendationSourceLabel(source) {
   const topic = String(source?.topic || '').trim();
   if (kind === 'interest') return topic ? `兴趣 · ${topic}` : '兴趣';
   if (kind === 'related') return '相似视频';
+  if (kind === 'account') return 'B 站账号首页';
   if (kind === 'explore') return topic ? `探索 · ${topic}` : '探索';
   return '推荐';
 }

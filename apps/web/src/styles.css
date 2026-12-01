@@ -5529,7 +5529,7 @@ html[data-theme="light"] .stage-ambient {
   .stage-shell .topbar .invite-button span { display: inline; font-size: 12px; }
   .stage-shell .topbar .agent-state { display: none; }
   .stage-shell .transport-group.end .feed-chat { display: grid; order: 3; }
-  .stage-shell:not(.stage-fullscreen) .transport-group.end > :is(.follow-author-icon,.explore-next-button,.follow-button,.fullscreen-button,.native-fullscreen-button) { display: none; }
+  .stage-shell:not(.stage-fullscreen) .transport-group.end > :is(.explore-next-button,.follow-button,.native-fullscreen-button) { display: none; }
   .stage-shell .transport-group.end button { min-width: 44px; min-height: 44px; }
   .stage-shell .stage-dock .now-playing { border: 0; background: transparent; box-shadow: none; }
   .stage-shell .stage-dock .now-head .favorite-toggle { display: none; }
@@ -5562,4 +5562,16 @@ html[data-theme="light"] .stage-ambient {
 .native-site-player iframe { width: 100%; height: min(66dvh, 70vw); min-height: 240px; border: 0; }
 .native-site-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; padding: .75rem 1rem; }
 .native-site-actions a { color: inherit; }
+.native-site-actions :is(button,a) { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; min-height: 40px; padding: 0 .7rem; border: 1px solid #515158; border-radius: .6rem; color: #fff; background: #232329; text-decoration: none; font: inherit; }
+.native-site-actions button:disabled { opacity: .45; }
+.native-site-caption { display: grid; gap: .3rem; padding: 0 1rem 1rem; }
+.native-site-caption small { color: #bbb; }
+.native-site-player:is(:fullscreen,.theater) { height: 100dvh; overflow-y: auto; }
+.native-site-player.theater { position: fixed; inset: 0; z-index: 90; }
+.native-site-player:is(:fullscreen,.theater) iframe { height: min(75dvh, 80vw); }
+.stage-shell .stage:has(.native-site-player) .stage-dock:empty { display: none; }
+.stage-shell .transport-group.end :is(.follow-author-icon,.info-toggle,.fullscreen-button) { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+@media (max-height: 600px) {
+  .stage-shell .transport-group.end { max-height: 60dvh; overflow-y: auto; }
+}
 .yt-frame-mount > div { width: 100%; height: 100%; }

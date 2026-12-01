@@ -177,6 +177,15 @@ const X_MEDIA_HOST = /(^|\.)video\.twimg\.com$/i;
 const X_POSTER_HOST = /(^|\.)pbs\.twimg\.com$/i;
 const YT_POSTER_HOST = /(^|\.)(i\.ytimg\.com|i9\.ytimg\.com)$/i;
 
+export function variantResolution(variant) {
+  const width = Number(variant?.width);
+  const height = Number(variant?.height);
+  if (height > 0) return width > 0 ? Math.min(width, height) : height;
+  if (Number(variant?.resolution) > 0) return Number(variant.resolution);
+  const size = /\/(\d{2,5})x(\d{2,5})\//.exec(String(variant?.url || '').split('?')[0]);
+  return size ? Math.min(Number(size[1]), Number(size[2])) : 0;
+}
+
 // X items must carry direct twimg CDN variants. YouTube items play through the
 // iframe embed: variants are forced empty and poster stays on ytimg.
 export function cleanFeedItem(raw) {
@@ -188,6 +197,7 @@ export function cleanFeedItem(raw) {
     ...parsed, playback: embedded.interactive ? 'site-iframe' : 'site-native',
     text: cleanMultiline(raw.text, 300) || embedded.label + ' · ' + parsed.rawId,
     handle: cleanText(raw.handle, 60), variants: [], poster: '', aspect: 0,
+    ...(parsed.platform === 'bilibili' && /^\d{1,20}$/.test(String(raw.authorId || '')) ? { authorId: String(raw.authorId) } : {}),
     durationMs: timestamp(raw.durationMs), createdAt: timestamp(raw.createdAt),
   };
   const platform = raw.platform === 'youtube' && parsed.platform === 'youtube' ? 'youtube' : 'x';
@@ -221,6 +231,7 @@ export function cleanFeedItem(raw) {
     .map((variant) => ({
       url: variant.url,
       bitrate: Number(variant.bitrate) || 0,
+      ...(variantResolution(variant) ? { resolution: variantResolution(variant) } : {}),
       contentType: 'video/mp4',
     }))
     .sort((a, b) => b.bitrate - a.bitrate);

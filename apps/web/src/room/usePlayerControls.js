@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { MSG, randomId } from '@wt/shared';
 import { roomPositionMs } from '../playback-clock.js';
+import { qualityIndex } from './quality.js';
 
 // Variants are ordered from highest to lowest bitrate. Starting at the
 // preferred one, visit each fallback once before asking for fresh links.
@@ -95,8 +96,7 @@ export function usePlayerControls({
   const qualityResumeRef = useRef(null);
 
   function preferredVariantIndex(item) {
-    if (qualityPref === 'data' && item?.variants?.length) return item.variants.length - 1;
-    return 0;
+    return Math.max(0, qualityIndex(item?.variants, qualityPref));
   }
 
   useEffect(() => {
@@ -384,14 +384,14 @@ export function usePlayerControls({
     localStorage.setItem('wt:quality', next);
     const item = currentItemRef.current;
     if (item?.variants?.length) {
-      const index = next === 'data' ? item.variants.length - 1 : 0;
+      const index = qualityIndex(item.variants, next);
       const video = videoRef.current;
       if (index !== variantIndex && soloRoomRef.current && video?.dataset.itemId === item.id) {
         qualityResumeRef.current = { playback: playbackRef.current, time: video.currentTime };
       }
       setVariantIndex(index);
       setMediaError('');
-      setStatus(next === 'data' ? '已切换到流畅画质' : '已切换到最高画质');
+      setStatus(next === 'data' ? '已切换到流畅画质' : '已切换到优先高清（最高 1080p）');
     }
     setMoreOpen(false);
   }

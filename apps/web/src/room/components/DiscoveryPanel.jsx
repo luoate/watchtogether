@@ -168,6 +168,7 @@ function DiscoveryPanel({
         ) : null}
       </div>
       <RecommendationPanel
+        platform={platform}
         state={recommendation}
         agentConnected={agentConnected}
         currentId={currentItem?.id || ''}

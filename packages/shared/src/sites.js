@@ -5,6 +5,26 @@ export const SITE_NAMES = Object.freeze({
 
 // These public instances also have matching browser-extension host permissions.
 export const PEER_INSTANCES = ['framatube.org', 'tilvids.com', 'peertube.tv'];
+
+const accountPages = {
+  x: { home: 'https://x.com/', login: 'https://x.com/i/flow/login' },
+  youtube: { home: 'https://www.youtube.com/', login: 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F' },
+  bilibili: { home: 'https://www.bilibili.com/', login: 'https://passport.bilibili.com/login' },
+  douyin: { home: 'https://www.douyin.com/', login: 'https://www.douyin.com/' },
+  tiktok: { home: 'https://www.tiktok.com/', login: 'https://www.tiktok.com/login' },
+  twitch: { home: 'https://www.twitch.tv/', login: 'https://www.twitch.tv/login' },
+  vimeo: { home: 'https://vimeo.com/', login: 'https://vimeo.com/log_in' },
+};
+
+export function siteAccountUrl(site, view, instance) {
+  if (view !== 'home' && view !== 'login') return null;
+  if (site === 'peertube') {
+    if (!PEER_INSTANCES.includes(instance)) return null;
+    return 'https://' + instance + (view === 'login' ? '/login' : '/');
+  }
+  return Object.hasOwn(accountPages, site) ? accountPages[site][view] : null;
+}
+
 const peerId = /^[a-zA-Z0-9_-]{22}$|^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const patterns = {
   bilibili: /^BV[a-zA-Z0-9]{10}(?:~[1-9]\d{0,3})?$/,

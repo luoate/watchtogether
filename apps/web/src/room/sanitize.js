@@ -49,7 +49,7 @@ export function sanitizeRecommendationItems(list, limit) {
   for (const raw of Array.isArray(list) ? list : []) {
     const item = sanitizeItem(raw);
     if (!item || seen.has(item.id)) continue;
-    const kind = ['interest', 'related', 'explore'].includes(raw?.recommendSource?.kind)
+    const kind = ['interest', 'related', 'explore', 'account'].includes(raw?.recommendSource?.kind)
       ? raw.recommendSource.kind
       : '';
     if (kind) {

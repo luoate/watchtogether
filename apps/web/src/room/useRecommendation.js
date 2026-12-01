@@ -217,13 +217,15 @@ export function useRecommendation(deps) {
     }
     if (!canRequestDiscovery()) return false;
     if (!agentConnectedRef.current) {
-      setStatus(automatic ? '电脑端扩展未连接，暂时不能自动补充' : '电脑端扩展未连接，暂时无法获取推荐');
+      setStatus(automatic ? '电脑端未连接，暂时不能自动补充' : '电脑端未连接，暂时无法获取推荐');
       return false;
     }
 
     const seed = Math.floor(Math.random() * 0x7fffffff);
     const settings = roomSettings();
-    const sources = planRecommendationSources({
+    const sources = mode === 'account' && depsRef.current.platformRef?.current === 'bilibili'
+      ? [{ kind: 'account', platform: 'bilibili', weight: 100 }]
+      : planRecommendationSources({
       topics: topicsRef.current,
       currentItem: currentItemRef.current,
       favorites: depsRef.current.isSoloRoom ? depsRef.current.favorites : [],
@@ -332,7 +334,7 @@ export function useRecommendation(deps) {
     }
     if (!canRequestDiscovery()) return;
     if (!agentConnectedRef.current) {
-      setStatus('电脑端扩展未连接，暂时不能探索入列');
+      setStatus('电脑端未连接，暂时不能探索入列');
       return;
     }
 
@@ -388,7 +390,7 @@ export function useRecommendation(deps) {
     recommendTimeoutRef.current = setTimeout(() => {
       if (recommendPendingRef.current !== requestId) return;
       finishRecommendRequest(requestId);
-      depsRef.current.setStatus('探索推荐超时，请稍后重试或更新电脑端扩展');
+      depsRef.current.setStatus('探索推荐超时，请稍后重试或更新电脑端');
     }, RECOMMEND_REQUEST_TTL_MS + 5_000);
   }
 
@@ -403,7 +405,7 @@ export function useRecommendation(deps) {
     } = depsRef.current;
     if (!canRequestDiscovery()) return false;
     if (!agentConnectedRef.current) {
-      setStatus('电脑端扩展未连接，暂时无法准备初始推荐');
+      setStatus('电脑端未连接，暂时无法准备初始推荐');
       return false;
     }
     if (recommendPendingRef.current || searchPendingRef.current) {
@@ -412,7 +414,9 @@ export function useRecommendation(deps) {
     }
     const seed = Math.floor(Math.random() * 0x7fffffff);
     const settings = roomSettings();
-    const sources = planInitialSources({
+    const sources = !topicsRef.current.length && depsRef.current.platformRef?.current === 'bilibili' && settings.bilibiliHomeSupported
+      ? [{ kind: 'account', platform: 'bilibili', weight: 100 }]
+      : planInitialSources({
       topics: topicsRef.current,
       seed,
       count: settings.initialTopics,
@@ -467,7 +471,7 @@ export function useRecommendation(deps) {
       if (recommendPendingRef.current !== requestId) return;
       finishRecommendRequest(requestId);
       depsRef.current.setRequestFeedback(null);
-      depsRef.current.setStatus('电脑端没有及时返回初始推荐，可用关键词手动搜索，或更新电脑端扩展');
+      depsRef.current.setStatus('电脑端没有及时返回初始推荐，可用关键词手动搜索，或更新电脑端');
     }, RECOMMEND_REQUEST_TTL_MS + 5_000);
     return true;
   }

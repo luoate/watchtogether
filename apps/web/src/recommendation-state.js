@@ -109,7 +109,7 @@ export function acceptRecommendationResult(state, event, items, { now = Date.now
     failures: (Array.isArray(event.failures) ? event.failures : [])
       .slice(0, 6)
       .map(failure => ({
-        kind: ['interest', 'related', 'explore'].includes(failure?.kind) ? failure.kind : '',
+        kind: ['interest', 'related', 'explore', 'account'].includes(failure?.kind) ? failure.kind : '',
         message: String(failure?.message || '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200),
       })),
     rawCount: Math.max(0, Math.floor(Number(event.rawCount) || 0)),
@@ -166,6 +166,7 @@ export function acceptAgentSettings(state, event) {
   const at = Number(event?.at) || 0;
   if (at && state.settingsAt && at < state.settingsAt) return state;
   const settings = normalizeAgentSettings(event?.settings);
+  settings.bilibiliHomeSupported = event.bilibiliHomeSupported === true;
   if (Array.isArray(event.availableSites)) {
     settings.availableSites = Object.keys(SITE_NAMES).filter(site => event.availableSites.includes(site) && settings.sites[site]?.enabled !== false);
   }

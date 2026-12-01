@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { bufferedAhead } from '../room-sync.js';
+import { qualityIndex } from './quality.js';
 import { PREFETCH_TARGET_SECONDS, PREFETCH_MIN_START_SECONDS } from './constants.js';
 
 const PREFETCH_HEAD_SECONDS = 4;
@@ -115,7 +116,7 @@ export function usePrefetch({
   function variantUrl(item) {
     const variants = item?.variants;
     if (!localEnabled || !joined || targetSeconds <= 0 || !variants?.length) return '';
-    return variants[qualityPref === 'data' ? variants.length - 1 : 0]?.url || '';
+    return variants[qualityIndex(variants, qualityPref)]?.url || '';
   }
   const prefetchUrl = variantUrl(nextItem);
   const warmUrl = prefetchUrl ? variantUrl(aheadItem) : '';
