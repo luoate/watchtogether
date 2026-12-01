@@ -3,6 +3,8 @@ import {
   cleanFeedItem, extractMediaTargets, itemExternalUrl, normalizeAgentSettings, parseSiteLink,
   planRecommendationSources, resetAgentSettings, sitePlayer, siteSettings, toClientAgentSettings, validateSiteCatalogs,
 } from '@wt/shared';
+import { accessStatus, discoveryCredentials, updateSiteAccess } from '../packages/agent-core/src/site-access.js';
+import { createMemoryStorage } from '../packages/agent-core/src/storage.js';
 import { sitePage } from '../packages/agent-core/src/site-discovery.js';
 import { cleanFavorites } from '../apps/web/src/favorites.js';
 import { cleanSeenKeys } from '../apps/web/src/seen.js';
@@ -78,4 +80,26 @@ const twitch = await sitePage('twitch', { query: 'channel', cursor: 'next', sett
 });
 assert.equal(twitch.items[0].id, 'twitch:v123');
 assert.equal(twitch.cursor, 'last');
+const local = createMemoryStorage().local;
+const fallback = { WT_VIMEO_ACCESS_TOKEN: 'from-environment' };
+assert.deepEqual(await accessStatus(local, 'vimeo', fallback), { source: 'environment' });
+await updateSiteAccess(local, 'vimeo', { token: 'saved' }, async (url, init) => {
+  assert.equal(new URL(url).origin, 'https://api.vimeo.com');
+  assert.equal(init.headers.Authorization, 'Bearer saved');
+  assert.equal(init.redirect, 'error');
+  return json({ data: [] });
+});
+assert.deepEqual(await accessStatus(local, 'vimeo', fallback), { source: 'local' });
+await assert.rejects(updateSiteAccess(local, 'vimeo', { token: 'expired' }, async () => new Response('', { status: 401 })), /401/);
+assert.equal((await discoveryCredentials(local, fallback)).WT_VIMEO_ACCESS_TOKEN, 'saved');
+await updateSiteAccess(local, 'twitch', { clientId: 'wt', token: 'another' }, async (url, init) => {
+  assert.equal(new URL(url).origin, 'https://api.twitch.tv');
+  assert.equal(init.headers['Client-Id'], 'wt');
+  return json({ data: [] });
+});
+await updateSiteAccess(local, 'vimeo', { clear: true });
+const credentials = await discoveryCredentials(local, fallback);
+assert.equal(credentials.WT_VIMEO_ACCESS_TOKEN, 'from-environment');
+assert.equal(credentials.WT_TWITCH_APP_TOKEN, 'another');
+await assert.rejects(updateSiteAccess(local, 'youtube', { clear: true }), /不使用找片凭据/);
 console.log('[ok] site URLs, player capabilities, library, independent settings, catalog and API discovery');

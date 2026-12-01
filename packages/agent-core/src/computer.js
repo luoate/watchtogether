@@ -14,6 +14,7 @@ import {
   resetAgentSettings,
   unwrapRoomKey,
 } from '@wt/shared';
+import { accessStatus, updateSiteAccess } from './site-access.js';
 import { RoomAgent, deriveAgentUrl } from './agent.js';
 import { AGENT_SETTINGS_KEY, createSettingsStore } from './settings.js';
 
@@ -96,6 +97,7 @@ export function createComputerController({
   let settingsSavedAt = 0;
 
   const agents = new Map();
+  const accessWrites = new Map();
   const pending = new Set();
   const roomErrors = new Map();
 
@@ -543,6 +545,23 @@ export function createComputerController({
     saveComputerSettings,
     resetComputerSettings,
     computerDefaults,
+    async getSiteAccess(site) {
+      await accessWrites.get(site)?.catch(() => {});
+      return accessStatus(storage.local, site);
+    },
+    async saveSiteAccess(site, input) {
+      // A slow credential check must finish before a later clear or replacement.
+      const previous = accessWrites.get(site) || Promise.resolve();
+      const write = previous.catch(() => {}).then(() => updateSiteAccess(storage.local, site, input, fetchImpl));
+      accessWrites.set(site, write);
+      try {
+        const status = await write;
+        broadcastSettings(settings);
+        return status;
+      } finally {
+        if (accessWrites.get(site) === write) accessWrites.delete(site);
+      }
+    },
     updateConfig,
     waitForOnline,
     shutdown,

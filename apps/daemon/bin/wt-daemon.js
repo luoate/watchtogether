@@ -913,6 +913,8 @@ async function commandStart(flags, runtime) {
       settings: controller().computerSettings(),
       defaults: controller().computerDefaults(),
     }),
+    getSiteAccess: site => controller().getSiteAccess(site),
+    saveSiteAccess: (site, input) => controller().saveSiteAccess(site, input),
     saveSettings: input => controller().saveComputerSettings(input),
     resetSettings: input => controller().resetComputerSettings(input || {}),
     getConfig: () => ({

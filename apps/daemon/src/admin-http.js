@@ -182,6 +182,18 @@ export async function startAdminServer({
       return sendJson(res, 200, readRecentLogs(dataDir, { lines }));
     }
 
+    const siteAccess = /^\/api\/site-access\/(twitch|vimeo)$/.exec(pathName);
+    if (siteAccess && req.method === 'GET') {
+      if (!actions.getSiteAccess) return sendJson(res, 501, { error: '本机授权接口不可用' });
+      return sendJson(res, 200, await actions.getSiteAccess(siteAccess[1]));
+    }
+    if (siteAccess && req.method === 'PUT') {
+      if (!actions.saveSiteAccess) return sendJson(res, 501, { error: '本机授权接口不可用' });
+      const input = await readJsonBody(req, 4096);
+      try { return sendJson(res, 200, await actions.saveSiteAccess(siteAccess[1], input)); }
+      catch (error) { return sendJson(res, 400, { error: error.message }); }
+    }
+
     if (req.method === 'GET' && pathName === '/api/settings') {
       if (!actions.getSettings) return sendJson(res, 501, { error: '设置接口不可用' });
       const value = await actions.getSettings();

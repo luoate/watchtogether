@@ -23,6 +23,7 @@ import { createFollowFeed } from './follow-feed.js';
 import { applyRecommendationSettings, createSettingsStore } from './settings.js';
 import { resolveTweet } from './syndication.js';
 import { createMemoryStorage } from './storage.js';
+import { discoveryCredentials } from './site-access.js';
 import { sitePage } from './site-discovery.js';
 import { SITE_NAMES, siteSettings, sitePlayer, cleanFeedItem } from '@wt/shared';
 import { youTubeProviderEnabled, resolveYouTubeItem, youTubeSearchVideos, youTubeFetchRelated } from './youtube.js';
@@ -243,7 +244,7 @@ export class RoomAgent {
     settings = siteSettings(settings, platform);
     if (!settings.enabled) throw new Error(SITE_NAMES[platform] + ' 已在电脑端关闭');
     if (platform !== 'x' && platform !== 'youtube') {
-      return sitePage(platform, { query, cursor, settings, browse, fetchImpl: this.fetch, env: globalThis.process?.env });
+      return sitePage(platform, { query, cursor, settings, browse, fetchImpl: this.fetch, env: await discoveryCredentials(this.storage.local) });
     }
     if (platform === 'youtube') {
       return youTubeSearchVideos({
@@ -287,8 +288,8 @@ export class RoomAgent {
   // Publish the account's tunables to every member of this room. The payload is
   // identical to the computer's local copy, so the console's card and in-room
   // behavior can never disagree.
-  availableSites(settings) {
-    const env = globalThis.process?.env || {};
+  async availableSites(settings) {
+    const env = await discoveryCredentials(this.storage.local);
     return Object.keys(SITE_NAMES).filter(site => siteSettings(settings, site).enabled && (
       (site === 'x' && this.xProvider) || (site === 'youtube' && this.youTubeEnabled) || site === 'peertube'
       || settings.sites?.[site]?.catalog?.length || (site === 'vimeo' && env.WT_VIMEO_ACCESS_TOKEN)
@@ -300,7 +301,7 @@ export class RoomAgent {
     if (!this.ws || this.ws.readyState !== OPEN || !this.cipher) return;
     const saved = settings || await this.settings.load();
     const value = toClientAgentSettings(saved);
-    await this.reply({ type: 'agent:settings', settings: value, availableSites: this.availableSites(saved), at: this.now() });
+    await this.reply({ type: 'agent:settings', settings: value, availableSites: await this.availableSites(saved), at: this.now() });
   }
 
   async onSettingsChanged(settings) {
@@ -732,7 +733,7 @@ export class RoomAgent {
       let rawCount = 0;
       let cursor = '';
       const sources = platform === 'mixed'
-        ? this.availableSites(settings)
+        ? await this.availableSites(settings)
         : [platform];
       const settled = await Promise.allSettled(sources.map(name => this.discoverForRoom(event,
         'search:' + name + ':' + query.toLowerCase(),

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WatchTogether Agent",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "description": "Stays online and resolves X videos for every WatchTogether room.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -22,7 +22,9 @@
     "https://www.youtube.com/*",
     "https://framatube.org/*",
     "https://tilvids.com/*",
-    "https://peertube.tv/*"
+    "https://peertube.tv/*",
+    "https://api.twitch.tv/*",
+    "https://api.vimeo.com/*"
   ],
   "content_scripts": [
     {

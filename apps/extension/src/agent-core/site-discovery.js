@@ -1,7 +1,7 @@
 import { cleanFeedItem, parseSiteLink, PEER_INSTANCES, SITE_NAMES } from '../shared.js';
 
 async function jsonPage(fetchImpl, url, headers) {
-  const res = await fetchImpl(url.toString(), { headers, credentials: 'omit', signal: AbortSignal.timeout(12000) });
+  const res = await fetchImpl(url.toString(), { headers, redirect: headers ? 'error' : 'follow', credentials: 'omit', signal: AbortSignal.timeout(12000) });
   if (!res.ok) throw new Error('片源请求失败（HTTP ' + res.status + '）');
   return res.json();
 }

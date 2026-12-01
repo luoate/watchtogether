@@ -78,6 +78,10 @@ export async function restoreAgent(force = false) {
   return legacyAgent;
 }
 
+export function refreshLegacySettings() {
+  return legacyAgent?.sendSettings().catch(() => {});
+}
+
 export function stopAgent() {
   if (legacyAgent) {
     legacyAgent.stop('stopped');

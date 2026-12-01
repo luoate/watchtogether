@@ -16,6 +16,9 @@ function computerController() {
   return controller;
 }
 
+export function getSiteAccess(site) { return computerController().getSiteAccess(site); }
+export function saveSiteAccess(site, input) { return computerController().saveSiteAccess(site, input); }
+
 export function computerSettings() {
   return computerController().computerSettings();
 }

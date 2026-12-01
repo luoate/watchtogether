@@ -4,7 +4,7 @@
 // interpolated into HTML. It is deliberately plain: one file, no bundler, and
 // it never leaves the loopback interface.
 
-import { bindSiteSettings } from '../../../packages/shared/src/site-settings-form.js';
+import { bindSiteAccess, bindSiteSettings } from '../../../packages/shared/src/site-settings-form.js';
 import { AGENT_SETTINGS_FIELDS, SITE_NAMES, PEER_INSTANCES } from '@wt/shared';
 
 const ENUM_LABELS = {
@@ -130,7 +130,11 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     color: var(--muted); }
   details[open] summary { margin-bottom: 10px; }
   @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
-#site-settings [hidden] { display: none !important; }
+.site-access { grid-column: 1 / -1; display: grid; justify-items: start; gap: .5rem; padding: .75rem 0; }
+    .site-access a { color: #7abaff; }
+    .site-access p { margin: 0; }
+    .site-access label, .site-access input { display: block; box-sizing: border-box; width: 100%; }
+    #site-settings [hidden] { display: none !important; }
     </style>
 </head>
 <body>
@@ -203,7 +207,7 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     <div class="grid">
 ${SETTINGS_COMMON_HTML}
     </div>
-    <details><summary>分站点设置与片单</summary><div class="grid" id="site-settings"></div></details>
+    <details><summary>分站点设置与片单 · 登录与授权</summary><div class="grid" id="site-settings"></div></details>
     <details>
       <summary>高级参数</summary>
       <div class="grid">
@@ -384,7 +388,18 @@ ${SETTINGS_ADVANCED_HTML}
     try { render(await api('/api/state')); }
     catch (error) { $('dot').className = 'dot off'; text('chip', '本页面已断开'); }
   }
-  var siteEditor = (${bindSiteSettings.toString()})(document.getElementById('site-settings'), ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)});
+  function mountAccess(root) {
+    return (${bindSiteAccess.toString()})(root, ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)}, {
+      status: site => api('/api/site-access/' + site),
+      save: (site, input) => api('/api/site-access/' + site, { method: 'PUT', body: JSON.stringify(input) }),
+      loginX: async () => {
+        const result = await api('/api/x/login', { method: 'POST', body: '{}' });
+        refresh();
+        return result.verified ? 'X 登录成功' : '已保存 Cookie，账号待确认';
+      }
+    });
+  }
+  var siteEditor = (${bindSiteSettings.toString()})(document.getElementById('site-settings'), ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)}, mountAccess);
   function settingsInputs() { return document.querySelectorAll('[data-setting]'); }
   function fillSettings(settings) {
     var values = settings || {};

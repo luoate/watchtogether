@@ -1,5 +1,7 @@
-import { restoreAgent, startAgent } from './src/agent.js';
+import { refreshLegacySettings, restoreAgent, startAgent } from './src/agent.js';
 import {
+  getSiteAccess,
+  saveSiteAccess,
   restoreComputer,
   saveComputerSettings,
   startComputer,
@@ -83,6 +85,14 @@ chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => 
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'wt-site-access') {
+    if (sender.url !== chrome.runtime.getURL('status.html') || sender.id !== chrome.runtime.id) return false;
+    const action = message.input === undefined ? getSiteAccess(message.site)
+      : saveSiteAccess(message.site, message.input).then(status => { void refreshLegacySettings(); return status; });
+    action.then(status => sendResponse({ ok: true, ...status }))
+      .catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message?.type === 'wt-get-settings') {
     loadAgentSettings()
       .then((settings) => sendResponse({ ok: true, settings }))

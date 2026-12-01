@@ -4,8 +4,14 @@ import {
 } from './src/settings.js';
 
 import { SITE_NAMES, PEER_INSTANCES } from './src/sites.js';
-import { bindSiteSettings } from './src/site-settings-form.js';
-const siteEditor = bindSiteSettings(document.getElementById('site-settings'), SITE_NAMES, PEER_INSTANCES);
+import { bindSiteAccess, bindSiteSettings } from './src/site-settings-form.js';
+async function siteAccess(site, input) {
+  const result = await chrome.runtime.sendMessage({ type: 'wt-site-access', site, input });
+  if (!result?.ok) throw new Error(result?.error || '扩展后台没有响应');
+  return result;
+}
+const siteEditor = bindSiteSettings(document.getElementById('site-settings'), SITE_NAMES, PEER_INSTANCES,
+  root => bindSiteAccess(root, SITE_NAMES, PEER_INSTANCES, { status: siteAccess, save: siteAccess }));
 let loadedSettings = {};
 function text(id, value) {
   const element = document.getElementById(id);
