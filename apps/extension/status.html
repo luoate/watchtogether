@@ -71,14 +71,7 @@
         cursor: pointer;
       }
       label.check input { accent-color: #34d399; }
-    #site-settings { display: grid; gap: 6px; }
-      #site-settings :is(select,input[type=number]) { box-sizing: border-box; display: block; width: 100%; margin-top: 3px; padding: 5px; }
-      .site-access { grid-column: 1 / -1; display: grid; justify-items: start; gap: .5rem; padding: .75rem 0; }
-    .site-access a { color: #7abaff; }
-    .site-access p { margin: 0; }
-    .site-access label, .site-access input { display: block; box-sizing: border-box; width: 100%; }
-    #site-settings [hidden] { display: none !important; }
-    </style>
+</style>
   </head>
   <body>
     <h1>WatchTogether Agent</h1>
@@ -95,7 +88,7 @@
     <section class="settings">
       <details>
         <summary>站点登录与推荐设置</summary>
-        <details><summary>分站点设置与片单 · 登录与授权</summary><div id="site-settings"></div></details>
+        <details class="site-disclosure"><summary>分站点设置与片单 · 登录与授权</summary><div id="site-settings"></div></details>
         <label class="field" for="exploreTopics">探索话题</label>
         <textarea id="exploreTopics" rows="5" spellcheck="false" placeholder="cats&#10;space&#10;music"></textarea>
         <div class="hint">每行一个话题，最多 30 个。用于“换口味”和混合推荐里的探索来源；清空后保存会恢复内置话题。设置保存在服务器，所有电脑端共用。</div>

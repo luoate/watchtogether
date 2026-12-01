@@ -4,6 +4,7 @@
 // interpolated into HTML. It is deliberately plain: one file, no bundler, and
 // it never leaves the loopback interface.
 
+import { siteSettingsCss } from '../../../packages/shared/src/site-settings-style.js';
 import { bindSiteAccess, bindSiteSettings } from '../../../packages/shared/src/site-settings-form.js';
 import { AGENT_SETTINGS_FIELDS, SITE_NAMES, PEER_INSTANCES } from '@wt/shared';
 
@@ -130,12 +131,8 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     color: var(--muted); }
   details[open] summary { margin-bottom: 10px; }
   @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
-.site-access { grid-column: 1 / -1; display: grid; justify-items: start; gap: .5rem; padding: .75rem 0; }
-    .site-access a { color: #7abaff; }
-    .site-access p { margin: 0; }
-    .site-access label, .site-access input { display: block; box-sizing: border-box; width: 100%; }
-    #site-settings [hidden] { display: none !important; }
-    </style>
+${siteSettingsCss}
+</style>
 </head>
 <body>
 <header>
@@ -207,7 +204,7 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
     <div class="grid">
 ${SETTINGS_COMMON_HTML}
     </div>
-    <details><summary>分站点设置与片单 · 登录与授权</summary><div class="grid" id="site-settings"></div></details>
+    <details class="site-disclosure"><summary>分站点设置与片单 · 登录与授权</summary><div id="site-settings"></div></details>
     <details>
       <summary>高级参数</summary>
       <div class="grid">

@@ -19,6 +19,8 @@ const SHARED_FILES = [
   'seen.js',
 ];
 
+fs.copyFileSync(path.join(sharedSrc, 'site-settings-style.js'), path.join(extensionSrc, 'site-settings-style.js'));
+
 for (const name of SHARED_FILES) {
   const target = name === 'computer.js' ? 'computer-key.js' : name;
   fs.copyFileSync(path.join(sharedSrc, name), path.join(extensionSrc, target));
