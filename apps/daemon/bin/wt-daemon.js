@@ -729,6 +729,7 @@ async function commandStart(flags, runtime) {
     storage,
     xProvider: hybrid,
     accountHomes: siteSessions.accountHomes,
+    metadataProviders: siteSessions.metadataProviders,
     logger: runtime.logger,
     fetchImpl: daemonFetch,
     // A token refreshed after a server-side revocation survives a restart.

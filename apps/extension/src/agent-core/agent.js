@@ -24,6 +24,8 @@ import { discover, mulberry32 } from './discovery.js';
 import { createFollowFeed } from './follow-feed.js';
 import { applyRecommendationSettings, createSettingsStore, effectiveExploreTopics } from './settings.js';
 import { rotateRecommendationTopics } from './topic-rotation.js';
+import { expandShortLink, itemIdFromExpandedUrl } from './short-links.js';
+import { shortItemId, parseShortLink as sharedIsShortLink } from '../shared.js';
 import { resolveTweet } from './syndication.js';
 import { createMemoryStorage } from './storage.js';
 import { discoveryCredentials } from './site-access.js';
@@ -164,6 +166,7 @@ export class RoomAgent {
     createSocket = null,
     deliverSoloReply = null,
     starterQueue = null,
+    metadataProviders = null,
     logger = null,
     now = Date.now,
     timers = {},
@@ -180,6 +183,9 @@ export class RoomAgent {
     this.storage = storage || createMemoryStorage();
     this.xProvider = xProvider;
     this.accountHomes = accountHomes;
+    // Optional per-platform metadata readers (e.g. the daemon's douyin
+    // profile); each is async (rawItem, rawId) => raw fields or null.
+    this.metadataProviders = metadataProviders || {};
     // YouTube discovery rides on anonymous InnerTube over this.fetch — the
     // daemon routes it through the proxy like x.com, the extension asks the
     // browser directly. No provider object is needed for it.
@@ -570,8 +576,35 @@ export class RoomAgent {
     const parsed = parseItemId(tweetId);
     const settings = siteSettings(await this.settings.load(), parsed.platform);
     if (!settings.enabled) { await this.replyError(requestId, SITE_NAMES[parsed.platform] + ' 已在电脑端关闭'); return; }
+    // A mobile share link (v.douyin.com, b23.tv, vm.tiktok.com…) resolves via
+    // its 302 Location; the real item then goes through this handler again.
+    if (parsed.platform === 'short') {
+      try {
+        const url = await expandShortLink(parsed.rawId, { fetchImpl: this.fetch });
+        const expandedId = itemIdFromExpandedUrl(url);
+        if (!expandedId) throw new Error('短链跳转后没有识别到视频链接：' + url.slice(0, 120));
+        await this.handleFetch({ ...event, requestId, tweetId: expandedId });
+      } catch (error) {
+        await this.replyError(requestId, '短链解析失败：' + String(error?.message || error).slice(0, 150));
+      }
+      return;
+    }
     if (sitePlayer(parsed)) {
-      await this.reply({ type: 'item', requestId, item: cleanFeedItem(parsed), mode: event.mode === 'append' ? 'append' : 'play' });
+      // Embedded-playback sites already have everything the player needs; a
+      // metadata reader (when the daemon has one for this site) only enriches
+      // the title, author and duration shown around the player.
+      let item = cleanFeedItem(parsed);
+      const reader = this.metadataProviders[parsed.platform];
+      if (item && reader && event.metadata !== false) {
+        try {
+          const meta = await reader(parsed.rawId);
+          const enriched = meta ? cleanFeedItem({ ...item, ...meta, id: item.id }) : null;
+          if (enriched) item = enriched;
+        } catch (error) {
+          this.logger?.warn('站点元信息读取失败', { platform: parsed.platform, message: String(error?.message || error).slice(0, 120) });
+        }
+      }
+      await this.reply({ type: 'item', requestId, item, mode: event.mode === 'append' ? 'append' : 'play' });
       return;
     }
     if (parsed.platform === 'youtube') {
@@ -734,6 +767,11 @@ export class RoomAgent {
       .slice(0, 120);
     if (!query) {
       await this.replyError(requestId, 'empty search query');
+      return;
+    }
+    // A pasted mobile share link in the search box resolves like a direct item.
+    if (sharedIsShortLink(query)) {
+      await this.handleFetch({ ...event, tweetId: shortItemId(query), mode: event.mode === 'append' ? 'append' : 'play' });
       return;
     }
     // Cross-platform: the page's source switcher picks 'x', 'youtube', or 'mixed'.

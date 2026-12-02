@@ -227,9 +227,12 @@ export function useQueueActions({
       return;
     }
     if (localSolo && !agentConnectedRef.current && target.platform !== 'x') {
-      const item = cleanFeedItem(target);
-      if (item) void playFavorite(item);
-      return;
+      const item = target.platform === 'short' ? null : cleanFeedItem(target);
+      if (item) { void playFavorite(item); return; }
+      if (target.platform === 'short') {
+        setStatus('分享短链需要电脑端在线才能解析直链');
+        return;
+      }
     }
     if (!agentConnectedRef.current) {
       setStatus('电脑端解析端不在线，请先让电脑端连接扩展');

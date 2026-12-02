@@ -17,6 +17,7 @@ const SHARED_FILES = [
   'polling.js',
   'recommendation.js',
   'seen.js',
+  'short-links.js',
 ];
 
 fs.copyFileSync(path.join(sharedSrc, 'site-settings-style.js'), path.join(extensionSrc, 'site-settings-style.js'));

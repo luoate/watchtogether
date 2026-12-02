@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  cleanFeedItem, extractMediaTargets, itemExternalUrl, normalizeAgentSettings, parseSiteLink,
+  cleanFeedItem, extractMediaTargets, itemExternalUrl, normalizeAgentSettings, parseItemId, parseSiteLink,
   planRecommendationSources, resetAgentSettings, sitePlayer, siteSettings, toClientAgentSettings, validateSiteCatalogs,
 } from '@wt/shared';
 import { accessStatus, discoveryCredentials, updateSiteAccess } from '../packages/agent-core/src/site-access.js';
@@ -44,6 +44,16 @@ for (const [link, id, interactive] of links) {
 assert.equal(parseSiteLink('https://vimeo.com.example.org/12345'), null);
 assert.equal(parseSiteLink('https://example.org/w/3dde86ae-3dc6-4a80-a7e9-689745178428'), null);
 assert.deepEqual(extractMediaTargets(links[0][0] + ' ' + links[0][1]).length, 1);
+
+// Mobile share short links: the page hands them to the computer as short:*
+// item ids; only the computer follows the 302.
+const shortTargets = extractMediaTargets('https://v.douyin.com/iabc1234/ https://b23.tv/BV1xx411c7mD https://vm.tiktok.com/ZMhqkQpVn/');
+assert.deepEqual(shortTargets.map(t => t.platform), ['short', 'short', 'short']);
+assert(shortTargets.every(t => t.id.startsWith('short:')));
+assert.equal(parseItemId(shortTargets[0].id).platform, 'short');
+assert.equal(new URL(atob(shortTargets[0].id.slice(6).replace(/-/g, '+').replace(/_/g, '/'))).host, 'v.douyin.com');
+assert.equal(parseItemId('short:!!!'), null);
+assert.equal(extractMediaTargets('https://www.douyin.com/video/7356906132482428172')[0].id, 'douyin:7356906132482428172');
 
 const catalog = [links[0][0] + ' Cats', 'https://www.bilibili.com/video/BV1xx411c7mE Space'];
 const settings = normalizeAgentSettings({ sites: { bilibili: { manualLimit: 1, catalog }, youtube: { enabled: false } } });
@@ -93,6 +103,37 @@ const twitch = await sitePage('twitch', { query: 'channel', cursor: 'next', sett
 });
 assert.equal(twitch.items[0].id, 'twitch:v123');
 assert.equal(twitch.cursor, 'last');
+
+// Bilibili keyword search goes through the WBI-signed web interface, merging
+// its results under any catalog entries that match the query.
+const bili = await sitePage('bilibili', { query: 'cats', settings: siteSettings(settings, 'bilibili'),
+  fetchImpl(url, init) {
+    const request = new URL(url);
+    if (request.origin === 'https://api.bilibili.com' && request.pathname === '/x/web-interface/nav') {
+      return json({ code: -101, data: { wbi_img: {
+        img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+        sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+      } } });
+    }
+    assert.equal(request.pathname, '/x/web-interface/search/type');
+    assert(request.searchParams.get('w_rid')?.length === 32, 'search request carries a w_rid signature');
+    assert(request.searchParams.get('wts'), 'search request carries a timestamp');
+    assert(init.headers.Cookie.includes('buvid3='), 'search request carries a buvid3 cookie');
+    return json({ code: 0, data: { numResults: 3, result: [
+      { bvid: 'BV1Search01A', title: 'Cat <em class="keyword">highlight</em>', author: 'up1', mid: 42, duration: 91, pubdate: 1700000000 },
+      { bvid: 'BV1Search01A', title: 'duplicate', author: 'up2', mid: 7, duration: 5, pubdate: 1700000001 },
+      { bvid: 'BV1Search02B', title: 'More cats', author: 'up3', mid: 43, duration: 30 },
+    ] } });
+  },
+});
+assert.equal(bili.items[0].id, 'bilibili:BV1xx411c7mD~2');
+assert.equal(bili.items[1].id, 'bilibili:BV1Search01A');
+assert.equal(bili.items[1].text, 'Cat highlight');
+assert.equal(bili.items[1].authorId, '42');
+assert.equal(bili.items[1].durationMs, 91000);
+assert.equal(bili.items[2].id, 'bilibili:BV1Search02B');
+assert.equal(bili.items.length, 3, 'duplicate search results are dropped');
+assert.equal(bili.cursor, '');
 const local = createMemoryStorage().local;
 const fallback = { WT_VIMEO_ACCESS_TOKEN: 'from-environment' };
 assert.deepEqual(await accessStatus(local, 'vimeo', fallback), { source: 'environment' });

@@ -3,7 +3,7 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { PEER_INSTANCES, SITE_NAMES, siteAccountUrl } from '@wt/shared';
 import { CdpConnection, findBrowserPath } from './cdp-client.js';
-import { fetchAccountHome } from './account-home.js';
+import { fetchAccountHome, fetchDouyinMetadata } from './account-home.js';
 
 // Runs inside an isolated world in the dedicated Bilibili window. Only the
 // boolean account status crosses the pipe back to the console.
@@ -400,6 +400,31 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
       })();
       try { return await feedJob; } finally { feedJob = null; }
     },
+    // One video's metadata through this site's dedicated profile. Douyin is
+    // the only consumer today; other sites return null instead of launching a
+    // browser the player doesn't need.
+    async metadata(rawId) {
+      if (stopped || site !== 'douyin') return null;
+      if (!(await stat(profile).catch(() => null))?.isDirectory()) return null;
+      if (feedJob) await feedJob.catch(() => {});
+      const job = (async () => {
+        try {
+          const connection = await launchProfile('about:blank', true);
+          try {
+            return await fetchDouyinMetadata(connection, rawId);
+          } finally {
+            if (background) {
+              await background.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
+              background.close();
+              background = null;
+            }
+          }
+        } catch {
+          return null;
+        }
+      })();
+      return job;
+    },
     close() {
       stopped = true;
       if (background) { background.handleClose(); background.close(); }
@@ -423,13 +448,16 @@ export async function createSiteSessions({ dataDir, browserPath, storage, launch
     available: () => sessions.get(site).snapshot().lastCheck?.signedIn === true,
     fetchPage: () => sessions.get(site).homepage(),
   }]));
+  const metadataProviders = {
+    douyin: (rawId) => sessions.get('douyin').metadata(rawId),
+  };
   function resolveSession(site, instance) {
     if (site === 'x') return null;
     const key = site === 'peertube' ? (instance || PEER_INSTANCES[0]) : site;
     return sessions.get(key) || null;
   }
   return {
-    accountHomes, bilibiliHome: accountHomes.bilibili,
+    accountHomes, bilibiliHome: accountHomes.bilibili, metadataProviders,
     open(site, view, instance) {
       if (site === 'x' || !siteAccountUrl(site, view, instance)) {
         throw Object.assign(new Error('站点、实例或打开方式无效'), { status: 400 });

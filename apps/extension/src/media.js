@@ -9,17 +9,42 @@
 // result from pointing the player anywhere else.
 
 import { SITE_NAMES, parseSiteId, parseSiteLink, sitePlayer } from './sites.js';
+import { parseShortLink } from './short-links.js';
 export const PLATFORMS = Object.freeze(Object.keys(SITE_NAMES));
 
 const X_ID_RE = /^\d{5,25}$/;
 const YT_RAW_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const YT_ITEM_ID_RE = /^yt:([A-Za-z0-9_-]{11})$/;
+const SHORT_ITEM_ID_RE = /^short:([A-Za-z0-9_-]+)$/;
+
+function b64urlEncode(text) {
+  return btoa(unescape(encodeURIComponent(text))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(text) {
+  const padded = text.replace(/-/g, '+').replace(/_/g, '/');
+  return decodeURIComponent(escape(atob(padded + '='.repeat((4 - padded.length % 4) % 4))));
+}
+
+// A not-yet-expanded share link rides the queue as `short:<url>`; only the
+// computer side (which can follow the 302) turns it into a real item.
+export function shortItemId(url) {
+  const encoded = b64urlEncode(String(url || ''));
+  return encoded && encoded.length <= 400 ? 'short:' + encoded : '';
+}
 
 export function parseItemId(value) {
   const id = String(value ?? '');
   if (X_ID_RE.test(id)) return { platform: 'x', id, rawId: id };
   const yt = id.match(YT_ITEM_ID_RE);
   if (yt) return { platform: 'youtube', id, rawId: yt[1] };
+  const short = id.match(SHORT_ITEM_ID_RE);
+  if (short) {
+    try {
+      const url = b64urlDecode(short[1]);
+      return parseShortLink(url) ? { platform: 'short', id, rawId: url } : null;
+    } catch { return null; }
+  }
   return parseSiteId(id);
 }
 
@@ -92,6 +117,14 @@ export function extractMediaTargets(text, { defaultPlatform = 'x' } = {}) {
   const seen = new Set();
   for (const token of String(text || '').split(/[\s,，;；]+/)) {
     if (!token) continue;
+    // Mobile share short links expand on the computer side; the page just
+    // hands the URL over as a short item id.
+    const shortUrl = parseShortLink(token);
+    if (shortUrl) {
+      const id = shortItemId(shortUrl);
+      if (id && !seen.has(id)) { seen.add(id); out.push({ platform: 'short', id, rawId: shortUrl }); }
+      continue;
+    }
     const site = parseSiteLink(token) || parseItemId(token);
     if (site) {
       if (!seen.has(site.id)) { seen.add(site.id); out.push(site); }

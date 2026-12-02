@@ -152,6 +152,7 @@ let accountControl = 'none';
 let backgroundGuest = false;
 let youtubeLogin;
 let douyinCookies = null;
+let douyinMetaHtml = null;
 function launchSiteFixture(_exe, args) {
   calls.push(['site-window', args]);
   const child = new EventEmitter();
@@ -183,7 +184,18 @@ function launchSiteFixture(_exe, args) {
         location: new URL(command.sessionId === 'homepage' ? homeUrl : url), URL, AbortSignal,
         fetch: async () => ({ ok: true, json: async () => biliResponse }),
         window: { ytcfg: { get: key => key === 'LOGGED_IN' ? youtubeLogin : undefined } },
-        document: { visibilityState: 'visible', readyState: 'complete', querySelector: () => null, querySelectorAll(selector) {
+        document: { visibilityState: 'visible', readyState: 'complete', querySelector(selector) {
+          if (douyinMetaHtml && selector.includes('og:title') && douyinMetaHtml.title) {
+            return { content: douyinMetaHtml.title + ' | 抖音' };
+          }
+          if (douyinMetaHtml?.universal && selector.includes('__UNIVERSAL_DATA_FOR_REHYDRATION__')) {
+            return { textContent: JSON.stringify(douyinMetaHtml.universal) };
+          }
+          return null;
+        }, querySelectorAll(selector) {
+          if (douyinMetaHtml?.universal && selector.includes('__UNIVERSAL_DATA_FOR_REHYDRATION__')) {
+            return [{ textContent: JSON.stringify(douyinMetaHtml.universal) }];
+          }
           if (selector.includes('a[href*="modal_id="]')) {
             return ['/video/7356906132482428172', '/?modal_id=7356906132482428172', '/note/7356906132482428173', 'https://other.invalid/video/7356906132482428174'].map(href =>
               Object.assign(new URL(href, homeUrl), { title: '海岸日出', closest: () => null, querySelector: () => null }));
@@ -540,6 +552,23 @@ const port = admin.port;
   const fresh = await restarted.accountHomes.douyin.fetchPage();
   assert(fresh.items.length === 1 && restarted.accountHomes.douyin.available(),
     'an explicit request rechecks an existing profile after the login window was closed before polling');
+  // The daemon reads one douyin video's metadata from its hydration JSON (or
+  // og:title) through the dedicated profile — no login window, no signatures.
+  douyinMetaHtml = { title: '海岸日出 · 打卡' };
+  const meta = await restarted.metadataProviders.douyin('7356906132482428172');
+  assert(meta && meta.text === '海岸日出 · 打卡' && meta.handle === '',
+    'douyin metadata falls back to the share page og:title');
+  douyinMetaHtml = {
+    universal: { __DEFAULT_SCOPE__: { video_detail_page: { awemeDetail: {
+      awemeId: '7356906132482428172', desc: '海岸日出',
+      author: { nickname: '旅行日记' }, video: { duration: 15234, width: 1080, height: 1920 },
+      create_time: 1700000000,
+    } } } },
+  };
+  const full = await restarted.metadataProviders.douyin('7356906132482428172');
+  assert(full && full.text === '海岸日出' && full.handle === '旅行日记' && full.durationMs === 15234
+    && full.aspect === 1080 / 1920 && full.createdAt.length > 0,
+    'douyin metadata reads the hydration JSON with author, duration and aspect');
   restarted.close();
   const cookie = await post('/api/x/cookie', { text: 'auth_token=aaa; ct0=bbb' });
   assert(cookie.status === 200 && cookie.json.accepted === 2, 'cookie import returns the count');

@@ -17,6 +17,7 @@ import {
   openFollowReply,
   randomBytes,
   sealFollowRequest,
+  shortItemId,
   wrapRoomKey,
 } from '@wt/shared';
 import {
@@ -187,8 +188,10 @@ function fakeSocket() {
     } },
     computerPrivateKey: keyPair.privateKey,
     createSocket: () => socket,
-    fetch: async () => {
-      resolutionOrder.push('syndication');
+    fetch: async (url, init) => {
+      if (String(url).startsWith('https://v.douyin.com/') && init?.redirect === 'manual') {
+        return new Response(null, { status: 302, headers: { location: 'https://www.douyin.com/video/7356906132482428172?previous_page=app_code_link' } });
+      }
       throw new Error('offline');
     },
   });
@@ -282,14 +285,27 @@ function fakeSocket() {
   const recommendReply = await replyFor('recommend-1');
   check(recommendReply.type === 'recommend:items', 'recommend request returns recommend:items');
 
+  // The topic rotator cools each account's recently used keywords; without a
+  // reset the earlier 'cats' request would rotate this test's healthy query
+  // away and mask the partial-failure behavior under test.
+  await storage.local.remove('wtRecommendationTopicRounds');
   for (const queries of [['cats', 'broken-topic'], ['broken-topic', 'cats']]) {
     const requestId = 'partial-' + queries[0];
     await send({ type: 'recommend:request', requestId, batchId: requestId, origin: 'manual',
+      userId: 'partial-' + queries[0],
       sources: [{ kind: 'interest', queries, weight: 1 }], shuffleSeed: 7, expiresAt: Date.now() + 30_000 });
     const batch = await replyFor(requestId);
     check(batch.items.some(item => item.id === '2120867174654918722'), 'a healthy query survives its sibling failing');
     check(batch.failures.some(f => f.message === 'unavailable topic'), 'partial query failure is reported');
   }
+
+  // A pasted share short link expands through its 302 and comes back as the
+  // real douyin item.
+  const shortId = shortItemId('https://v.douyin.com/iabc1234/');
+  await send({ type: 'agent:fetch', requestId: 'short-1', itemId: shortId, tweetId: shortId });
+  const shortReply = await replyFor('short-1');
+  check(shortReply.type === 'item', 'a short link fetch expands and returns an item');
+  check(shortReply.item?.id === 'douyin:7356906132482428172', 'the expanded short link resolves to the douyin video');
 
   agent.stop('done');
   check(!agent.isConnected(), 'stop closes the agent');
@@ -636,6 +652,29 @@ function fakeSocket() {
   check(results[2]?.ok === false && /rate limited/.test(results[2]?.error || ''), 'like:result forwards failure error');
 
   await agent.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Short share links expand through their 302 and then resolve as real items
+// ---------------------------------------------------------------------------
+{
+  const { expandShortLink, itemIdFromExpandedUrl } = await import('../packages/agent-core/src/short-links.js');
+  const redirect = (location, status = 302) => new Response(null, { status, headers: { location } });
+  const fetchImpl = async (url, init) => {
+    check(String(url).startsWith('https://v.douyin.com/'), 'short-link request goes to the short host');
+    check(init.headers['User-Agent'] === 'facebookexternalhit/1.1', 'short-link uses the crawler user agent');
+    check(init.redirect === 'manual', 'short-link request never follows redirects automatically');
+    if (init.method === 'HEAD') return redirect('https://www.douyin.com/video/7356906132482428172?previous_page=app_code_link');
+    return redirect('', 200);
+  };
+  const url = await expandShortLink('https://v.douyin.com/iabc1234/', { fetchImpl });
+  check(url === 'https://www.douyin.com/video/7356906132482428172?previous_page=app_code_link', 'short link expands to its 302 target');
+  check(await expandShortLink('https://v.douyin.com/iabc1234/', { fetchImpl: () => { throw new Error('should be cached'); } }) === url,
+    'expanded short links are cached');
+  check(itemIdFromExpandedUrl(url) === 'douyin:7356906132482428172', 'expanded URL becomes a douyin item id');
+  check(itemIdFromExpandedUrl('https://www.bilibili.com/video/BV1xx411c7mE?p=2&spm=x') === 'bilibili:BV1xx411c7mE~2', 'b23.tv expansion keeps the page part');
+  check(itemIdFromExpandedUrl('https://www.tiktok.com/?_r=1') === null, 'a dead short link expands to no item');
+  check(await expandShortLink('https://www.douyin.com/video/7356906132482428172', { fetchImpl }) === null, 'full links are not short links');
 }
 
 console.log(`agent-core-check: ${passed} assertions passed`);
