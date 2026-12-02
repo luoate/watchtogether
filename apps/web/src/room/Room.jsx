@@ -747,13 +747,19 @@ export default function Room({ roomId, localSolo = false, account, onLogout, she
   ]);
 
   useEffect(() => {
-    if (!isSoloRoom || !joined || !agentConnected || libraryState !== 'ready'
-      || roomInfo?.ownerUserId !== user.id || (!topics.length && !recommendation.settings.accountHomeSites?.includes(platform))
-      || initialQueueRoomRef.current === roomId) return;
-    if (queueRef.current.length || currentItemRef.current) return;
-    initialQueueRoomRef.current = roomId;
+    if (!agentConnected) {
+      initialQueueRoomRef.current = null;
+      return;
+    }
+    const legacySourcesReady = libraryState === 'ready' && (topics.length || recommendation.settings.accountHomeSites?.includes(platform));
+    const initialKey = localSolo ? platform : roomId;
+    if (!isSoloRoom || !joined || roomInfo?.ownerUserId !== user.id || (!localSolo && !legacySourcesReady)
+      || initialQueueRoomRef.current === initialKey) return;
+    if (queueRef.current.length || currentItemRef.current || recommendPendingRef.current || searchPendingRef.current) return;
+    initialQueueRoomRef.current = initialKey;
     void requestInitialQueue();
-  }, [isSoloRoom, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics, platform, recommendation.settings.accountHomeSites]);
+  }, [isSoloRoom, localSolo, joined, agentConnected, libraryState, roomInfo?.ownerUserId, user.id, roomId, topics, platform,
+    recommendation.settings.accountHomeSites, recommendation.pendingOrigin, searchBusy]);
 
   // Socket.IO reconnects transient failures itself. Nudge it on browser wake
   // and network restoration in case a suspended tab missed its reconnect timer.

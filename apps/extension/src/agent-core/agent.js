@@ -6,6 +6,7 @@ import {
   PollingAgent,
   RECOMMEND_MAX_SOURCES,
   RECOMMEND_REQUEST_TTL_MS,
+  RECOMMEND_STARTER_LIMIT,
   cleanFollowRequest,
   createCipher,
   isValidItemId,
@@ -21,7 +22,8 @@ import {
 } from '../shared.js';
 import { discover, mulberry32 } from './discovery.js';
 import { createFollowFeed } from './follow-feed.js';
-import { applyRecommendationSettings, createSettingsStore } from './settings.js';
+import { applyRecommendationSettings, createSettingsStore, effectiveExploreTopics } from './settings.js';
+import { rotateRecommendationTopics } from './topic-rotation.js';
 import { resolveTweet } from './syndication.js';
 import { createMemoryStorage } from './storage.js';
 import { discoveryCredentials } from './site-access.js';
@@ -161,11 +163,14 @@ export class RoomAgent {
     fetch = globalThis.fetch,
     createSocket = null,
     deliverSoloReply = null,
+    starterQueue = null,
     logger = null,
     now = Date.now,
     timers = {},
   } = {}) {
     this.deliverSoloReply = deliverSoloReply;
+    this.soloUserId = deliverSoloReply ? config.userId : '';
+    this.starterQueue = starterQueue;
     this.cfg = deliverSoloReply ? { roomId: 'solo-' + config.userId } : validateConfig(config);
     this.onStatus = onStatus;
     this.onAuthError = onAuthError;
@@ -986,6 +991,19 @@ export class RoomAgent {
     return { pools, rawCount, failures };
   }
 
+  async starterCandidates(platform, settings, excludeIds) {
+    const shuffleSeed = this.now();
+    const topics = effectiveExploreTopics(settings);
+    const home = this.accountHomes[platform]?.available();
+    const source = home ? { kind: 'account', platform } : {
+      kind: 'interest', platform, queries: [topics[Math.floor(shuffleSeed / 60_000) % topics.length]],
+    };
+    const result = await this.recommendSource(source, {
+      settings, excludeIds, excludeFilters: [], shuffleSeed, deadline: shuffleSeed + 50_000, weight: 100,
+    });
+    return result.pools.flatMap(pool => pool.items);
+  }
+
   async handleRecommend(event) {
     const requestId = String(event.requestId || '').slice(0, 80);
     const batchId = String(event.batchId || '').slice(0, 80);
@@ -1042,16 +1060,26 @@ export class RoomAgent {
       if (cooldown) excludeFilters.push(cooldown);
     }
 
+    if (origin === 'initial' && event.starter === true && this.starterQueue) {
+      const platform = Object.hasOwn(SITE_NAMES, event.platform) ? event.platform : 'mixed';
+      const count = Math.max(1, Math.min(RECOMMEND_STARTER_LIMIT, Math.floor(Number(event.limit)) || RECOMMEND_STARTER_LIMIT));
+      const items = await this.starterQueue.take(platform, excludeIds, excludeFilters, count);
+      await this.reply({ type: 'recommend:items', requestId, batchId, platform, origin, items,
+        failures: [], rawCount: items.length, batchExpiresAt: now + 3 * 60_000 });
+      if (items.length) void this.starterQueue.warm().catch(() => {});
+      return;
+    }
+
     const requestedSources = (Array.isArray(event.sources) ? event.sources : [])
       .filter(source => source && (['interest', 'related', 'explore'].includes(source.kind)
         || (source.kind === 'account' && ['bilibili','douyin'].includes(source.platform) && !source.seedId)))
       .slice(0, RECOMMEND_MAX_SOURCES);
     // The page sends the plan and its weights; the computer-side settings decide
     // which source kinds are allowed and which topics an explore source uses.
-    const allowed = requestedSources.filter(source => siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x').enabled);
+    const profileFor = source => siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x');
+    const allowed = requestedSources.filter(source => profileFor(source).enabled);
     let sources = allowed.flatMap(source => {
-      const profile = siteSettings(baseSettings, parseItemId(source.seedId)?.platform || source.platform || 'x');
-      return applyRecommendationSettings([source], profile, shuffleSeed, allowed);
+      return applyRecommendationSettings([source], profileFor(source), shuffleSeed, allowed);
     }).slice(0, RECOMMEND_MAX_SOURCES);
     for (const [platform, home] of Object.entries(this.accountHomes)) {
       if (event.mode === 'similar' || !home.available()) continue;
@@ -1059,6 +1087,16 @@ export class RoomAgent {
       if (homeSources.length) {
         sources = sources.filter(s => !homeSources.includes(s));
         sources.push({ kind: 'account', platform, weight: homeSources.reduce((sum, s) => sum + (Number(s.weight) || 1), 0) });
+      }
+    }
+    if (origin !== 'initial') {
+      const userId = this.soloUserId || event.userId;
+      const account = typeof userId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(userId)
+        ? userId : 'room:' + this.cfg.roomId;
+      try {
+        sources = await rotateRecommendationTopics(this.storage.local, account, sources, profileFor, event.interestTopics, shuffleSeed);
+      } catch (error) {
+        this.logger?.warn('读取推荐关键词轮次失败', { message: error.message });
       }
     }
     const pools = [];

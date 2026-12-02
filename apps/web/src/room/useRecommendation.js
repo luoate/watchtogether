@@ -8,6 +8,7 @@ import {
   MSG,
   isValidItemId,
   RECOMMEND_REQUEST_TTL_MS,
+  RECOMMEND_STARTER_LIMIT,
   siteSettings,
   planInitialSources,
   planRecommendationSources,
@@ -265,6 +266,7 @@ export function useRecommendation(deps) {
       origin: automatic ? 'auto' : 'manual',
       mode,
       sources,
+      interestTopics: topicsRef.current,
       limit: automatic
         ? Math.min(settings.autoLimit, Math.max(1, settings.maxQueueItems - depsRef.current.queueRef.current.length))
         : settings.manualLimit,
@@ -400,10 +402,8 @@ export function useRecommendation(deps) {
     }, RECOMMEND_REQUEST_TTL_MS + 5_000);
   }
 
-  // A freshly created room has no playback yet, so its first queue is built
-  // from up to three saved keywords. The extension fetches a few videos for
-  // each keyword; the initiating tab preserves the ranked order and appends
-  // it in one event. Other clients only replay that queue event.
+  // Local solo viewing takes a batch from the computer's prepared queue.
+  // Saved keywords still supply the initial batch for older room flows.
   async function requestInitialQueue() {
     const {
       setStatus, setRequestFeedback, searchPendingRef, topicsRef,
@@ -421,6 +421,7 @@ export function useRecommendation(deps) {
     const seed = Math.floor(Math.random() * 0x7fffffff);
     const settings = roomSettings();
     const platform = depsRef.current.platformRef?.current;
+    const starter = !depsRef.current.roomId;
     const sources = !topicsRef.current.length && settings.accountHomeSites?.includes(platform)
       ? [{ kind: 'account', platform, weight: 100 }]
       : planInitialSources({
@@ -431,7 +432,7 @@ export function useRecommendation(deps) {
       platform: depsRef.current.platformRef?.current || 'x',
       availableSites: settings.availableSites,
     });
-    if (!sources.length) return false;
+    if (!starter && !sources.length) return false;
 
     const requestId = randomId('ri-');
     const batchId = randomId('rb-');
@@ -445,9 +446,10 @@ export function useRecommendation(deps) {
       requester: depsRef.current.clientIdRef.current,
       version,
       origin: 'initial',
+      starter,
       mode: 'mixed',
       sources,
-      limit: settings.initialTopics * settings.initialPerTopic,
+      limit: starter ? RECOMMEND_STARTER_LIMIT : settings.initialTopics * settings.initialPerTopic,
       createdAt: now,
       expiresAt: now + RECOMMEND_REQUEST_TTL_MS,
       batchExpiresAt: now + settings.batchTtlMinutes * 60_000,
@@ -459,6 +461,7 @@ export function useRecommendation(deps) {
     recommendInitialRef.current = {
       requestId,
       batchId,
+      starter,
       requester: depsRef.current.clientIdRef.current,
     };
     setStatus('正在通过电脑端获取首批视频…');
@@ -541,10 +544,11 @@ export function useRecommendation(deps) {
         setStatus('房间已经有队列了，跳过这次初始推荐');
         return;
       }
-      const items = sanitizeRecommendationItems(event.items, settings.initialTopics * settings.initialPerTopic)
+      const limit = initial.starter ? RECOMMEND_STARTER_LIMIT : settings.initialTopics * settings.initialPerTopic;
+      const items = sanitizeRecommendationItems(event.items, limit)
         .filter(item => queueAdmission(queueRef.current, item.id, settings.maxQueueItems) === 'ready');
       if (!items.length) {
-        setStatus('初始推荐没有找到可播放的视频，可用关键词手动搜索');
+        setStatus('电脑端暂时没有准备好的新视频，可以打开「找片」选择视频');
         return;
       }
       void sendEvent({

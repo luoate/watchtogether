@@ -11,6 +11,7 @@ export const RECOMMEND_MANUAL_LIMIT = 6;
 // inserts it directly after the current video.
 export const RECOMMEND_EXPLORE_NEXT_LIMIT = 6;
 export const RECOMMEND_AUTO_LIMIT = 6;
+export const RECOMMEND_STARTER_LIMIT = 4;
 export const RECOMMEND_INITIAL_TOPICS = 3;
 export const RECOMMEND_INITIAL_PER_TOPIC = 3;
 export const RECOMMEND_INITIAL_LIMIT = RECOMMEND_INITIAL_TOPICS * RECOMMEND_INITIAL_PER_TOPIC;

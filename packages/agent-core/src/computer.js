@@ -18,6 +18,7 @@ import {
 import { accessStatus, updateSiteAccess } from './site-access.js';
 import { RoomAgent, deriveAgentUrl } from './agent.js';
 import { AGENT_SETTINGS_KEY, createSettingsStore } from './settings.js';
+import { createStarterQueue } from './starter-queue.js';
 
 const CONFIG_KEY = 'wtComputer';
 const KEYPAIR_KEY = 'wtComputerKeyPair';
@@ -84,6 +85,7 @@ export function createComputerController({
 
   let config = null;
   let keyPair = null;
+  let starterQueue = null;
   let keyId = '';
   let timer = null;
   let tickInFlight = false;
@@ -337,6 +339,7 @@ export function createComputerController({
         roomKey,
       }, {
         ...roomAgentOptions,
+        starterQueue,
         onStatus: (status) => {
           entry.status = { ...entry.status, ...status };
         },
@@ -398,7 +401,7 @@ export function createComputerController({
       const event = await cipher.open(job.request);
       const replies = [];
       const resolver = new RoomAgent({ userId: job.userId }, {
-        ...roomAgentOptions, computerPrivateKey: privateKey, deliverSoloReply: value => replies.push(value),
+        ...roomAgentOptions, starterQueue, computerPrivateKey: privateKey, deliverSoloReply: value => replies.push(value),
       });
       if (event?.type === 'solo:settings') await resolver.sendSettings();
       else await resolver.handleRequest(event, job.request);
@@ -424,6 +427,7 @@ export function createComputerController({
         throw new Error('电脑端公钥已被替换，正在重新登记');
       }
       if (data?.settings) await applyServerSettings(data.settings, startedAt);
+      void starterQueue?.warm().catch(() => {});
       for (const job of data?.soloJobs || []) {
         if (!/^[A-Za-z0-9_-]{32,64}$/.test(job?.id) || activeSoloJobs.has(job.id)) continue;
         activeSoloJobs.add(job.id);
@@ -462,6 +466,10 @@ export function createComputerController({
     for (const roomId of [...agents.keys()]) dropRoom(roomId, 'controller_restarted');
     await storage.local.set({ [CONFIG_KEY]: next });
     config = next;
+    starterQueue = createStarterQueue({
+      storage: storage.local, serverUrl: next.serverUrl, settings: settingsStore, now,
+      resolver: new RoomAgent({ userId: 'starter' }, { ...roomAgentOptions, deliverSoloReply() {} }),
+    });
     await loadCachedSettings();
     keyPair = await loadKeyPair();
     keyId = await computerKeyId(keyPair.publicKey);
