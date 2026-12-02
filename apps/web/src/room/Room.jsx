@@ -24,6 +24,7 @@ import { useEvent } from './useEvent.js';
 import { dispatchRoomEvent } from './handlers.js';
 import { sitePlayer, SITE_NAMES } from '@wt/shared';
 import { createSiteShim } from './site-player.js';
+import { hasBilibiliMedia, playbackItem } from './bilibili-media.js';
 import { createYouTubeShim, isYouTubeItem } from './media-shim.js';
 import { RoomDialog } from '../RoomDialog.jsx';
 import Player from './components/Player.jsx';
@@ -328,7 +329,7 @@ export default function Room({ roomId, localSolo = false, account, onLogout, she
     seekValueRef.current = 0;
     mediaProgressRef.current = { position: 0, at: 0 };
     ({ items, index } = trimPlayed(items, index));
-    const item = items[index];
+    const item = playbackItem(items[index]);
     if (!item) return;
     const initialPositionMs = Math.max(0, Number(options.initialPositionMs) || 0);
     if (seekFallbackTimerRef.current) { clearTimeout(seekFallbackTimerRef.current); seekFallbackTimerRef.current = null; }
@@ -510,7 +511,7 @@ export default function Room({ roomId, localSolo = false, account, onLogout, she
   }, []);
 
   // Controlled embeds use the same playback ref as the native video element.
-  const embeddedSite = useMemo(() => sitePlayer(currentItem, location.hostname), [currentItem]);
+  const embeddedSite = useMemo(() => hasBilibiliMedia(currentItem) ? null : sitePlayer(currentItem, location.hostname), [currentItem]);
   const nativeEmbed = embeddedSite?.interactive === false ? embeddedSite : null;
   const controlledEmbed = Boolean(isYouTubeItem(currentItem) || embeddedSite?.interactive);
   const embedItemId = controlledEmbed ? String(currentItem?.id || '') : '';

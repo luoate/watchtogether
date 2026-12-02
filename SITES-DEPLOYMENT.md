@@ -41,6 +41,31 @@ responses, encrypted messages, shared queue controls and room closure.
 the account library envelope, follow timeline and search fallback and X queryId lookup without
 a server.
 
+## Authorized in-room Bilibili playback on iPhone Safari
+
+For videos you have permission to play on your site, set the Vite build variable
+`VITE_BILIBILI_MEDIA_SOURCES` in `apps/web/.env.local` (or the build environment):
+
+```dotenv
+VITE_BILIBILI_MEDIA_SOURCES={"bilibili:BV1xx411c7mD":"https://media.example.org/authorized/part-1.mp4","bilibili:BV1xx411c7mD~2":"https://media.example.org/authorized/part-2.mp4"}
+```
+
+Use the exact BV ID and part. The first part has no suffix; `~1` is an alias,
+not a separate entry. An invalid map is ignored. Use an authorized HTTPS,
+progressive H.264/AAC MP4 with `Content-Type: video/mp4`, fast-start metadata,
+and HTTP byte-range support (`206 Partial Content`) for reliable seeking. The
+browser fetches it directly; it must not require login, cookies or a special
+referrer. These URLs are visible in the web bundle and to viewers: don't use
+private tokens, signed URLs or passwords. This does not resolve arbitrary
+Bilibili links or bypass Bilibili's iframe rules.
+
+Rebuild and deploy the same frontend configuration for all room viewers who
+need playback sync. Mapped videos use the existing inline player and room
+transport controls; Safari might require a first tap. Unmapped videos keep
+the official embed and its existing mobile limitations. Node configuration
+and pairing do not change; link entry/metadata lookup keep their existing
+resolver behavior.
+
 ## Accounts and room modes
 
 Login is username-only, with no passwords. `POST /api/auth/login { username }`

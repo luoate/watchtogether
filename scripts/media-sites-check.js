@@ -9,6 +9,7 @@ import { sitePage } from '../packages/agent-core/src/site-discovery.js';
 import { cleanFavorites } from '../apps/web/src/favorites.js';
 import { cleanSeenKeys } from '../apps/web/src/seen.js';
 import { qualityIndex, sdkQuality } from '../apps/web/src/room/quality.js';
+import { hasBilibiliMedia, parseBilibiliMediaSources, playbackItem } from '../apps/web/src/room/bilibili-media.js';
 
 const streams = [2160, 1080, 720].map(resolution => ({ resolution }));
 assert.equal(qualityIndex(streams), 1);
@@ -41,6 +42,30 @@ for (const [link, id, interactive] of links) {
   assert.equal(cleanFavorites([item])[0].id, id);
   assert.deepEqual([...cleanSeenKeys([id])], [id]);
 }
+const videoId = 'bilibili:BV1xx411c7mD';
+const authorized = 'https://media.example.org/selected-part.mp4';
+const mediaSources = parseBilibiliMediaSources(JSON.stringify({ [videoId + '~1']: authorized }));
+const queueEntry = cleanFeedItem({ id: videoId, variants: [{ url: 'https://example.org/injected.mp4' }] });
+assert.deepEqual(queueEntry.variants, []);
+const localPlayback = playbackItem(queueEntry, mediaSources);
+assert.equal(localPlayback.playback, 'video');
+assert.equal(localPlayback.variants[0].url, authorized);
+assert.equal(playbackItem({ ...queueEntry, id: videoId + '~1' }, mediaSources).variants[0].url, authorized);
+assert(!JSON.stringify(queueEntry).includes(authorized));
+assert.equal(cleanFeedItem(localPlayback).playback, 'site-native');
+assert.deepEqual(cleanFeedItem(localPlayback).variants, []);
+const secondPart = cleanFeedItem({ id: videoId + '~2' });
+assert(!hasBilibiliMedia(secondPart, mediaSources));
+assert.equal(playbackItem(secondPart, mediaSources), secondPart);
+assert.equal(playbackItem(queueEntry, parseBilibiliMediaSources('')), queueEntry);
+assert.equal(secondPart.playback, 'site-native');
+assert.throws(() => parseBilibiliMediaSources(JSON.stringify({ [videoId]: authorized, [videoId + '~1']: authorized })));
+for (const url of ['http://media.example.org/a.mp4', 'https://u:p@media.example.org/a.mp4', authorized + '#t=1', '/relative.mp4']) {
+  assert.throws(() => parseBilibiliMediaSources(JSON.stringify({ [videoId]: url })));
+}
+assert.throws(() => parseBilibiliMediaSources(JSON.stringify({ 'douyin:7356906132482428172': authorized })));
+assert.throws(() => parseBilibiliMediaSources('[]'));
+
 assert.equal(parseSiteLink('https://vimeo.com.example.org/12345'), null);
 assert.equal(parseSiteLink('https://example.org/w/3dde86ae-3dc6-4a80-a7e9-689745178428'), null);
 assert.deepEqual(extractMediaTargets(links[0][0] + ' ' + links[0][1]).length, 1);

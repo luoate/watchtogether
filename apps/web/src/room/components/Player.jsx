@@ -11,6 +11,7 @@ import { Icon } from '../../icons.jsx';
 import AuthorAction from './AuthorAction.jsx';
 import { StageTrack } from '../../stage/StageTrack.jsx';
 import { formatTime } from '../../utils/time.js';
+import { hasBilibiliMedia } from '../bilibili-media.js';
 
 function Player({
   // Stable refs
@@ -38,6 +39,7 @@ function Player({
 }) {
   const positionMs = useSyncExternalStore(positionStore.subscribe, positionStore.get);
   const debugStats = useSyncExternalStore(debugStore.subscribe, debugStore.get);
+  const authorizedBilibili = hasBilibiliMedia(currentItem);
   const progress = duration > 0 ? Math.min(100, Math.max(0, (positionMs / 1000 / duration) * 100)) : 0;
   const lastWholeSecondRef = useRef(0);
 
@@ -310,7 +312,9 @@ function Player({
             <span className="media-error-icon"><Icon name="alert" size={22} /></span>
             <strong>视频无法播放</strong>
             <p>{mediaError}</p>
-            {!isEmbedded ? (
+            {authorizedBilibili ? (
+              <p className="media-error-hint">授权视频源不可用。可以留在房间内重试。</p>
+            ) : !isEmbedded ? (
               <p className="media-error-hint">
                 电脑能播、手机黑屏时，通常是手机网络无法访问 X 的 CDN
                 （video.twimg.com）。本应用只转发加密链接，不代理视频。
@@ -325,7 +329,7 @@ function Player({
                   在 {SITE_NAMES[currentItem?.platform] || '原站'} 打开
                   <Icon name="external" size={14} />
                 </a>
-              ) : variant?.url ? (
+              ) : variant?.url && !authorizedBilibili ? (
                 <a href={variant.url} target="_blank" rel="noreferrer">
                   打开直链
                   <Icon name="external" size={14} />

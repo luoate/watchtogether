@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { MSG, randomId } from '@wt/shared';
 import { roomPositionMs } from '../playback-clock.js';
 import { qualityIndex } from './quality.js';
+import { hasBilibiliMedia } from './bilibili-media.js';
 
 // Variants are ordered from highest to lowest bitrate. Starting at the
 // preferred one, visit each fallback once before asking for fresh links.
@@ -555,6 +556,12 @@ export function usePlayerControls({
       4: '地址无法访问，或视频格式不受当前浏览器支持',
     }[code] || '未知媒体错误';
     setMediaError(`${reason}（MediaError ${code || '—'}）`);
+    if (hasBilibiliMedia(currentItem)) {
+      bufferingRef.current = false;
+      setBuffering(false);
+      setStatus('授权视频源无法播放，请检查媒体服务器或在房间内重试');
+      return;
+    }
     setStatus('所有清晰度都播放失败：直链可能过期，或手机网络无法访问 video.twimg.com');
     requestReresolve();
   }

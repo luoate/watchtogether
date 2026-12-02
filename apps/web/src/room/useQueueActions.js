@@ -4,6 +4,7 @@ import { cleanFeedItem, extractMediaTargets } from '@wt/shared';
 import { favoriteQueueBatch } from '../favorites.js';
 import { confirmationStillValid, queueAdmission } from '../interaction.js';
 import { READY_MS, eligiblePeers, generationOf } from '../room-sync.js';
+import { hasBilibiliMedia } from './bilibili-media.js';
 
 // Owns queue navigation (next/prev/jump), queue management & confirmations,
 // bulk link queueing, and single-tweet parse submission.
@@ -136,8 +137,9 @@ export function useQueueActions({
     const eligible = auto && socketRef.current?.signalSupported ? eligiblePeers(participantsRef.current, peerStatusRef.current, serverNow()) : null;
     const self = `${clientIdRef.current}/${sessionIdRef.current}`;
     if (auto && eligible?.length > 1 && eligible[0] !== self) return;
-    const coordinate = target.playback !== 'site-native' && auto && eligible?.length > 1 && playbackRef.current?.paused === false;
-    const paused = target.playback === 'site-native' || coordinate || Boolean(playbackRef.current?.paused ?? true);
+    const iframeOnly = target.playback === 'site-native' && !hasBilibiliMedia(target);
+    const coordinate = !iframeOnly && auto && eligible?.length > 1 && playbackRef.current?.paused === false;
+    const paused = iframeOnly || coordinate || Boolean(playbackRef.current?.paused ?? true);
     const intent = stampIntent({ type: MSG.QUEUE_NEXT, fromItemId: current.id, toItemId: target.id, paused });
     if (coordinate) {
       intent.advance = {
