@@ -1,11 +1,8 @@
 // Wrapping a room key for the always-online computer resolver.
 //
-// The web client encrypts the 32-byte room key to the extension's P-256 public
-// key with ECDH + HKDF-SHA256 + AES-256-GCM. The server only ever stores and
-// relays this wrapper; the room key itself never leaves the browser or the
-// extension in plaintext. This file is copied verbatim into
-// apps/extension/src/computer-key.js by `npm run sync:shared`, so it must stay
-// dependency-free and rely only on Web Crypto.
+// The web client encrypts the 32-byte room key to the computer's P-256 public
+// key with ECDH + HKDF-SHA256 + AES-256-GCM. The server only stores and relays
+// the wrapper; the room key stays within the authorized clients.
 import { b64urlDecode, b64urlEncode, randomBytes } from './crypto.js';
 
 const te = new TextEncoder();

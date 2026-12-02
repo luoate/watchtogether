@@ -82,19 +82,6 @@ function searchHeaders() {
   };
 }
 
-const seenIds = new Map();
-const DEDUPE_TTL_MS = 60 * 60_000;
-
-function pruneSeen() {
-  const cutoff = Date.now() - DEDUPE_TTL_MS;
-  for (const [id, at] of seenIds) if (at < cutoff) seenIds.delete(id);
-}
-
-function rememberSeen(id) {
-  if (seenIds.size > 2000) pruneSeen();
-  seenIds.set(id, Date.now());
-}
-
 // One page of keyword search: {items, cursor} where cursor '' means exhausted.
 export async function bilibiliSearchPage(query, cursor, { fetchImpl = globalThis.fetch } = {}) {
   const key = await fetchWbiKey(fetchImpl);
@@ -127,8 +114,7 @@ export async function bilibiliSearchPage(query, cursor, { fetchImpl = globalThis
       durationMs: (Number(v.duration) || 0) * 1000,
       createdAt: Number(v.pubdate) || 0 ? new Date(Number(v.pubdate) * 1000).toISOString() : '',
     }))
-    .filter((item) => item.id !== 'bilibili:' && !seenIds.has(item.id) && !fresh.has(item.id) && fresh.add(item.id));
-  for (const item of items) rememberSeen(item.id);
+    .filter((item) => item.id !== 'bilibili:' && !fresh.has(item.id) && fresh.add(item.id));
   const numResults = Number(json?.data?.numResults) || 0;
   const next = page * 20 < Math.min(numResults, 200) ? String(page + 1) : '';
   return { items, cursor: next };

@@ -1,4 +1,4 @@
-// Minimal YouTube metadata resolver for the agent runtimes (daemon, extension).
+// Minimal YouTube metadata resolver for the Node daemon.
 // Uses the public InnerTube "player" endpoint anonymously, with the cookie-less
 // oEmbed endpoint as a fallback. No video bytes ever flow through here — only
 // metadata (title, channel, duration, poster, embeddability), which the room
@@ -34,7 +34,7 @@ async function refreshWebClient(fetchImpl) {
     webClient.pending = (async () => {
       try {
         const html = await fetchText('https://www.youtube.com/', { fetchImpl, timeoutMs: 8000 });
-        const version = /"INNERTUBE_CLIENT_VERSION":"((?:\d+\.){3}\d\d\.\d\d)"/.exec(html)?.[1];
+        const version = /"INNERTUBE_CLIENT_VERSION":"(\d+\.\d{8}\.\d{2}\.\d{2})"/.exec(html)?.[1];
         const visitor = /"visitorData":"([^"]+)"/.exec(html)?.[1];
         if (version) webClient.clientVersion = version;
         if (visitor) {
@@ -42,12 +42,10 @@ async function refreshWebClient(fetchImpl) {
         }
       } catch {
         // Keep the previous (or fallback) values; retry after the TTL.
-        webClient.at = Date.now();
       } finally {
+        webClient.at = Date.now();
         webClient.pending = null;
-        if (webClient.clientVersion && webClient.at === 0) webClient.at = Date.now();
       }
-      webClient.at = webClient.at || Date.now();
       return webClient;
     })();
   }

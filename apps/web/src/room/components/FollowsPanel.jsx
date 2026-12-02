@@ -42,11 +42,8 @@ function FollowsPanel({
   busyKey,
   error,
   notice,
-  extensionId,
-  bridgeAvailable,
   agentOnline,
   queuedIds,
-  onConnectExtension,
   onAdd,
   onRemove,
   onRefreshAuthor,
@@ -54,11 +51,9 @@ function FollowsPanel({
   onOpenDiscover,
 }) {
   const [handleDraft, setHandleDraft] = useState('');
-  const [extensionDraft, setExtensionDraft] = useState('');
   const [expanded, setExpanded] = useState({});
   const [onlyKey, setOnlyKey] = useState('');
   const [platformFilter, setPlatformFilter] = useState('all');
-  const connected = Boolean(extensionId) && bridgeAvailable;
   const hasYouTube = follows.some((entry) => entry.platform === 'youtube');
   const hasX = follows.some((entry) => entry.platform !== 'youtube');
   const activeFilter = platformFilter === 'youtube' && !hasYouTube
@@ -78,11 +73,6 @@ function FollowsPanel({
   function submitFollow(event) {
     event.preventDefault();
     if (onAdd(handleDraft)) setHandleDraft('');
-  }
-
-  function submitExtension(event) {
-    event.preventDefault();
-    if (onConnectExtension(extensionDraft)?.ok) setExtensionDraft('');
   }
 
   function toggleExpanded(key) {
@@ -137,33 +127,9 @@ function FollowsPanel({
         </div>
       ) : null}
 
-      {!connected && bridgeAvailable ? (
-        <form className="follows-connect" onSubmit={submitExtension}>
-          <label className="field">
-            <span>浏览器扩展 ID</span>
-            <input
-              className="input"
-              value={extensionDraft}
-              onChange={(event) => setExtensionDraft(event.target.value)}
-              placeholder="在 chrome://extensions 里复制本扩展 ID"
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-          <button type="submit" className="btn secondary" disabled={!extensionDraft.trim()}>
-            连接
-          </button>
-        </form>
-      ) : null}
-      {!connected ? (
-        <p className="panel-note">
-          {agentOnline
-            ? '刷新会经房间加密请在线的电脑代读。'
-            : bridgeAvailable
-              ? '填写扩展 ID 后由本机扩展直接读取。'
-              : '电脑不在线时显示上次刷新的缓存。'}
-        </p>
-      ) : null}
+      <p className="panel-note">
+        {agentOnline ? '刷新由在线电脑端处理。' : '电脑端离线时显示上次刷新的缓存。'}
+      </p>
 
       {error ? <p className="form-error" role="alert">{error}</p> : null}
       {notice ? <p className="panel-note" role="status">{notice}</p> : null}
@@ -217,11 +183,7 @@ function FollowsPanel({
                         className="btn secondary follow-refresh"
                         onClick={() => onRefreshAuthor(entry)}
                         disabled={busy}
-                        title={connected && !isYouTube
-                          ? '通过本机扩展读取这位作者的视频'
-                          : agentOnline
-                            ? '经房间请在线电脑读取最新视频'
-                            : '刷新需要一台在线的电脑'}
+                        title={agentOnline ? '请在线电脑读取最新视频' : '刷新需要一台在线的电脑'}
                       >
                         <Icon name="refresh" size={14} />
                         {busyHere ? '刷新中…' : '刷新'}

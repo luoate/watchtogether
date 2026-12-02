@@ -101,7 +101,7 @@ export default function Home({ account, onLogout }) {
             私人房间的消息<span className="term">端到端加密</span>。
           </p>
           <ol className="steps">
-            <li>连接电脑端服务或 Chrome 扩展，让电脑在线找片</li>
+            <li>启动已配对的 Node 电脑端服务，让电脑在线找片</li>
             <li>进入单人观看，粘贴视频链接或从推荐中挑片</li>
             <li>点击「邀请一起看」，朋友接受后进入共享房间</li>
           </ol>

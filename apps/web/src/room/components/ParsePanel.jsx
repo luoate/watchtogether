@@ -42,12 +42,12 @@ export default function ParsePanel({
             </div>
           ) : (
             <p className="panel-note">
-              电脑端扩展还没有连上。请在主页用「电脑」账号配对并保持在线。
+              电脑端还没有连上。请启动已配对的 Node 电脑端服务。
             </p>
           )}
         </>
       ) : (
-        <p className="panel-note">{localSolo ? '粘贴视频播放页链接。X 视频需要电脑端在线解析。' : '这台设备不用装扩展，粘贴链接由电脑端解析。'}</p>
+        <p className="panel-note">{localSolo ? '粘贴视频播放页链接。X 视频需要电脑端在线解析。' : '粘贴链接后由在线电脑端解析。'}</p>
       )}
 
       {!user.isComputer && ownerToken && computerDelivery && computerDelivery !== 'ready' ? (

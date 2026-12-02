@@ -4,7 +4,7 @@
 // Vendored from https://github.com/THEYAKUZI/x-related-video-feed (src/xapi.js),
 // MIT License, Copyright (c) 2026 THEYAKUZI. The x-client-transaction-id portion
 // is a port of https://github.com/Lqm1/x-client-transaction-id (MIT).
-// See ../../THIRD_PARTY_NOTICES.md. Local change: pickVideo also exposes per-file
+// See the included THIRD_PARTY_NOTICES.md. Local change: pickVideo also exposes per-file
 // bitrates so the WatchTogether queue can show a quality label.
 (() => {
   'use strict';

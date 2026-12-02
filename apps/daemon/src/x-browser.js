@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { CdpBrowser, findBrowserPath } from './cdp-client.js';
-import { DEFAULT_USER_AGENT } from './config.js';
+import { DEFAULT_USER_AGENT, effectiveSiteProxy } from './config.js';
 import { XError } from './x-errors.js';
 
 const CALL_TIMEOUT_MS = 45_000;
@@ -19,11 +19,11 @@ const COOKIE_SYNC_MIN_MS = 60_000;
 
 function defaultXapiPath() {
   // A packaged build ships xapi.js beside the bundle; the repository layout
-  // keeps it in the extension. Check the sibling first so a copied dist folder
+  // keeps it in the daemon content directory. Check the sibling first so a copied dist folder
   // works without the rest of the checkout.
   const sibling = fileURLToPath(new URL('./xapi.js', import.meta.url));
   if (fs.existsSync(sibling)) return sibling;
-  return fileURLToPath(new URL('../../extension/content/xapi.js', import.meta.url));
+  return fileURLToPath(new URL('../content/xapi.js', import.meta.url));
 }
 
 function mapBrowserError(error) {
@@ -85,13 +85,17 @@ export class XBrowserProvider {
   }
 
   proxyForBrowser() {
-    return this.config.proxy.url || '';
+    return effectiveSiteProxy(this.config, 'x');
   }
 
   async ensure() {
-    if (this.page && this.browser && !this.browser.closed) return { browser: this.browser, page: this.page };
     if (this.starting) return this.starting;
+    const proxyUrl = this.proxyForBrowser();
+    if (this.page && this.browser && !this.browser.closed && this.browserProxy === proxyUrl) {
+      return { browser: this.browser, page: this.page };
+    }
     this.starting = (async () => {
+      if (this.browser) await this.close();
       const executablePath = findBrowserPath(this.config.x.browserPath);
       if (!executablePath) {
         throw new XError('browser_missing', '没有找到 Chrome/Edge，请在配置里填写 x.browserPath');
@@ -100,7 +104,7 @@ export class XBrowserProvider {
         executablePath,
         headless: true,
         userDataDir: path.join(this.dataDir, 'browser-profile'),
-        proxyUrl: this.proxyForBrowser(),
+        proxyUrl,
         timeoutMs: 25_000,
         logger: this.logger,
       });
@@ -121,6 +125,7 @@ export class XBrowserProvider {
         );
         if (!ready) throw new XError('browser_failed', 'x.com 页面没有加载出 XRF_API');
         this.browser = browser;
+        this.browserProxy = proxyUrl;
         this.page = page;
         this.logger?.info('浏览器兜底引擎已启动', { executable: path.basename(executablePath) });
         return { browser, page };

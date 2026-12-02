@@ -846,7 +846,6 @@ export default function Room({ roomId, localSolo = false, account, onLogout, she
   const onRemoveFollow = useEvent((raw) => unfollowAuthor(raw));
   const onRefreshFollowAuthor = useEvent((handle) => followsFeed.refreshAuthor(handle));
   const onQueueFollowItems = useEvent((items) => followsFeed.queueItems(items));
-  const onConnectFollowExtension = useEvent((raw) => followsFeed.connectExtension(raw));
   const onSendChat = useEvent((message) => sendEvent({ type: MSG.CHAT, ...message }));
   const onCaptureMarker = useEvent(() => {
     const itemId = currentItemRef.current?.id;
@@ -1298,7 +1297,6 @@ export default function Room({ roomId, localSolo = false, account, onLogout, she
           follows={follows}
           followsFeed={followsFeed}
           queuedIds={queuedIds}
-          onConnectFollowExtension={onConnectFollowExtension}
           onAddFollow={onAddFollow}
           onRemoveFollow={onRemoveFollow}
           onRefreshFollowAuthor={onRefreshFollowAuthor}

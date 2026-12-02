@@ -20,7 +20,7 @@ import {
   applyRecommendationSettings,
   chooseExploreTopics,
   effectiveExploreTopics,
-} from '../apps/extension/src/settings.js';
+} from '../packages/agent-core/src/settings.js';
 
 // Topics are cleaned, de-duplicated case-insensitively, and bounded.
 assert.deepEqual(parseTopics(' Cats, space\ncats，music； dogs '), ['Cats', 'space', 'music', 'dogs']);

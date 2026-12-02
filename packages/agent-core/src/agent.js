@@ -1,6 +1,4 @@
-// One RoomAgent serves one room. It is runtime-agnostic: the Chrome extension
-// injects chrome.storage.session plus a tab-backed XProvider, while the daemon
-// injects its file/memory stores plus the hybrid direct/browser provider.
+// One RoomAgent serves one room. The daemon injects storage, transport and its X provider.
 import {
   BloomFilter,
   PollingAgent,
@@ -187,8 +185,7 @@ export class RoomAgent {
     // profile); each is async (rawItem, rawId) => raw fields or null.
     this.metadataProviders = metadataProviders || {};
     // YouTube discovery rides on anonymous InnerTube over this.fetch — the
-    // daemon routes it through the proxy like x.com, the extension asks the
-    // browser directly. No provider object is needed for it.
+    // daemon applies its per-site proxy policy. No provider object is needed.
     this.youTubeEnabled = youTubeProviderEnabled();
     this.settings = settings || createSettingsStore({ storage: this.storage });
     this.fetch = fetch;
@@ -308,12 +305,10 @@ export class RoomAgent {
   // identical to the computer's local copy, so the console's card and in-room
   // behavior can never disagree.
   async availableSites(settings, forSearch = false) {
-    const env = await discoveryCredentials(this.storage.local);
     return Object.keys(SITE_NAMES).filter(site => siteSettings(settings, site).enabled && (
       (site === 'x' && this.xProvider) || (site === 'youtube' && this.youTubeEnabled) || site === 'peertube'
       || (!forSearch && this.accountHomes[site]?.available())
-      || settings.sites?.[site]?.catalog?.length || (site === 'vimeo' && env.WT_VIMEO_ACCESS_TOKEN)
-      || (site === 'twitch' && env.WT_TWITCH_CLIENT_ID && env.WT_TWITCH_APP_TOKEN)
+      || settings.sites?.[site]?.catalog?.length || ['bilibili', 'vimeo', 'twitch'].includes(site)
     ));
   }
 

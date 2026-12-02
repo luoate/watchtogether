@@ -168,22 +168,15 @@ export async function sitePage(platform, { query = '', cursor = '', settings, br
         items = anon.items;
         next = anon.cursor;
       }
-    } else if (platform === 'bilibili' && query && !cursor) {
+    } else if (platform === 'bilibili' && query) {
       // Direct WBI-signed keyword search; the saved catalog still rides along
       // and keyword search merges under it.
-      let searched = { items: [], cursor: '' };
-      try {
-        searched = await bilibiliSearchPage(query, cursor, { fetchImpl });
-      } catch {
-        // Risk gate or endpoint change falls back to the catalog-only path.
-      }
+      const searched = await bilibiliSearchPage(query, cursor, { fetchImpl });
       items = searched.items;
       next = searched.cursor;
-      const localItems = local.map(item => ({ ...item, id: item.id }));
-      return { items: [...localItems, ...items].map(cleanFeedItem).filter(Boolean), cursor: next };
     } else if (!catalog.length) throw new Error('请先在电脑端「分站点设置与片单」添加' + SITE_NAMES[platform] + '视频链接');
   } catch (error) {
-    if (!local.length) throw error;
+    if (!local.length || (platform === 'bilibili' && cursor)) throw error;
   }
   const results = [...(cursor ? [] : local), ...items].map(cleanFeedItem).filter(Boolean);
   return { items: results, cursor: next };

@@ -1,5 +1,4 @@
-// Admin console on the computer account's home: pair the browser extension
-// once, then watch every live room and manage the user roster.
+// Computer account dashboard for live rooms and users.
 
 import { Icon } from '../../icons.jsx';
 import { ROOM_MODE_LABEL } from '../constants.js';
@@ -8,11 +7,6 @@ import { formatRelativeTime } from '../../utils/time.js';
 export default function AdminConsole({ admin }) {
   const {
     computerOnline,
-    extensionId,
-    setExtensionId,
-    pairComputer,
-    computerBusy,
-    computerNotice,
     computerError,
     adminRooms,
     adminRoomDestroying,
@@ -42,30 +36,9 @@ export default function AdminConsole({ admin }) {
 
       <p className="entry-note">
         <Icon name="monitor" size={14} />
-        只负责在线解析，不占观看席位。配对一次后扩展保持在线，创建房间时自动接管，不用再打开房间页。
+        在运行解析服务的电脑上执行 <code>wt-daemon init</code> 完成首次配对，再用 <code>wt-daemon start</code> 启动。已配对的电脑只需启动服务，不用重新初始化；在线解析不占观看席位。
       </p>
 
-      <label className="field">
-        <span>扩展 ID</span>
-        <input
-          className="input"
-          value={extensionId}
-          onChange={(event) => setExtensionId(event.target.value.trim())}
-          placeholder="abcdefghijklmnop"
-          autoComplete="off"
-          spellCheck={false}
-        />
-      </label>
-      <button
-        className="btn primary block"
-        type="button"
-        onClick={pairComputer}
-        disabled={computerBusy}
-      >
-        {computerBusy ? '正在连接' : '连接电脑端扩展'}
-      </button>
-
-      {computerNotice ? <p className="panel-note">{computerNotice}</p> : null}
       {computerError ? <p className="error" role="alert">{computerError}</p> : null}
 
       <div className="computer-rooms">
@@ -150,7 +123,7 @@ export default function AdminConsole({ admin }) {
 
       <p className="entry-note">
         <Icon name="lock" size={14} />
-        房间密钥在房主浏览器里包装后交给服务器，扩展本地解包；服务器看不到密钥。
+        房间密钥在房主浏览器里包装后交给服务器，电脑端本地解包；服务器看不到密钥。
         {computerKeyId ? <> 当前公钥 <code>{computerKeyId}</code></> : null}
       </p>
     </section>

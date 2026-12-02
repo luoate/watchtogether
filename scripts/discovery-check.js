@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { discover, mediaKey, shuffle } from '../apps/extension/src/discovery.js';
+import { discover, mediaKey, shuffle } from '../packages/agent-core/src/discovery.js';
 
 const item = (id, media = id, variant = '720') => ({ id, variants: [{ url: `https://video.twimg.com/ext_tw_video/${media}/pu/vid/${variant}/file.mp4?tag=1` }] });
 const convert = value => value;

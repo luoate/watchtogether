@@ -28,11 +28,56 @@ import {
   resolveTweet,
 } from '../packages/agent-core/src/index.js';
 import { startRoomService } from '../apps/daemon/src/index.js';
+import { youTubeSearchVideos } from '../packages/agent-core/src/youtube.js';
 
 let passed = 0;
 function check(condition, message) {
   assert.ok(condition, message);
   passed += 1;
+}
+
+// Keep the clock override scoped to the offline client-cache fixture.
+{
+  const realNow = Date.now;
+  const ttl = 60 * 60 * 1000;
+  let now = Date.UTC(2026, 6, 8);
+  let homepageCalls = 0;
+  let version = '2.20260708.11.12';
+  let offline = false;
+  const versions = [];
+  const fetchImpl = async (url, init) => {
+    if (url === 'https://www.youtube.com/') {
+      homepageCalls += 1;
+      if (offline) throw new Error('offline homepage');
+      return new Response(`{"INNERTUBE_CLIENT_VERSION":"${version}","visitorData":"fixture"}`);
+    }
+    assert.equal(url, 'https://www.youtube.com/youtubei/v1/search');
+    const sentVersion = JSON.parse(init.body).context.client.clientVersion;
+    assert.equal(init.headers['X-YouTube-Client-Version'], sentVersion);
+    versions.push(sentVersion);
+    return Response.json({});
+  };
+  const search = () => youTubeSearchVideos({ query: 'fixture', fetchImpl });
+  try {
+    Date.now = () => now;
+    await Promise.all([search(), search()]);
+    check(homepageCalls === 1 && versions.length === 2 && versions.every(value => value === version),
+      'concurrent YouTube searches share one refresh and use the four-part version');
+    now += ttl;
+    version = '2.20260709.13.14';
+    await search();
+    await search();
+    check(homepageCalls === 2 && versions.slice(-2).every(value => value === version),
+      'successful YouTube refresh renews the TTL');
+    now += ttl;
+    offline = true;
+    await search();
+    await search();
+    check(homepageCalls === 3 && versions.slice(-2).every(value => value === version),
+      'failed YouTube refresh retains the last version and backs off for a TTL');
+  } finally {
+    Date.now = realNow;
+  }
 }
 
 async function waitFor(predicate, message, timeoutMs = 4_000) {
@@ -195,6 +240,17 @@ function fakeSocket() {
       throw new Error('offline');
     },
   });
+
+  const noCatalogOrCredentials = normalizeAgentSettings({ sites: {
+    bilibili: { enabled: true }, twitch: { enabled: true }, vimeo: { enabled: true }, douyin: { enabled: true },
+  } });
+  const searchable = await agent.availableSites(noCatalogOrCredentials, true);
+  check(['bilibili', 'twitch', 'vimeo'].every(site => searchable.includes(site)),
+    'online search does not require a catalog or manually supplied credentials');
+  check(!searchable.includes('douyin') && (await agent.availableSites(noCatalogOrCredentials)).includes('douyin'),
+    'account-home availability does not advertise keyword search');
+  const disabled = normalizeAgentSettings({ sites: { bilibili: { enabled: false } } });
+  check(!(await agent.availableSites(disabled, true)).includes('bilibili'), 'disabled online site stays out of search');
 
   await agent.start();
   socket.open();

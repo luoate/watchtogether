@@ -9,7 +9,6 @@
 <br>
 
 <!-- badges -->
-![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-blue?logo=googlechrome&logoColor=white)
 ![React 18](https://img.shields.io/badge/React-18-61dafb?logo=react&logoColor=white)
 ![Vite 6](https://img.shields.io/badge/Vite-6-646cff?logo=vite&logoColor=white)
 ![Cloudflare Worker](https://img.shields.io/badge/Cloudflare-Worker%20%2B%20D1-f38020?logo=cloudflare&logoColor=white)
@@ -29,7 +28,7 @@
 
 ## 视频站点与电脑端配置
 
-打开本机控制台，在首页「各网站配置」选择站点。Chrome 扩展里可展开「分站点设置与片单 · 登录与授权」。每个站点可以单独开关，设置探索关键词、手动推荐条数和自动补片条数。留空时沿用通用值。同一电脑账号的解析端共用这些设置。
+打开本机控制台，在首页「各网站配置」选择站点。每个站点可以单独开关，设置探索关键词、手动推荐条数和自动补片条数。留空时沿用通用值。同一电脑账号的解析端共用这些设置。
 
 | 站点 | 找片方式 | 多人播放 |
 | --- | --- | --- |
@@ -47,7 +46,7 @@
 
 在电脑端选择哔哩哔哩时，完成扫码或网页登录后，请保持专用窗口打开，直到控制台显示「已登录 · 哔哩哔哩已确认」。旧版已经登录过可点「打开并检查登录状态」，沿用同一份本机浏览器资料。关闭窗口或重启服务后，控制台显示上次核验结果及时间。网络异常时会提示暂时无法核验，并在窗口打开期间重试。
 
-YouTube 检查原站页面的登录标记或账号控件。抖音、TikTok、Twitch、Vimeo 和 PeerTube 根据原站页面显示的账号控件判断状态。若提示「暂未识别」，可完成原站提示的验证，展开账号菜单并保持窗口打开。X 的登录入口用于配置电脑端的解析账号。Chrome 扩展里的站点登录入口使用安装扩展的浏览器。
+YouTube 检查原站页面的登录标记或账号控件。抖音、TikTok、Twitch、Vimeo 和 PeerTube 根据原站页面显示的账号控件判断状态。若提示「暂未识别」，可完成原站提示的验证，展开账号菜单并保持窗口打开。X 的登录入口用于配置电脑端的解析账号。
 
 哔哩哔哩或抖音核验成功后，在用户端「找片」选中对应站点，再点「账号首页推荐」。daemon 从已登录账号的推荐页读取作品。若抖音提示暂未显示推荐视频，请在该专用窗口打开推荐页，等作品卡片出现后重试。关键词搜索匹配配置的片单。
 
@@ -65,7 +64,7 @@ Twitch 和 Vimeo 还可以配置本机在线搜索授权。Twitch 填应用 Clie
 
 大部分"一起看"方案都要你把整台机器的屏幕共享出来，或把视频流量经一台服务器转发——又慢又费带宽。WatchTogether 反过来拆掉这条链路：
 
-- **电脑负责解析**：装一个 Chrome 扩展（或跑 `apps/daemon`），用你自己的 X 登录态解析视频（含相关视频、关键词搜索），解析结果以加密条目传进房间。
+- **电脑负责解析**：运行 Node 电脑端服务（`apps/daemon`），用你自己的 X 登录态解析视频（含相关视频、关键词搜索），解析结果以加密条目传进房间。
 - **服务器只当中转**：只负责加密消息的盲中继，**永远看不到明文，也不碰任何 X 视频内容**。
 - **手机直接播放**：每台设备各自向 `video.twimg.com` 直接请求视频流，服务器和电脑都不挡在你和 CDN 中间。
 
@@ -78,7 +77,7 @@ Twitch 和 Vimeo 还可以配置本机在线搜索授权。Twitch 填应用 Clie
 ### 环境要求
 
 - **Node.js 22.13+**（需要全局 `fetch`、Web Crypto、`node --watch`、以及本地 D1 用的 `node:sqlite`）
-- **Chrome / Edge 116+**（MV3 module service worker）— 装扩展用
+- **Chrome / Edge 116+**— 用于站点登录与浏览器兜底
 - 网络可达 `cdn.syndication.twimg.com` 和 `video.twimg.com`
 
 ### 1. 克隆并安装
@@ -102,7 +101,7 @@ npm run dev
 | 🌐 Web / Vite | `http://localhost:5173` | 绑定 `0.0.0.0`，同一局域网的手机可直接访问 |
 | 📡 API | `http://127.0.0.1:8787` | 直跑 `worker/index.js` + 本地 D1（`node:sqlite`） |
 
-Vite 把 `/api` 代理到 8787，所以浏览器里前后端同源；扩展直连 `http://127.0.0.1:8787/api`。
+Vite 把 `/api` 代理到 8787，所以浏览器里前后端同源；电脑端直连 `http://127.0.0.1:8787/api`。
 
 只想起其中一个：
 
@@ -116,12 +115,12 @@ npm run dev:web      # 只启动前端（Vite）
 ### 3. 第一次跑通（两台浏览器起步）
 
 1. 打开 `http://localhost:5173`，点登录页的 **管理员入口**（`admin` / `admin`）以预设的 **电脑端** 账号登录；在管理台先给每位观众建一个普通账号（登录不会自动建号）。
-2. 在主页"电脑端"卡片里填入扩展 ID 完成配对——一次性配对，之后常驻在线、自动接管所有房间。不想装扩展的话，也可以用 `apps/daemon` 的本地控制台完成同样的配对（见[电脑端后台服务](#-电脑端后台服务可选)）。
-3. 在电脑的 Chrome 里登录一次 <https://x.com/home>（之后不用一直开着，扩展会自动静默打开并按需复用）。
+2. 在解析电脑上[配对并启动电脑端](#配对并启动电脑端)。已配对的 Node 电脑端不需要重新初始化。
+3. 在电脑端的本地控制台完成需要的站点登录；X 登录使用独立浏览器窗口。
 4. 退出管理员，用普通账号登录后直接观看。在「找片」粘贴视频链接或选择推荐，将视频加入待播。
 5. 点「邀请一起看」分享链接。在另一台浏览器或手机用不同账号打开并接受邀请。此时创建多人房间，两边接上同一条视频和待播队列。
 
-> 💡 完整的步骤走查（含扩展加载、搜索、队列、批量加入）见下文 [▶️ 从零跑通](#-从零跑通)。
+> 💡 完整的步骤走查（含电脑端配对、解析和批量加入）见下文 [▶️ 从零跑通](#-从零跑通)。
 
 ---
 
@@ -132,8 +131,8 @@ flowchart LR
   subgraph 观众设备["手机 / 平板 / 另一台电脑"]
     W["Web 客户端 (React)<br/>加解密 · 队列 · 播放同步"]
   end
-  subgraph 电脑主机["一台装着扩展的电脑"]
-    E["电脑端解析<br/>Chrome 扩展 或 Node 后台服务"]
+  subgraph 电脑主机["运行 Node 电脑端的电脑"]
+    E["电脑端解析<br/>Node 后台服务"]
   end
   S["盲中继服务器<br/>只存密文 · 按 seq 重放"]
   X["x.com"]
@@ -152,7 +151,7 @@ flowchart LR
 | 层 | 负责 | 不负责 |
 | --- | --- | --- |
 | 浏览器 | 加解密、房间状态、队列、播放同步 | 解析推文 |
-| 电脑端（扩展 / daemon） | 解析推文 → 直链，签 GraphQL 请求 | 播放、存消息 |
+| 电脑端（daemon） | 解析推文 → 直链，签 GraphQL 请求 | 播放、存消息 |
 | 服务器 | 存/转发不透明信封、房间生命周期、账号 | **任何解密**、视频流量 |
 
 **完整的架构说明（模块划分、事件流、同步算法、改代码该动哪里、陷阱清单）见 [ARCHITECTURE.md](ARCHITECTURE.md)。**
@@ -213,14 +212,14 @@ flowchart LR
 - **技术栈**：ECDH P-256 + HKDF 派生 + AES-GCM，服务器只保存包装后的密文。
 - **静默工作**：不开抢焦点的标签页，X 登录态按需后台复用；掉线/被回收也能自动恢复。
 
-### 🖧 电脑端后台服务（可选）
+### 🖧 电脑端后台服务
 
-Chrome 扩展不是唯一选择：`apps/daemon` 是一个纯 Node 后台服务，做同样的事，但平时不占用浏览器进程。
+`apps/daemon` 是唯一的电脑端解析服务，平时不占用浏览器进程。
 
 - **零浏览器常驻**：常规情况直连 X（内存约 40–60 MB），只在登录和遇到风控兜底时才用 CDP 调起系统里的 Chrome / Edge。
 - **一个可执行目录**：`npm run daemon:build` 打包到 `dist/daemon`，内联 `@wt/shared` 与 `@wt/agent-core`，不需要 `node_modules`。
 - **本地控制台**：`127.0.0.1:4319` 上查看配置、Cookie 状态、引擎与日志，支持安装成 Windows 登录自启任务。
-- 与扩展共用 `packages/agent-core` 的房间调度逻辑，服务端协议零改动。
+- 房间调度使用 `packages/agent-core`，连接现有 Worker 的加密轮询协议。
 
 ```bash
 npm run daemon:build                 # 打包到 dist/daemon
@@ -255,21 +254,19 @@ watchtogether/
 │   │       ├── room-sync.js       同步协议 v2
 │   │       ├── queue.js           队列纯函数
 │   │       └── styles.css
-│   ├── extension/       Chrome MV3（computer 账号的解析端）
 │   │   ├── content/     x.com 内容脚本（ImmersiveMedia / SearchTimeline / xapi.js）
 │   │   └── src/         computer 控制器、feed/discovery、syndication、polling
-│   └── daemon/          电脑端 Node 后台服务（扩展的替代方案，本地控制台 + CDP）
+│   └── daemon/          电脑端 Node 后台服务（本地控制台 + CDP）
 ├── worker/              Cloudflare Worker + D1 盲中继（唯一服务端，本地直接跑）
 ├── drizzle/             D1 迁移 0000–0008
 ├── packages/
 │   ├── shared/          信封协议、Web Crypto、computer 密钥、推荐、seen、轮询传输
-│   └── agent-core/      房间调度（RoomAgent / computer 控制器），扩展与 daemon 共用
+│   └── agent-core/      房间调度（RoomAgent / computer 控制器），供 daemon 使用
 ├── scripts/             构建 / 本地 API 与托管模拟 / 验证脚本
 ├── ARCHITECTURE.md      架构说明（改代码前先读）
 └── package.json         npm workspaces
 ```
 
-> 注意：`packages/shared` 里有 7 个文件会被 `npm run sync:shared` **逐字复制**进扩展（`agent-settings`、`computer → computer-key`、`crypto`、`follows`、`polling`、`recommendation`、`seen`），`packages/agent-core` 也会被复制到 `apps/extension/src/agent-core/`（只改写 import 路径）。扩展没有打包器，跑的是副本；daemon 直接用 npm 包，不受影响。改完记得同步，细节见 ARCHITECTURE.md。
 
 ---
 
@@ -279,17 +276,16 @@ watchtogether/
 
 已配对的新版电脑端会提前为 X 备好首播视频。在 X 或混合来源下，本机待播队列为空时会直接取出最多 4 条，第一条载入播放器，其余进入待播。取走的视频由电脑端后台补充。在本机控制台「各网站配置 → X」可查看剩余视频和补片状态。
 
-### 加载扩展
+### 配对并启动电脑端
+
+在解析电脑上从仓库根目录执行（已配对可跳过 `init`）：
 
 ```bash
-# 1. 打开 chrome://extensions
-# 2. 打开右上角"开发者模式"
-# 3. "加载已解压的扩展程序"，选择仓库里的 apps/extension
-# 4. 复制扩展卡片上的 ID（32 位字母）
-# 5. 确认卡片上版本是 0.6.6
+node apps/daemon/bin/wt-daemon.js init
+node apps/daemon/bin/wt-daemon.js start
 ```
 
-如果之前加载过旧版，点 **重新加载**；已打开的 x.com 标签页会在下一次请求时自动补注入 content script，不需要手动刷新。
+本地开发时填写 `http://127.0.0.1:8787` 作为站点地址。绿色版使用 `wt-daemon.cmd init` / `wt-daemon.cmd start`。打开控制台 `http://127.0.0.1:4319` 查看配对状态和站点登录设置。
 
 ### 解析一条视频
 
@@ -299,7 +295,7 @@ watchtogether/
 https://x.com/xxx/status/1111111111111111111/video/1
 ```
 
-带 `/video/1` 后缀、分享出来的 `?s=20` 参数都能识别。扩展优先用已登录的 x.com 标签页走 `TweetResultByRestId` GraphQL 解析；标签页不可用或被 X 拒绝时，再回退到公开的 syndication 接口。
+带 `/video/1` 后缀、分享出来的 `?s=20` 参数都能识别。Node 电脑端优先用登录态解析 X 视频，按需使用浏览器或公开接口兜底，例如公开的 syndication 接口。
 
 ### 批量加入
 
@@ -316,7 +312,6 @@ https://x.com/xxx/status/1111111111111111111/video/1
 ```bash
 npm run m0:check         # 加密中继 + 代理通道 + 电脑端配对
 npm run m2:check         # 相关视频桥 + 队列控制 + 三种房间模式
-npm run m0:extension     # 真实 computer.js 控制器（mock chrome + 轮询 agent）
 npm run signals:check    # 信令身份/限速/TTL（自带进程内 Worker，不需要先起 API）
 ```
 
@@ -336,7 +331,7 @@ npm run library:check           # 账号资料（收藏/关键词/看过）
 npm run follows:check           # 关注列表归一化与增量判断
 npm run settings:check          # 电脑端设置
 npm run computer-settings:check
-npm run bridge:check            # x.com 标签页桥自修复
+npm run follow-provider:check            # x.com 标签页桥自修复
 npm run xapi:check              # queryId 查找耐改版
 npm run m0:syndication          # syndication 解析（直接访问 X，不需要本地服务）
 ```
@@ -367,10 +362,10 @@ BASE_URL=http://127.0.0.1:8787 npm run m2:check
 还有几个脚本没接进 npm，直接跑：
 
 ```bash
-node scripts/discovery-check.js       # 扩展发现流去重 / 洗牌
+node scripts/discovery-check.js       # 电脑端发现流去重 / 洗牌
 node scripts/playback-clock-check.js  # roomPositionMs
 node scripts/interaction-check.js     # 队列准入 / 确认有效性
-node scripts/seed-queue.js            # 建临时房间并写入 3 条密文条目，用于无扩展时检查队列 UI
+node scripts/seed-queue.js            # 建临时房间并写入 3 条密文条目，用于检查队列 UI
 ```
 
 ---
@@ -385,15 +380,8 @@ npm run dev:sites     # 本地预览生产 bundle：http://127.0.0.1:8787
 ```
 
 - 托管版的账号、房间、资料库、HTTPS 轮询传输、管理员接口等细节见 **[SITES-DEPLOYMENT.md](SITES-DEPLOYMENT.md)**。
-- 改托管域名时运行：
-
-  ```bash
-  node scripts/configure-extension-origin.js https://你的域名
-  ```
-
-  它会同步更新扩展的 `host_permissions`、`externally_connectable` 和 `src/sites-origins.js`。
-
-- 传输层只有 HTTPS 轮询：网页同源请求 `/api/*`，扩展在 `agentUrl` 是 `http(s)` 时自动用 `PollingAgent`。没有 WebSocket。
+- 电脑端使用托管站点的 HTTPS 地址配对；同一地址上的已配对 Node 电脑端升级无需再次初始化。
+- 传输层只有 HTTPS 轮询：网页同源请求 `/api/*`，Node 电脑端使用 `PollingAgent`。没有 WebSocket。
 
 ---
 
@@ -414,15 +402,11 @@ VITE_SERVER_URL=http://192.168.1.20:8787
 API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 ```
 
-### 扩展
-
-`manifest.json` 当前只请求 `storage`、`alarms`、`scripting` 三个权限，host 权限覆盖 X 相关域名、本地回环和当前托管 Site（详见 `apps/extension/manifest.json`）。
-
 ---
 
 ## 📜 协议要点
 
-- **账号**：`POST /api/auth/login { username }` → `{ user, token }`；`GET /api/auth/me`。无密码，同名即同账号，但账号必须先由管理员通过 `POST /api/admin/users` 创建。预设电脑账号 `computer`（显示名"电脑"）在管理员首次登录时创建；它是唯一能配对扩展的账号，且不占观众座位。
+- **账号**：`POST /api/auth/login { username }` → `{ user, token }`；`GET /api/auth/me`。无密码，同名即同账号，但账号必须先由管理员通过 `POST /api/admin/users` 创建。预设电脑账号 `computer`（显示名"电脑"）在管理员首次登录时创建；它是唯一能配对电脑端的账号，且不占观众座位。
 - **房间**：`POST /api/rooms { mode: 'solo'|'shared'|'public', name? }`，默认 `solo`，允许房主与电脑账号进入。房主可用 `PATCH /api/rooms/:id { mode: 'shared' }` 原地开启多人邀请。
 - **加密**：32 字节随机房间密钥放 `#k=`，不发给服务器；`HKDF-SHA256(roomKey, salt=roomId, info="wt-room-v1")` 派生 → AES-256-GCM。
 - **信封**（服务器可见的只有这个）：
@@ -445,9 +429,7 @@ API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 ## 🛠️ 开发注意事项
 
 1. **只有一份前端构建**：`npm run dev:web`（5173，Vite 热更新，`/api` 代理到 8787）；需要单端口产物时 `npm run build`（或只构建前端 `npm run build:web`）生成 `dist/`，用 `npm run dev:sites` 预览。
-2. **shared / agent-core 会被复制**：改 `packages/shared/src` 或 `packages/agent-core/src` 后跑 `npm run sync:shared`，否则扩展跑的仍是旧副本；`scripts/build-sites.js` 会自动同步。
 3. **只有一套服务端**：`worker/index.js`。改协议常量/加密在 `packages/shared`；改路由、认证、房间规则只改 Worker 和 D1 迁移，本地与托管同时生效。
-4. **扩展有两份 `BRIDGE_VERSION`**：`src/feed.js` 与 `content/feed.js` 必须同时改。
 5. **不要给播放位置建 React state**：它每秒变化多次，走外部 store；进度条拖动只改 DOM。
 6. **本地房间是轮询的**：消息最多 1 秒延迟，和生产一致，不要按"瞬时"去设计交互。
 7. **剧场界面的样式全部挂在 `.stage-shell` 下**：经典界面复用同一套组件，改样式时先确认作用域，别让两边互相污染。
@@ -458,7 +440,7 @@ API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 ## 🚧 M2 已知限制
 
 - 相关视频 / 搜索依赖 X 的私有 GraphQL（`ImmersiveMedia`、`SearchTimeline`）与动态 queryId，X 改版后可能暂时失效。
-- 必须有**一台**电脑在运行解析端：装了扩展的浏览器里要有已登录的 x.com 会话（扩展会自动静默补），或者跑着 daemon 并保存了 Cookie。
+- 必须有**一台**电脑在运行解析端：解析 X 的登录态内容需要在 daemon 中保存有效的 X Cookie。
 - **系统全屏只在 iOS Safari 出现**：其他浏览器没有这条 API，只能走页面全屏（隐藏界面），也不会出现系统级的悬浮小窗。
 - 页面全屏被拒时的「影院」覆盖层只是页面内的效果，不是浏览器全屏；它照样收起其他栏，按 Esc 或再点一次即可退出。
 - 公开房间**没有保密性**：知道房间号就能解密，仅供明确想要公开分享的场景使用。
@@ -490,7 +472,7 @@ API_PORT=8787 API_DB=.sites-local/watchtogether.sqlite npm run dev:api
 
 ## 🙏 相关项目
 
-- **[x-related-video-feed](https://github.com/THEYAKUZI/x-related-video-feed)** — 本项目最早就是从它改出来的：把 X 的"上滑看更多"相关视频流带到桌面端的一款免费浏览器扩展。它直接调用 X 私有的 `ImmersiveMedia` GraphQL 接口，并依赖你现有的 x.com 登录态。本项目的电脑端扩展沿用了它调用 `ImmersiveMedia`、签名 `x-client-transaction-id`、动态读取 X 前端 queryId / feature flags 的做法。
+- **[x-related-video-feed](https://github.com/THEYAKUZI/x-related-video-feed)** — 本项目最早就是从它改出来的：把 X 的"上滑看更多"相关视频流带到桌面端的一款免费浏览器扩展。它直接调用 X 私有的 `ImmersiveMedia` GraphQL 接口，并依赖你现有的 x.com 登录态。本项目的 Node 电脑端沿用了它调用 `ImmersiveMedia`、签名 `x-client-transaction-id`、动态读取 X 前端 queryId / feature flags 的做法。
 
 ---
 

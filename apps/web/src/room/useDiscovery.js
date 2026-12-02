@@ -162,7 +162,7 @@ export function useDiscovery(deps) {
       return;
     }
     if (!agentConnectedRef.current) {
-      setStatus('电脑端扩展未连接，无法搜索视频');
+      setStatus('电脑端未连接，无法搜索视频');
       return;
     }
     if (searchPendingRef.current) {
@@ -206,8 +206,7 @@ export function useDiscovery(deps) {
       setSearchBusy(false);
       setRequestFeedback({ message: '搜索请求超时，可检查电脑端后重试', retry: true });
       setStatus(
-        '电脑端 45 秒内没有返回搜索结果。请确认 Chrome 里已登录 x.com，'
-        + '刷新该标签页后再试；扩展弹窗里有最近搜索错误。',
+        '电脑端 45 秒内没有返回搜索结果。请检查 Node 电脑端控制台里的站点登录状态和运行日志后再试。',
       );
     }, SEARCH_TIMEOUT_MS);
   }

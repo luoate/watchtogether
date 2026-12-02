@@ -31,12 +31,6 @@ import {
   openFollowReply,
   sealFollowRequestForComputer,
 } from '../computer-key.js';
-import {
-  extensionBridgeAvailable,
-  loadExtensionId,
-  requestFollowFeed,
-  saveExtensionId,
-} from '../follow-feed.js';
 import { sanitizeItem } from './sanitize.js';
 
 // Opening the panel repeatedly should not re-pull the library each time.
@@ -77,9 +71,6 @@ export function useFollows({
   const busyRef = useRef('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [extensionId, setExtensionId] = useState(() => loadExtensionId());
-  const extensionIdRef = useRef(extensionId);
-  extensionIdRef.current = extensionId;
   const lastPullRef = useRef(0);
   // The in-flight room request:
   // { requestId, replyKey, key, request, resolve, reject, timer }
@@ -104,17 +95,6 @@ export function useFollows({
     });
     setNotice('');
   }, [joined]);
-
-  function connectExtension(raw) {
-    const result = saveExtensionId(raw);
-    if (!result.ok) {
-      setError(result.error);
-      return result;
-    }
-    setExtensionId(result.id);
-    setError('');
-    return result;
-  }
 
   function clearPending() {
     const pending = pendingRef.current;
@@ -221,20 +201,11 @@ export function useFollows({
     }
   }
 
-  async function runLocal(key, request) {
-    const id = extensionIdRef.current || loadExtensionId();
-    const reply = await requestFollowFeed(id, request);
-    const group = (reply.groups || []).find((entry) => followKey(entry) === key)
-      || (reply.groups || [])[0];
-    if (!group) throw new Error('扩展没有返回这个作者的视频');
-    applyPage(key, group, reply.fetchedAt, request);
-  }
-
   async function runRoom(key, request) {
     const { serverUrl: url } = depsRef.current;
     const info = await getComputerKey(url).catch(() => null);
     if (!info?.publicKey) {
-      throw new Error('电脑端还没有登记公钥，先在那台电脑上完成扩展配对');
+      throw new Error('电脑端还没有登记公钥，先在那台电脑上完成 Node 电脑端配对');
     }
     const requestId = randomId('f-');
     const replyKey = randomBytes(32);
@@ -306,10 +277,7 @@ export function useFollows({
 
     beginBusy(key);
     try {
-      const id = extensionIdRef.current || loadExtensionId();
-      if (!isYouTube && extensionBridgeAvailable() && id) {
-        await runLocal(key, request);
-      } else if (depsRef.current.agentConnected) {
+      if (depsRef.current.agentConnected) {
         await runRoom(key, request);
       } else {
         throw new Error('电脑端不在线：在电脑端刷新一次后，结果会同步到这里');
@@ -350,7 +318,7 @@ export function useFollows({
     return true;
   }
 
-  // Show the newest page a device with the extension published into the
+  // Show the newest page another device published into the
   // account library. This never fetches X by itself: the first explicit refresh
   // is what asks for the latest ten.
   useEffect(() => {
@@ -383,10 +351,7 @@ export function useFollows({
     busyKey,
     error,
     notice,
-    extensionId,
-    bridgeAvailable: extensionBridgeAvailable(),
     agentOnline: Boolean(agentConnected),
-    connectExtension,
     refreshAuthor,
     handleRoomEvent,
     handleRoomError,

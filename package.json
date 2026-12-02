@@ -23,10 +23,9 @@
     "playback-sync:check": "node scripts/playback-sync-check.js",
     "dev:sites": "node --experimental-sqlite scripts/dev-sites.js",
     "m0:check": "node scripts/m0-check.js",
-    "m0:extension": "node scripts/m0-extension-check.js",
     "m0:syndication": "node scripts/check-syndication.js",
     "m2:check": "node scripts/m2-check.js",
-    "bridge:check": "node scripts/bridge-check.js",
+    "follow-provider:check": "node scripts/follow-provider-check.js",
     "xapi:check": "node scripts/xapi-check.js",
     "daemon:check": "node scripts/daemon-x-check.js",
     "daemon:build": "node scripts/build-daemon.js",
@@ -38,8 +37,7 @@
     "computer-settings:check": "node scripts/computer-settings-check.js",
     "library:check": "node scripts/library-check.js",
     "follows:check": "node scripts/follows-check.js",
-    "crypto:check": "node scripts/crypto-check.js",
-    "sync:shared": "node scripts/sync-shared.js"
+    "crypto:check": "node scripts/crypto-check.js"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

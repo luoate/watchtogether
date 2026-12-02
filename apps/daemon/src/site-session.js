@@ -163,13 +163,13 @@ async function checkPage(send, target, site, origin, multiplePages) {
   }
 }
 
-async function createSession({ dataDir, browserPath, storage, launch, proxyForSite }, site, instance) {
+async function createSession({ dataDir, browserPath, storage, launch, proxyForSite, removeProfile }, site, instance) {
   const key = 'siteLogin:' + (instance || site);
   const origin = new URL(siteAccountUrl(site, 'home', instance)).origin;
   const profile = path.resolve(dataDir, 'site-profiles', site, instance || '');
   let active = null;
-  let starting = null;
   let openingView;
+  let closeOnLogin = false;
   let timer = null;
   let state = 'idle';
   const saved = await storage.get(key);
@@ -179,6 +179,30 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
   let stopped = false;
   let feedJob;
   let background;
+  let jobs = Promise.resolve();
+  let closing;
+  const exits = new WeakMap();
+  function serial(task) {
+    const job = jobs.then(() => {
+      if (stopped) throw new Error("服务正在关闭");
+      return task();
+    });
+    jobs = job.catch(() => {});
+    return job;
+  }
+  async function closeBrowser(connection) {
+    const exit = exits.get(connection);
+    if (!connection.closed) await connection.send("Browser.close", {}, "", { timeoutMs: 2500 }).catch(() => {});
+    connection.handleClose();
+    connection.close();
+    let timeout;
+    try {
+      const done = await Promise.race([exit, new Promise(resolve => { timeout = setTimeout(() => resolve(false), 3000); })]);
+      if (!done) throw new Error("专用浏览器尚未关闭，请重试");
+    } finally { clearTimeout(timeout); }
+    if (connection === background) background = null;
+    if (connection === active) finish(connection);
+  }
 
   function snapshot() { return { state, lastCheck }; }
   async function recordCheck(signedIn) {
@@ -203,10 +227,7 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
     const connection = active;
     if (!connection || connection.closed) return;
     clearTimeout(timer);
-    finish(connection);
-    await connection.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
-    connection.handleClose();
-    connection.close();
+    await closeBrowser(connection);
   }
   async function poll(connection, version) {
     if (connection !== active || version !== generation) return;
@@ -222,7 +243,8 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
       // Only a transition INTO signed-in state (after the window was opened
       // showing logged-out/waiting) means "login just completed". A window
       // opened while already signed in stays open so the user can browse.
-      confirmedLogin = value && state !== 'signedIn' && state !== 'closed';
+      confirmedLogin = value && closeOnLogin;
+      if (!value && openingView === 'login') closeOnLogin = true;
       state = value ? 'signedIn' : 'signedOut';
     } else {
       state = value === 'waiting' ? 'waiting' : 'unavailable';
@@ -232,7 +254,7 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
       return;
     }
     if (connection === active && version === generation) {
-      timer = setTimeout(() => void poll(connection, version), nextCheckMs);
+      timer = setTimeout(() => void serial(() => poll(connection, version)).catch(() => {}), nextCheckMs);
       timer.unref();
     }
   }
@@ -242,6 +264,8 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
   }
 
   async function launchProfile(url, headless) {
+    if (background) await closeBrowser(background);
+    if (active) await closeBrowser(active);
     const executable = findBrowserPath(browserPath());
     if (!executable) throw new Error('请安装 Chrome 或 Edge，或在本机配置中填写浏览器路径。');
     await mkdir(profile, { recursive: true, mode: 0o700 });
@@ -257,13 +281,20 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
     const connection = connectPipe(child);
     if (headless) background = connection;
     else active = connection;
-    child.once('exit', () => finish(connection));
+    exits.set(connection, new Promise(resolve => {
+      const ended = () => {
+        child.removeListener('exit', ended);
+        child.removeListener('error', ended);
+        resolve(true);
+      };
+      child.once('exit', ended);
+      child.once('error', ended);
+    }));
     try {
       await connection.send('Browser.getVersion', {}, '', { timeoutMs: 12_000 });
       if (connection.closed || stopped) throw new Error('窗口已关闭');
     } catch {
-      finish(connection);
-      connection.close();
+      await closeBrowser(connection);
       throw new Error('无法连接专用窗口。请关闭之前打开的本站专用窗口，再重试。');
     }
     return connection;
@@ -273,28 +304,23 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
     if (stopped) throw new Error('服务正在关闭');
     const url = siteAccountUrl(site, view, instance);
     if (!url) throw Object.assign(new Error('打开方式无效'), { status: 400 });
-    if (starting) {
-      if (view === openingView) return starting;
-      await starting;
-      return open(view);
-    }
     openingView = view;
-    const pendingFeed = feedJob;
-    starting = (async () => {
-      if (pendingFeed && !active) await pendingFeed.catch(() => {});
-      if (!active || active.closed) {
-        await launchProfile(url, false);
-      } else {
-        const target = await active.send('Target.createTarget', { url }, '', { timeoutMs: 5000 });
-        preferredTarget = target.targetId;
-      }
-      clearTimeout(timer);
-      state = 'checking';
-      void poll(active, ++generation);
-      return { opened: true, ...snapshot() };
-    })();
-    try { return await starting; } finally { starting = null; }
+    clearTimeout(timer);
+    if (!active || active.closed) {
+      preferredTarget = undefined;
+      await launchProfile(url, false);
+    } else {
+      const target = await active.send('Target.createTarget', { url }, '', { timeoutMs: 5000 });
+      preferredTarget = target.targetId;
+    }
+    state = 'checking';
+    closeOnLogin = view === 'login' && lastCheck?.signedIn !== true;
+    const connection = active;
+    const version = ++generation;
+    void serial(() => poll(connection, version)).catch(() => {});
+    return { opened: true, ...snapshot() };
   }
+
   async function verifyHeadless() {
     if (stopped) throw new Error('服务正在关闭');
     if (active && !active.closed) {
@@ -308,59 +334,41 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
     if (!(await hasProfile())) {
       return { checked: false, ...snapshot() };
     }
-    if (feedJob) {
-      await feedJob.catch(() => {});
-      return { checked: Boolean(lastCheck), ...snapshot() };
-    }
     const url = siteAccountUrl(site, 'home', instance);
     state = 'checking';
     let checked = false;
-    feedJob = (async () => {
-      try {
-        const connection = await launchProfile(url, true);
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          if (stopped || connection.closed) break;
-          await new Promise((r) => setTimeout(r, attempt === 0 ? 2200 : 1500));
-          const value = await checkWindow(connection, site, origin, undefined).catch(() => null);
-          if (typeof value === 'boolean') {
-            await recordCheck(value);
-            state = value ? 'signedIn' : 'signedOut';
-            checked = true;
-            break;
-          }
-        }
-        if (!checked) state = lastCheck?.signedIn ? 'signedIn' : 'unavailable';
-      } catch {
-        state = lastCheck?.signedIn ? 'signedIn' : 'unavailable';
-      } finally {
-        if (background) {
-          await background.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
-          background.close();
-          background = null;
-        }
+    try {
+      const connection = await launchProfile(url, true);
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (stopped || connection.closed) break;
+        await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 2200 : 1500));
+        if (stopped || connection.closed) break;
+        const value = await checkWindow(connection, site, origin, undefined).catch(() => null);
+        if (typeof value !== 'boolean') continue;
+        await recordCheck(value);
+        state = value ? 'signedIn' : 'signedOut';
+        checked = true;
+        break;
       }
-    })();
-    try { await feedJob; } finally { feedJob = null; }
+    } catch {
+      // An inconclusive check preserves the last observation.
+    } finally {
+      if (background) await closeBrowser(background);
+    }
+    if (!checked) state = lastCheck?.signedIn ? 'signedIn' : 'unavailable';
     return { checked, ...snapshot() };
   }
 
   async function logout() {
     clearTimeout(timer);
     generation += 1;
-    if (background) {
-      await background.send('Browser.close', {}, '', { timeoutMs: 2000 }).catch(() => {});
-      background.handleClose();
-      background.close();
-      background = null;
+    if (background) await closeBrowser(background);
+    if (active) await closeBrowser(active);
+    try {
+      await removeProfile(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch (error) {
+      throw new Error('未能删除站点登录资料，请关闭专用窗口后重试', { cause: error });
     }
-    if (active) {
-      const connection = active;
-      finish(connection);
-      await connection.send('Browser.close', {}, '', { timeoutMs: 2000 }).catch(() => {});
-      connection.handleClose();
-      connection.close();
-    }
-    await rm(profile, { recursive: true, force: true }).catch(() => {});
     lastCheck = null;
     state = 'idle';
     await storage.remove?.(key);
@@ -368,20 +376,14 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
   }
 
   return {
-    open, snapshot, hasProfile, verifyHeadless, logout,
+    open: view => serial(() => open(view)), snapshot, hasProfile,
+    verifyHeadless: () => serial(verifyHeadless), logout: () => serial(logout),
     async homepage() {
-      if (stopped) throw new Error('服务正在关闭');
       if (feedJob) return feedJob;
-      const pendingOpen = starting;
-      feedJob = (async () => {
-        if (pendingOpen) await pendingOpen;
+      feedJob = serial(async () => {
         const expression = loginExpression(site, origin);
         if (active && !active.closed) return fetchAccountHome(active, site, expression, true);
-        // The owner may close the login window immediately after scanning the
-        // QR code, before the periodic check sees the newly signed-in page.
-        if (!lastCheck?.signedIn && !(await stat(profile).catch(() => null))?.isDirectory()) {
-          throw new Error('请先在电脑端登录' + SITE_NAMES[site] + '并检查登录状态');
-        }
+        if (!(await hasProfile())) throw new Error('请先在电脑端登录' + SITE_NAMES[site] + '并检查登录状态');
         try {
           const connection = await launchProfile('about:blank', true);
           const page = await fetchAccountHome(connection, site, expression, false);
@@ -391,57 +393,37 @@ async function createSession({ dataDir, browserPath, storage, launch, proxyForSi
           if (error.code === 'login_required') await recordCheck(false);
           throw error;
         } finally {
-          if (background) {
-            await background.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
-            background.close();
-            background = null;
-          }
+          if (background) await closeBrowser(background);
         }
-      })();
+      });
       try { return await feedJob; } finally { feedJob = null; }
     },
-    // One video's metadata through this site's dedicated profile. Douyin is
-    // the only consumer today; other sites return null instead of launching a
-    // browser the player doesn't need.
-    async metadata(rawId) {
-      if (stopped || site !== 'douyin') return null;
-      if (!(await stat(profile).catch(() => null))?.isDirectory()) return null;
-      if (feedJob) await feedJob.catch(() => {});
-      const job = (async () => {
-        try {
-          const connection = await launchProfile('about:blank', true);
-          try {
-            return await fetchDouyinMetadata(connection, rawId);
-          } finally {
-            if (background) {
-              await background.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
-              background.close();
-              background = null;
-            }
-          }
-        } catch {
-          return null;
-        }
-      })();
-      return job;
-    },
+    metadata: rawId => serial(async () => {
+      if (site !== 'douyin' || !(await hasProfile())) return null;
+      if (active && !active.closed) return fetchDouyinMetadata(active, rawId);
+      const connection = await launchProfile('about:blank', true);
+      try { return await fetchDouyinMetadata(connection, rawId); }
+      finally { await closeBrowser(connection); }
+    }).catch(() => null),
     close() {
+      if (closing) return closing;
       stopped = true;
-      if (background) { background.handleClose(); background.close(); }
-      if (!active) return;
-      const connection = active;
-      finish(connection);
-      connection.handleClose();
-      connection.close();
+      clearTimeout(timer);
+      generation++;
+      closing = jobs.then(async () => {
+        if (background) await closeBrowser(background);
+        if (active) await closeBrowser(active);
+      });
+      return closing;
     },
   };
 }
 
-export async function createSiteSessions({ dataDir, browserPath, storage, launch = spawn, proxyForSite = null }) {
+export async function createSiteSessions({ dataDir, browserPath, storage, launch = spawn, proxyForSite = null, removeProfile = rm }) {
   const sessions = new Map();
   for (const site of Object.keys(SITE_NAMES).filter(id => id !== 'x')) {
     for (const instance of site === 'peertube' ? PEER_INSTANCES : [undefined]) {
-      sessions.set(instance || site, await createSession({ dataDir, browserPath, storage, launch, proxyForSite }, site, instance));
+      sessions.set(instance || site, await createSession({ dataDir, browserPath, storage, launch, proxyForSite, removeProfile }, site, instance));
     }
   }
   const accountHomes = Object.fromEntries(['bilibili', 'douyin'].map(site => [site, {
@@ -479,6 +461,6 @@ export async function createSiteSessions({ dataDir, browserPath, storage, launch
       return session ? session.hasProfile() : false;
     },
     snapshot() { return Object.fromEntries(Array.from(sessions, ([key, session]) => [key, session.snapshot()])); },
-    close() { for (const session of sessions.values()) session.close(); },
+    close() { return Promise.all(Array.from(sessions.values(), session => session.close())); },
   };
 }

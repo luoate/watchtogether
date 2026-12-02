@@ -772,7 +772,7 @@ async function commandStart(flags, runtime) {
   const finish = async () => {
     clock?.stop();
     siteAuth.stop();
-    siteSessions.close();
+    await siteSessions.close().catch(error => runtime.logger.warn(error.message));
     if (admin) await admin.close().catch(() => {});
     if (service) {
       runtime.logger.info('正在退出：先离开所有房间');

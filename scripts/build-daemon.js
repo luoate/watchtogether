@@ -13,7 +13,7 @@ import esbuild from 'esbuild';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT_DIR = path.join(ROOT, 'dist', 'daemon');
 const ENTRY = path.join(ROOT, 'apps', 'daemon', 'bin', 'wt-daemon.js');
-const XAPI = path.join(ROOT, 'apps', 'extension', 'content', 'xapi.js');
+const XAPI = path.join(ROOT, 'apps', 'daemon', 'content', 'xapi.js');
 
 const LAUNCHER = `@echo off
 setlocal
@@ -228,6 +228,7 @@ async function main() {
   }
 
   fs.copyFileSync(XAPI, path.join(OUT_DIR, 'xapi.js'));
+  fs.copyFileSync(path.join(ROOT, 'apps', 'daemon', 'THIRD_PARTY_NOTICES.md'), path.join(OUT_DIR, 'THIRD_PARTY_NOTICES.md'));
   fs.writeFileSync(path.join(OUT_DIR, 'wt-daemon.cmd'), LAUNCHER.replace(/\n/g, '\r\n'));
   // A BOM keeps Notepad and PowerShell 5.1 from reading the Chinese text as
   // the OEM code page.

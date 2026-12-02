@@ -558,6 +558,29 @@ const TWEET_RESULT = TIMELINE_JSON.data.timeline.instructions[0].entries[0]
 
   const tweet = await direct.fetchTweet({ tweetId: '1234567890' });
   assert(tweet.id === '1234567890', 'fetchTweet parses a single tweet');
+  assert(!calls.some(call => call.url.includes('syndication')), 'successful GraphQL bypasses syndication');
+  config.proxy = { url: 'http://127.0.0.1:7890', scope: 'all', sites: { x: 'direct' } };
+  const browser = new XBrowserProvider({ config, cookies: jar });
+  assert(direct.proxyFor(new URL('https://x.com/home')) === '' && browser.proxyForBrowser() === '',
+    'explicit X direct beats global all for both engines');
+  assert(direct.proxyFor(new URL('https://cdn.syndication.twimg.com/tweet-result')) === '',
+    'public X fallback also follows the direct policy');
+  assert(browser.loadXapiSource().includes('XRF_API'), 'daemon browser reads its local xapi asset');
+  config.proxy.sites.x = 'proxy';
+  assert(browser.proxyForBrowser() === config.proxy.url && direct.proxyFor(new URL('https://x.com/home')) === config.proxy.url,
+    'both X engines see proxy changes');
+  const originalGql = direct.gql;
+  const originalFallback = direct.syndicationFallback;
+  direct.gql = async () => { throw new XError('rate_limited', 'fixture'); };
+  direct.syndicationFallback = async (id, reason) => ({ id, fallback: reason.code });
+  assert((await direct.fetchTweet({ tweetId: tweet.id })).fallback === 'rate_limited', 'rate limits still fall back');
+  direct.gql = async () => ({ data: { tweetResult: { result: { __typename: 'TweetUnavailable', reason: 'Protected' } } } });
+  let rejected;
+  try { await direct.fetchTweet({ tweetId: tweet.id }); } catch (error) { rejected = error.code; }
+  assert(rejected === 'auth_required', 'protected tweet is classified before legacy parsing');
+  direct.gql = originalGql;
+  direct.syndicationFallback = originalFallback;
+
 
   const related = await direct.fetchRelated({ seedId: '1234567890', seedHandle: 'example' });
   assert(related.items.length === 1, 'fetchRelated parses a timeline');

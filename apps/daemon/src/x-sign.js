@@ -1,6 +1,6 @@
 // X web-client signing, operation lookup and response parsing, without a DOM.
 //
-// Adapted from apps/extension/content/xapi.js, which is vendored from
+// Adapted from apps/daemon/content/xapi.js, which is vendored from
 // https://github.com/THEYAKUZI/x-related-video-feed (MIT) and
 // https://github.com/Lqm1/x-client-transaction-id (MIT). The only changes are
 // that HTML is read with regular expressions instead of DOMParser and that
@@ -412,14 +412,14 @@ function userInfo(tweet) {
   };
 }
 
-export function toItem(raw) {
-  const outer = unwrapTweet(raw);
-  if (!outer) return null;
+export function toItem(raw, { strict = false } = {}) {
+  const node = raw?.__typename === 'TweetWithVisibilityResults' ? raw.tweet : raw;
   // Tombstones: X answers unavailable posts with reason codes instead of data.
   // Surfacing them distinctly keeps "no playable video" from masking cases a
   // re-login (or a different account) would fix.
-  if (outer.__typename === 'TweetUnavailable' || outer.tombstone) {
-    const reason = String(outer.reason || outer.tombstone?.reason || '');
+  if (node?.__typename === 'TweetUnavailable' || node?.__typename === 'TweetTombstone' || node?.tombstone) {
+    if (!strict) return null;
+    const reason = String(node.reason || node.tombstone?.reason || '');
     if (reason === 'NsfwLoggedOut' || reason === 'NsfwViewerHasNoStatedAge') {
       throw Object.assign(new Error('这条推文包含敏感内容，需要登录后才能查看'), { code: 'auth_required' });
     }
@@ -428,6 +428,8 @@ export function toItem(raw) {
     }
     throw Object.assign(new Error(reason || '推文不可用'), { code: 'no_video' });
   }
+  const outer = unwrapTweet(node);
+  if (!outer) return null;
   const candidates = [
     outer,
     unwrapTweet(outer.legacy.retweeted_status_result?.result),

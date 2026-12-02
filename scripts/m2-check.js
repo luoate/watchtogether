@@ -1,5 +1,7 @@
 import { pollingRoom, createCipher, generateComputerKeyPair, generateRoomKey, publicRoomKey, randomId, unwrapRoomKey, wrapRoomKey } from '@wt/shared';
 
+import { RoomAgent } from '../packages/agent-core/src/index.js';
+
 const BASE = process.env.BASE_URL || 'http://127.0.0.1:8787';
 const AGENT_URL = process.env.AGENT_URL || `${BASE}/api`;
 
@@ -11,7 +13,7 @@ const rawTweet = {
   screenName: 'carol',
   name: 'Carol',
   avatar: 'https://pbs.twimg.com/carol-avatar.jpg',
-  text: 'carol video resolved through the logged-in tab',
+  text: 'carol video resolved through the logged-in provider',
   sensitive: true,
   video: {
     poster: 'https://pbs.twimg.com/carol.jpg',
@@ -68,73 +70,18 @@ const rawFeed = {
   cursor: FEED_CURSOR,
 };
 
-const store = new Map();
-globalThis.chrome = {
-  runtime: { lastError: undefined },
-  storage: {
-    session: {
-      async get(keys) {
-        const list = typeof keys === 'string'
-          ? [keys]
-          : (Array.isArray(keys) ? keys : Object.keys(keys || {}));
-        const out = {};
-        for (const key of list) {
-          if (store.has(key)) out[key] = store.get(key);
-        }
-        return out;
-      },
-      async set(values) {
-        for (const [key, value] of Object.entries(values)) store.set(key, value);
-      },
-    },
+const xProvider = {
+  async fetchTweet() { return rawTweet; },
+  async searchVideos({ query }) {
+    return query === 'EMPTY' ? { items: [], cursor: '' } : {
+      items: [...rawFeed.items, rawFeed.items[1], { ...rawTweet, id: '2111111111111111114' }],
+      cursor: 'SEARCH-1',
+    };
   },
-  tabs: {
-    async query() {
-      return [{ id: 7, url: 'https://x.com/home', active: true, index: 0 }];
-    },
-    sendMessage(_tabId, message, callback) {
-      if (message?.type === 'wt-ping') {
-        callback({
-          ok: true,
-          pong: true,
-          bridgeVersion: 2,
-          hasSearch: true,
-          hasFeed: true,
-          hasTweet: true,
-          hasLike: true,
-        });
-        return;
-      }
-      if (message?.type === 'wt-tweet') {
-        callback({ ok: true, tweet: rawTweet });
-        return;
-      }
-      if (message?.type === 'wt-search') {
-        if (message.query === 'EMPTY') {
-          callback({ ok: true, items: [], cursor: '' });
-          return;
-        }
-        // The duplicate alice item proves search replies are deduped.
-        callback({
-          ok: true,
-          items: [...rawFeed.items, rawFeed.items[1], { ...rawTweet, id: '2111111111111111114' }],
-          cursor: 'SEARCH-1',
-        });
-        return;
-      }
-      if (message?.type !== 'wt-feed') {
-        callback({ ok: false, error: 'unexpected message' });
-        return;
-      }
-      if (message.cursor === 'EMPTY') {
-        callback({ ok: true, items: [], cursor: '' });
-        return;
-      }
-      callback({ ok: true, ...rawFeed });
-    },
+  async fetchRelated({ cursor }) {
+    return cursor === 'EMPTY' ? { items: [], cursor: '' } : rawFeed;
   },
 };
-const { startAgent } = await import('../apps/extension/src/agent.js');
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -300,10 +247,11 @@ async function main() {
 
   const created = await (await fetch(`${BASE}/api/rooms`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${owner.token}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${owner.token}` },
+    body: JSON.stringify({ mode: 'shared' }),
   })).json();
-  assert(created.visibility === 'private', 'default room should be private');
-  assert(created.mode === 'shared', 'default room should be shared');
+  assert(created.visibility === 'private', 'shared room should be private');
+  assert(created.mode === 'shared', 'explicit shared room mode should be preserved');
   const afterPrivate = await (await fetch(`${BASE}/api/rooms/public`)).json();
   assert(
     !afterPrivate.rooms.some((room) => room.roomId === created.roomId),
@@ -332,15 +280,16 @@ async function main() {
   assert(token.ok && token.token, 'agent token failed');
 
   const online = once(socket, 'agent:status', (status) => status?.connected === true);
-  await startAgent({
+  const agent = new RoomAgent({
     serverUrl: BASE,
     agentUrl: AGENT_URL,
     roomId: created.roomId,
     roomToken: token.token,
     roomKey,
-  });
+  }, { xProvider });
+  await agent.start();
   await online;
-  console.log('[ok] extension agent connected');
+  console.log('[ok] Node agent connected');
 
   const requestId = randomId('f-');
   const feedPromise = waitForDecrypted(
@@ -387,7 +336,7 @@ async function main() {
   // Keyword search goes through the same encrypted relay and carries the
   // insert-after anchor so every client can place results identically. Like
   // the web client's seenRequestFields(), the request also lists what the
-  // room has already seen: the extension keeps no returned-id history, so
+  // room has already seen: the agent keeps no returned-id history, so
   // without this the mock's seed/alice/bob would be offered again.
   const searchRequestId = randomId('q-');
   const searchPromise = waitForDecrypted(
@@ -418,13 +367,13 @@ async function main() {
   assert(searchEvent.cursor === 'SEARCH-1', 'search cursor mismatch');
 
   await new Promise((resolve) => setTimeout(resolve, 50));
-  const searchStatus = store.get('wtAgentStatus');
+  const searchStatus = agent.status;
   assert(searchStatus?.lastSearchQuery === 'cats', 'search status query missing');
   assert(searchStatus?.lastSearchCount === 1, 'search status count missing');
   assert(searchStatus?.lastSearchError === '', 'successful search should clear lastSearchError');
   console.log('[ok] keyword search sanitized, deduped, and relayed with placement');
 
-  // Ordinary tweets resolve through the logged-in tab first; the public
+  // Ordinary tweets resolve through the logged-in provider first; the public
   // syndication endpoint is only a fallback when the tab refuses or is down.
   const itemRequestId = randomId('t-');
   const itemPromise = waitForDecrypted(
@@ -452,10 +401,10 @@ async function main() {
   assert(itemEvent.item.variants[0].bitrate === 2_176_000, 'fallback variants not sorted');
   assert(itemEvent.item.poster === rawTweet.video.poster, 'fallback poster mismatch');
   assert(itemEvent.item.source === 'x-graphql', 'fallback source mismatch');
-  console.log('[ok] item resolution prefers the logged-in x.com tab');
+  console.log('[ok] item resolution prefers the logged-in X provider');
 
   // An empty feed must still reply with rawCount and clear the previous error,
-  // so the popup can distinguish "X returned nothing" from "the request failed".
+  // so the diagnostics can distinguish "X returned nothing" from "the request failed".
   const emptyRequestId = randomId('f-');
   const emptyPromise = waitForDecrypted(
     socket,
@@ -475,7 +424,7 @@ async function main() {
   assert(emptyEvent.cursor === '', 'empty cursor mismatch');
 
   await new Promise((resolve) => setTimeout(resolve, 50));
-  const feedStatus = store.get('wtAgentStatus');
+  const feedStatus = agent.status;
   assert(feedStatus?.connected === true, 'feed status lost the connection flag');
   assert(feedStatus?.roomId === created.roomId, 'feed status lost the room id');
   assert(feedStatus?.lastFeedSeedId === SEED_ID, 'feed status seed missing');
@@ -603,6 +552,7 @@ async function main() {
   assert(closedInfo.status === 404, 'destroyed room is still readable');
   console.log('[ok] live clients receive room:closed and the room record is removed');
 
+  agent.stop();
   socket.disconnect();
   setTimeout(() => process.exit(0), 100);
 }

@@ -60,7 +60,6 @@ export default function RoomSideDrawer({
   follows,
   followsFeed,
   queuedIds,
-  onConnectFollowExtension,
   onAddFollow,
   onRemoveFollow,
   onRefreshFollowAuthor,
@@ -176,11 +175,8 @@ export default function RoomSideDrawer({
           busyKey={followsFeed.busyKey}
           error={followsFeed.error}
           notice={followsFeed.notice}
-          extensionId={followsFeed.extensionId}
-          bridgeAvailable={followsFeed.bridgeAvailable}
           agentOnline={followsFeed.agentOnline}
           queuedIds={queuedIds}
-          onConnectExtension={onConnectFollowExtension}
           onAdd={onAddFollow}
           onRemove={onRemoveFollow}
           onRefreshAuthor={onRefreshFollowAuthor}

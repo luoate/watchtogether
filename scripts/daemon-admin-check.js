@@ -153,15 +153,21 @@ let backgroundGuest = false;
 let youtubeLogin;
 let douyinCookies = null;
 let douyinMetaHtml = null;
+const openProfiles = new Set();
 function launchSiteFixture(_exe, args) {
   calls.push(['site-window', args]);
   const child = new EventEmitter();
+  const profile = args.find(arg => arg.startsWith('--user-data-dir='));
+  assert(!openProfiles.has(profile), 'only one browser process may hold a site profile');
+  openProfiles.add(profile);
+  child.once('exit', () => openProfiles.delete(profile));
   const reader = new PassThrough();
   let url = args.at(-1);
   let homeUrl = 'about:blank';
   async function reply(command) {
     const { id, method, params } = command;
     let result = {};
+    if (method === 'Browser.close') calls.push(['site-close', profile]);
     if (method === 'Target.getTargets') result = { targetInfos: [{ type: 'page', targetId: 'page', url }] };
     if (method === 'Target.createTarget') {
       if (params.background) {
@@ -479,19 +485,20 @@ const port = admin.port;
     for (let i = 0; i < 120 && siteSessions.snapshot()[key].state !== expected; i++) await delay(50);
     assert(siteSessions.snapshot()[key].state === expected, key + ' detects ' + expected);
   }
+  assert((await post('/api/site-window/bilibili', { view: 'login' })).json.opened, 'reopen login for auto-close test');
   await waitForState('bilibili', 'signedOut');
   biliResponse = { code: 0, data: { isLogin: true, privateField: 'fixture' } };
   await waitForState('bilibili', 'signedIn'); // The login window is rechecked automatically.
   // Confirming a login closes the dedicated window on its own (the profile
   // persists); the feed then relaunches the stored profile in the background.
-  await delay(150);
-  assert(calls.at(-1)[0] !== 'site-window' || true, 'state machine settles after the auto-close');
+  for (let i = 0; i < 100 && !calls.some(([name, profile]) => name === 'site-close' && profile.endsWith('bilibili')); i++) await delay(20);
+  assert(calls.some(([name, profile]) => name === 'site-close' && profile.endsWith('bilibili')), 'confirmed login closes the dedicated browser');
   const [homePage, concurrentPage] = await Promise.all([siteSessions.accountHomes.bilibili.fetchPage(), siteSessions.accountHomes.bilibili.fetchPage()]);
   assert(homePage === concurrentPage && homePage.items[0]?.id === 'bilibili:BV1xx411c7mF'
     && homePage.items[0].authorId === '123' && homePage.items[0].text === '首页推荐视频', 'one authenticated page supplies clean playable cards to concurrent room requests');
   const restored = await createSiteSessions(siteSessionOptions);
   assert((await restored.accountHomes.bilibili.fetchPage()).items[0]?.handle === '测试作者', 'closed login window can reuse the stored profile for the feed');
-  restored.close();
+  await restored.close();
   const confirmed = siteSessions.snapshot().bilibili.lastCheck;
   assert(confirmed.signedIn && confirmed.at > 0 && Object.keys(confirmed).length === 2, 'only a dated boolean is persisted');
   biliResponse = { code: -412, data: { isLogin: false } };
@@ -519,11 +526,19 @@ const port = admin.port;
     await post('/api/site-window/' + site, { view: 'home' });
     await waitForState(site, 'signedIn');
     if (site === 'douyin') {
-      // Confirming the login auto-closed the window; the feed relaunches the
-      // stored profile headlessly and still returns the same cards.
-      const feed = await siteSessions.accountHomes.douyin.fetchPage();
-      assert(feed.items.length === 1 && feed.items[0].id === 'douyin:7356906132482428172' && feed.items[0].text === '海岸日出',
-        'after the auto-closed login window the Douyin feed still returns distinct native video cards');
+      const launches = calls.filter(([name]) => name === 'site-window').length;
+      douyinMetaHtml = { title: '海岸日出' };
+      const [feed, meta] = await Promise.all([
+        siteSessions.accountHomes.douyin.fetchPage(),
+        siteSessions.metadataProviders.douyin('7356906132482428172'),
+      ]);
+      douyinMetaHtml = null;
+      assert(feed.items.length === 1 && feed.items[0].id === 'douyin:7356906132482428172',
+        'Douyin account homepage returns distinct native video cards');
+      assert(meta?.text === '海岸日出', 'metadata can share the active homepage connection');
+      assert(calls.filter(([name]) => name === 'site-window').length === launches
+        && [...openProfiles].some(profile => profile.endsWith('douyin')),
+        'an already signed-in homepage stays open and concurrent metadata does not spawn a second browser');
     }
     accountControl = guest;
     await post('/api/site-window/' + site, { view: 'home' });
@@ -543,7 +558,7 @@ const port = admin.port;
       douyinCookies = null;
     }
   }
-  siteSessions.close();
+  await siteSessions.close();
   const restarted = await createSiteSessions(siteSessionOptions);
   assert(restarted.snapshot().bilibili.state === 'idle' && restarted.snapshot().bilibili.lastCheck.signedIn === false,
     'the next service run restores only the last observation');
@@ -569,7 +584,16 @@ const port = admin.port;
   assert(full && full.text === '海岸日出' && full.handle === '旅行日记' && full.durationMs === 15234
     && full.aspect === 1080 / 1920 && full.createdAt.length > 0,
     'douyin metadata reads the hydration JSON with author, duration and aspect');
-  restarted.close();
+  await restarted.close();
+  const lastLogin = (await loginStorage.get('siteLogin:douyin'))['siteLogin:douyin'];
+  const locked = await createSiteSessions({ ...siteSessionOptions, async removeProfile() {
+    throw Object.assign(new Error('profile locked'), { code: 'EPERM' });
+  } });
+  let deletionFailed = false;
+  try { await locked.logout('douyin'); } catch (error) { deletionFailed = error.cause?.code === 'EPERM'; }
+  assert(deletionFailed && locked.snapshot().douyin.lastCheck === lastLogin,
+    'failed profile deletion reports failure and keeps the recorded login');
+  await locked.close();
   const cookie = await post('/api/x/cookie', { text: 'auth_token=aaa; ct0=bbb' });
   assert(cookie.status === 200 && cookie.json.accepted === 2, 'cookie import returns the count');
   assert(calls.some(([name, text]) => name === 'cookie' && text.includes('auth_token=aaa')), 'cookie text reaches the action');

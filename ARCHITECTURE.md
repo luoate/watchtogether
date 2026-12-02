@@ -8,7 +8,7 @@
 
 ## 0. 一句话版本
 
-一个**端到端加密的盲中继**：浏览器用 URL `#` 片段里的 32 字节房间密钥把消息加密，服务器只按 `seq` 存储和转发不透明信封、从不解密。视频不经过服务器——一台电脑上的解析端（Chrome 扩展，或可选的 Node 后台服务）用 X 的登录态帮房间把推文解析成直链，播放器直接拉 `video.twimg.com`。
+一个**端到端加密的盲中继**：浏览器用 URL `#` 片段里的 32 字节房间密钥把消息加密，服务器只按 `seq` 存储和转发不透明信封、从不解密。视频不经过服务器——一台电脑上的解析端（Node 电脑端，或可选的 Node 后台服务）用 X 的登录态帮房间把推文解析成直链，播放器直接拉 `video.twimg.com`。
 
 ---
 
@@ -19,11 +19,10 @@ npm workspaces 单仓库，根目录 `watchtogether-m0`。
 ```
 apps/
   web/           React 18 + Vite 前端（房间、播放器、队列、发现、管理台）
-  extension/     Chrome MV3 扩展：computer 账号的解析端
-  daemon/        电脑端 Node 后台服务（扩展的替代方案，含本地控制台）
+  daemon/        电脑端 Node 后台服务（含本地控制台）
 packages/
   shared/        协议常量、加密、信封校验、轮询传输、共享算法（@wt/shared）
-  agent-core/    房间调度与 computer 控制器（@wt/agent-core），扩展与 daemon 共用
+  agent-core/    房间调度与 computer 控制器（@wt/agent-core），供 daemon 使用
 worker/          Cloudflare Worker 服务端（唯一实现；本地直接跑，托管部署换真 D1）
 drizzle/         D1 迁移 0000–0007
 scripts/         构建、本地 API 与托管模拟、以及一批 *:check 验证脚本
@@ -32,8 +31,7 @@ scripts/         构建、本地 API 与托管模拟、以及一批 *:check 验�
 关键事实：
 
 - **服务端只有一套**：`worker/index.js` + `drizzle/`。本地开发用 `scripts/dev-api.js` 直跑 Worker 源码、用 `node:sqlite` 模拟 D1；托管部署换的只是 `env.DB` 和域名。不存在第二套 Node 实现，也就不存在"两边都要改"。
-- **传输也只有一种**：HTTPS 轮询（`packages/shared/src/polling.js`）。网页和扩展都用它，没有 WebSocket / Socket.IO。
-- `packages/shared` 不是唯一真相源——其中 7 个文件会被**逐字复制**进扩展，`packages/agent-core` 也会被复制过去（见 6.1）。改了 shared 必须 `npm run sync:shared`。
+- **传输也只有一种**：HTTPS 轮询（`packages/shared/src/polling.js`）。网页和 Node 电脑端都用它，没有 WebSocket / Socket.IO。
 
 ---
 
@@ -45,7 +43,7 @@ scripts/         构建、本地 API 与托管模拟、以及一批 *:check 验�
 浏览器 (localhost:5173, Vite)
    │  HTTPS 轮询 /api/*  →  Vite 代理  →  :8787  worker/index.js + node:sqlite（D1 模拟）
    │                                       │
-Chrome 扩展 (computer) ── HTTPS 轮询 ──────┘   （agentUrl = http://127.0.0.1:8787/api）
+Node 电脑端 (computer) ── HTTPS 轮询 ──────┘   （agentUrl = http://127.0.0.1:8787/api）
    │  GraphQL / 会话
    ▼
 x.com
@@ -61,7 +59,7 @@ x.com
 浏览器 ──HTTPS 轮询──►  Cloudflare Worker (dist/server/index.js)
                           ├─ /api/*  → worker/index.js（D1）
                           └─ 其余    → 内嵌的静态资源表（apps/web/dist）
-Chrome 扩展 ──HTTPS 轮询──┘   （agentUrl 是 http(s) 时自动切 PollingAgent）
+Node 电脑端 ──HTTPS 轮询──┘   （agentUrl 是 http(s) 时自动切 PollingAgent）
 ```
 
 - 单一 Worker 产物，无 Durable Object / KV / R2 / WebSocket；唯一状态存储是 D1（`env.DB`）。
@@ -75,7 +73,7 @@ Chrome 扩展 ──HTTPS 轮询──┘   （agentUrl 是 http(s) 时自动切
 | 场景 | 客户端入口 | 服务端对应 |
 |---|---|---|
 | Web（本地 / 托管） | `pollingRoom()`（Socket.IO 形状的适配器） | `GET /api/rooms/:id/poll` |
-| 扩展（本地 / 托管） | `PollingAgent`（WebSocket 形状的适配器） | `/api/rooms/:id/join|messages|poll` |
+| 电脑端（本地 / 托管） | `PollingAgent`（WebSocket 形状的适配器） | `/api/rooms/:id/join|messages|poll` |
 
 两个适配器都来自 `packages/shared/src/polling.js`，`on/off/emit` 与原来的 Socket.IO 一致，所以 `useRoomLifecycle` 和 `RoomAgent` 不需要知道自己在用什么传输。
 
@@ -200,7 +198,7 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 | POST | `/api/rooms/:id/signals` | 信令 |
 | POST | `/api/rooms/:id/activity` | 续租 |
 | POST | `/api/rooms/:id/leave` | 释放席位 |
-| POST | `/api/rooms/:id/agent-token` | 生成 24h 扩展配对令牌（仅 computer 账号） |
+| POST | `/api/rooms/:id/agent-token` | 生成 24h 房间解析令牌（仅 computer 账号） |
 | PUT | `/api/rooms/:id/computer-key` | 存放被包裹的房间密钥（仅房主） |
 | POST | `/api/rooms/:id/computer-join` | computer 账号加入并拿 agent 会话 |
 | GET | `/api/me/rooms` | 我的房间 |
@@ -224,7 +222,7 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 - `room:join` `{ roomId, clientId, sessionId, name, sessionToken }` → ack `{ ok }` + `room:snapshot`（历史信封 + 房间信息）
 - `room:msg` `{ envelope }` → 校验、去重、append、扇出 `room:msg`
 - `room:signal` `{ envelope }` → 限速、TTL 校验、扇出
-- `agent:token:request` → 生成扩展令牌
+- `agent:token:request` → 生成解析端令牌
 - `time:ping` → ack `{ t0, tServer }`
 - `presence:update`、`disconnect` → 席位续租 / 释放
 
@@ -232,18 +230,17 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 
 同步与扇出集中在 Worker 的 append / poll 路径。**改消息语义永远不要动服务器**——服务器只搬箱子；语义在 `packages/shared` 和 `handlers.js`。
 
-### 5.4 扩展通道
+### 5.4 电脑端通道
 
-扩展用 `PollingAgent` 连同一个房间：
+Node 电脑端用 `PollingAgent` 连同一个房间：
 - `agent:hello` `{ roomId, roomToken }` → 取得 agent 席位（同一房间可以有多个 agent，最长 20 个令牌）
 - `agent:msg` `{ envelope }` → 走和 `room:msg` 相同的 append 路径
-- 房间里的信封通过 poll 发给 agent，所以**扩展看起来就是一个特殊客户端**，只是它发的 `agent:fetch` 请求需要它自己解密、自己回包。
+- 房间里的信封通过 poll 发给 agent，所以**电脑端是特殊客户端**，只是它发的 `agent:fetch` 请求需要它自己解密、自己回包。
 
 ### 5.5 构建
 
 `scripts/build-sites.js`：
 
-1. `sync:shared`
 2. `vite build`
 3. 把 `apps/web/dist` 每个文件 base64 塞进一个资源表
 4. esbuild 把资源表 + `worker/index.js` 打成 `dist/server/index.js`
@@ -256,7 +253,7 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 |---|---|
 | `rooms` | 房间记录、模式/可见性、computer 包裹密钥、时间戳 |
 | `sessions` | 房间内的 web/agent 座位，令牌哈希，90s 租约 |
-| `agent_tokens` | 24h 扩展配对令牌（哈希） |
+| `agent_tokens` | 24h 房间解析令牌（哈希） |
 | `envelopes` | 追加式加密日志（`seq` 自增，`room/sender/client_seq/nonce` 去重，保留 500） |
 | `users` | 账号、`is_computer`、P-256 公钥、computer 设置 |
 | `account_tokens` | 登录令牌哈希、`is_admin` |
@@ -270,7 +267,7 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 - `PollSession`：`join` 一次 → `GET poll?after=<cursor>`，成功间隔 1s，失败指数退避到 10s（`401` 清令牌重新 join，`404/403/409` 视为房间关闭）。
 - `send()` 串行队列，5xx 重试 3 次（退避 500ms×n）；`signals` 只试一次。
 - `pollingRoom()` 把上述包装成 Socket.IO 形状（`on/off/emit`），所以 `useRoomLifecycle` 无需分支。
-- `PollingAgent()` 是给扩展的 WebSocket 形状适配器。
+- `PollingAgent()` 是给电脑端的 WebSocket 形状适配器。
 - 服务端对轮询响应统一 `Cache-Control: no-store`。
 
 需要一起改的常量（都在 `worker/index.js` 或 `packages/shared/src/protocol.js`）：30 分钟空闲、90s 租约、500 条日志、3 个座位、20 个 agent token、信令 TTL/限速、`computerKeyId` 哈希方式。
@@ -286,32 +283,14 @@ HKDF-SHA256(roomKey, salt = roomId, info = "wt-room-v1") → AES-256-GCM 密钥
 | `polling.js` | `PollSession` / `pollingRoom` / `PollingAgent`——Socket.IO 和 WebSocket 形状的 HTTP 适配器 |
 | `computer.js` | computer 密钥：ECDH P-256 包裹/解包房间密钥、`computerKeyId` |
 | `agent-settings.js` | computer 设置的信封校验与合并 |
-| `recommendation.js` | 推荐算法（纯函数，前端与扩展共用） |
+| `recommendation.js` | 推荐算法（纯函数，前端与电脑端共用） |
 | `seen.js` | 已看/去重的 Bloom 过滤器与状态合并 |
 | `library.js` | 账号资料库信封校验 |
 | `index.js` | 统一再导出 |
 
-注意：`polling.js` 由 `index.js` 统一再导出，`import { pollingRoom, PollingAgent } from '@wt/shared'` 即可；扩展那边是复制副本，用相对路径 `./polling.js`。
+注意：`polling.js` 由 `index.js` 统一再导出，`import { pollingRoom, PollingAgent } from '@wt/shared'` 即可。
 
-### 6.1 逐字复制到扩展的七个文件（外加 agent-core）
-
-`scripts/sync-shared.js` 做的是 `fs.copyFileSync`：
-
-| shared 源 | 扩展目标 |
-|---|---|
-| `crypto.js` | `apps/extension/src/crypto.js` |
-| `agent-settings.js` | `apps/extension/src/agent-settings.js` |
-| `computer.js` | `apps/extension/src/computer-key.js` ← **改名了** |
-| `follows.js` | `apps/extension/src/follows.js` |
-| `polling.js` | `apps/extension/src/polling.js` |
-| `recommendation.js` | `apps/extension/src/recommendation.js` |
-| `seen.js` | `apps/extension/src/seen.js` |
-
-同一脚本还会把 `packages/agent-core/src/*.js` 复制到 `apps/extension/src/agent-core/`，只把 `@wt/shared` 改写成 `../shared.js`。扩展里**只有相对路径 import，没有 `@wt/shared`**——MV3 的 service worker 不参与 workspace 解析。所以：
-
-- 改 shared 或 agent-core 之后跑 `npm run sync:shared`。
-- 改 `apps/extension/src/{crypto,agent-settings,computer-key,follows,polling,recommendation,seen}.js` 或 `src/agent-core/*` 会被覆盖。
-- `scripts/build-sites.js` 会自动调用一次 `sync:shared`，托管构建不会漏。
+网页和 Node 电脑端直接引用共享 workspace 包，不需要生成同步副本。
 
 ---
 
@@ -482,72 +461,17 @@ Room (App.jsx)
 
 ---
 
-## 8. Chrome 扩展（`apps/extension`）
+## 8. 电脑端配对与密钥
 
-MV3，`minimum_chrome_version: 116`。**它代表 `computer` 账号**，不是每个观众都装。
-
-### 8.1 角色
-
-| 文件 | 职责 |
-|---|---|
-| `background.js` | service worker 路由：外部 `wt-pair`、内部设置、重连；keep-alive alarm（1 分钟） |
-| `src/computer.js` | 常驻控制器：轮询 `GET /api/computer/rooms`，每个房间起一个 `RoomAgent` |
-| `src/agent.js` | `RoomAgent`：一条房间加密通道，处理解析请求并回包 |
-| `src/feed.js` | service worker 侧：维护 x.com 标签页、注入/修复内容脚本、跨标签页请求 |
-| `content/xapi.js` | 页面世界里的 GraphQL 客户端 + 请求签名 |
-| `content/feed.js` | 内容脚本，把 `XRF_API` 暴露给 worker |
-| `src/syndication.js` | 公共 syndication 接口（无需登录，作为兜底） |
-| `status.html/js` | 工具栏弹窗，显示状态、改设置 |
-
-### 8.2 解析一条推文的完整链路
-
-```
-1. Web 房间发 agent:fetch { requestId, tweetId, mode }（加密信封）
-2. 服务器 append + fanout → agent:msg → RoomAgent.onmessage
-3. cipher.open 解密 → handleFetch
-4. 先走 fetchTweetFromTab（登录态，能解年龄限制/敏感内容）；失败 → syndication
-5. fetchTweetFromTab → askXTabs → ensureXTab（必要时自动开一个 inactive 的 x.com 标签页）
-6. 内容脚本收到 wt-tweet → XRF_API.tweet → GraphQL TweetResultByRestId（带签名）
-7. 回包归一化成 feed item（变体、海报、宽高比）
-8. RoomAgent 用 cipher.seal 包成 item 事件发回房间 → 所有人解密入队
-```
-
-搜索、发现、推荐分别走 `search:request` / `feed:request` / `recommend:request`，用各自的链（`searchChain` / `discoveryChain`）。
-
-### 8.3 配对与 computer 密钥
-
-- 只有 `computer` 账号（`COMPUTER_USERNAME = 'computer'`，显示名"电脑"）能配对扩展。
-- 网页调 `pairComputerExtension()`，向扩展 ID 发 `{ type:'wt-pair', mode:'computer', serverUrl, agentUrl, computerToken }`；`background.js` 校验来源（本地只允许 localhost/127.0.0.1；托管必须同源）。
-- 扩展生成 **ECDH P-256** 密钥对，`computerKeyId = SHA-256("P-256|x|y")`。公钥 POST 到 `/api/computer/key`。
-- 网页把房间密钥用这个公钥包裹（`wt-computer-key-v1`）后 PUT 到 `/api/rooms/:id/computer-key`；扩展用私钥解包，才能解密房间。
-- 服务器全程只存**包裹后的**副本。
-
-存储：`chrome.storage.local` 放配对信息/密钥对/设置缓存；`chrome.storage.session` 放运行时状态、每房间序号。
-
-### 8.4 降级与恢复
-
-- Query ID 会轮换：`xapi.js` 先查缓存（`wtOp:<Name>`，14 天），再从 X 的 bundle 里扫，仍失败才报错。
-- 标签页被丢弃：自动 reload；桥接失效：重新注入内容脚本（`BRIDGE_VERSION` 在 `src/feed.js` 和 `content/feed.js` 各有一份，**两个都要改**）。
-- 关闭码由 `polling.js` 从 HTTP 状态映射：`404` → 4004（房间已关，停止重试）、`403` → 4003（认证失败，重新取 agent token）、其余 → 4005（正常重连）。
-- 没有可用的 x.com 标签页时，明确提示用户打开并登录，而不是静默超时。
+- 在解析电脑上运行 `wt-daemon init`，用电脑账号配对。已配对的 Node 电脑端更新后只需启动服务。
+- 电脑端生成 ECDH P-256 密钥对，并向 `/api/computer/key` 登记公钥。网页使用该公钥包裹房间密钥，服务器只保存包裹结果，Node 电脑端用本地私钥解包。
+- 关注刷新走已连接电脑端的加密请求通道。电脑端离线时，网页仍可显示账户资料库中的缓存。
 
 ---
 
 ## 9. 电脑端后台服务（`apps/daemon`）
 
-Chrome 扩展之外的第二条解析端：一个纯 Node 进程，平时不启动浏览器。两者共用同一套房间调度（`packages/agent-core`）和同一套服务端协议，**服务端零改动**。
-
-### 9.1 为什么有两个解析端
-
-扩展的瓶颈在浏览器：MV3 service worker 会被回收，必须维持一个 x.com 标签页，内存随浏览器走。daemon 把与浏览器无关的部分（房间通道、解析请求、推荐/关注/去重）抽到 `packages/agent-core`，再给 daemon 配一套自己的存储和 X 访问方式：
-
-| | Chrome 扩展 | daemon |
-|---|---|---|
-| 房间调度 | `apps/extension/src/agent-core/`（同步副本） | `packages/agent-core`（npm 包） |
-| 存储 | `chrome.storage.local/session` | `state.json` + 进程内存 |
-| X 访问 | 标签页里的内容脚本（`content/xapi.js`） | 直连 HTTPS 为主，无头浏览器兜底 |
-| 登录态 | 用户现有的 x.com 会话 | 自维护的 Cookie 罐 |
-| 常驻形态 | 浏览器后台 service worker | Node 进程 + 本地控制台 |
+一个 Node 进程负责解析和房间调度，按需启动 Chrome/Edge 执行站点登录与浏览器兜底。房间调度由 `@wt/agent-core` 提供。
 
 ### 9.2 目录与职责
 
@@ -591,7 +515,6 @@ apps/daemon/
 7. 控制台 127.0.0.1:4319 同时启动（可用 --no-admin 关闭）
 ```
 
-`RoomAgent` 与扩展里跑的是**同一份代码**，差别只在注入的存储和 XProvider（见 `agent.js` 顶部注释）。
 
 `wt-daemon stop` 不直接杀进程：先读 `config.json` 找到控制台地址，`GET /api/state` 确认 `dataDir` 是同一个，再 `POST /api/shutdown`；进程收到后走和 Ctrl+C 相同的退出路径（`service.stop()` 离开所有房间 → 关控制台 → 落盘），计划任务方式下 `wscript.exe` 也会随之正常结束。控制台被关闭（`adminHttp.enabled=false` 或 `--no-admin`）时 stop 会明确报错，而不是盲杀 `node.exe`。
 
@@ -622,7 +545,7 @@ apps/daemon/
 
 ### 9.6 浏览器兜底（`x-browser.js` + `cdp-client.js`）
 
-被 X 风控或页面结构变化挡住时，用原生 CDP 启动系统的 Chrome（找不到用 Edge），在真实页面里加载**扩展同款的 `content/xapi.js`**——TLS 指纹、HTTP/2、X 自己的 JS 全都和真人浏览器一致。Cookie 每分钟最多同步一次，空闲后关闭进程。
+被 X 风控或页面结构变化挡住时，用原生 CDP 启动系统的 Chrome（找不到用 Edge），在真实页面里加载`apps/daemon/content/xapi.js`——TLS 指纹、HTTP/2、X 自己的 JS 全都和真人浏览器一致。Cookie 每分钟最多同步一次，空闲后关闭进程。
 
 ### 9.7 本地控制台
 
@@ -671,14 +594,11 @@ npm run daemon:build                              # dist/daemon，内联 shared 
 
 | 想做的事 | 主要文件 | 别忘 |
 |---|---|---|
-| 加一种房间消息 | `packages/shared/src/protocol.js`（`MSG`）→ `room/handlers.js` → 发送侧 | 服务器不用改；扩展如果要处理，记得 `sync:shared` |
 | 改队列行为 | `apps/web/src/queue.js` → `room/useQueue.js` | 纯函数保持确定性；跑 `queue:check` |
 | 改播放纠偏 | `apps/web/src/playback-sync.js` → `room/usePlaybackEngine.js` | 跑 `playback-sync:check` |
 | 改进度条/控制条 | `room/components/Player.jsx` + `room/useSeek.js` + `styles.css` | 一条 track、非受控 input、不要引入 overlay |
 | 改房间/加入流程 | `App.jsx` + `RoomDialog.jsx` + `room/useRoomLifecycle.js` | 服务端看 `worker/index.js` 的 join/poll |
-| 改加密/信封 | `packages/shared/src/crypto.js` | `npm run sync:shared`；`crypto:check`；AAD 改了就破坏兼容 |
-| 改推文解析（扩展） | `apps/extension/src/agent.js` / `xapi.js` / `syndication.js` | `xapi:check`、`m0:syndication` |
-| 改房间调度（两端共用） | `packages/agent-core/src/agent.js`、`computer.js` | `npm run sync:shared`（扩展跑的是副本）；`agent-core:check` |
+| 改推文解析 | `packages/agent-core/src/agent.js` / `xapi.js` / `syndication.js` | `xapi:check`、`m0:syndication` |
 | 改 daemon 的 X 访问 | `apps/daemon/src/x-hybrid.js` → `x-direct.js` / `x-browser.js` / `x-sign.js` | 降级只认 `x-errors.js` 的三个码；`daemon:check` |
 | 改 daemon 控制台/配置 | `apps/daemon/src/admin-http.js`、`admin-page.js`、`config.js` | `EDITABLE_CONFIG_PATHS` 白名单；`daemon-admin:check` |
 | 改服务端 | `worker/index.js` + `drizzle/`（新迁移） | `sites:check`、`signals:check` |
@@ -690,17 +610,14 @@ npm run daemon:build                              # dist/daemon，内联 shared 
 ## 11. 陷阱
 
 1. **本地是轮询，不是实时。** 消息最多 1 秒延迟，和生产一致；别按"瞬时"去设计交互或写测试断言。
-2. **共享文件被复制，不是被引用。** 改 `packages/shared/src/{crypto,computer,agent-settings,follows,polling,recommendation,seen}.js` 之后必须 `npm run sync:shared`，否则扩展跑的是旧代码。注意 `computer.js → computer-key.js` 改过名。
 3. **服务端只有一份。** 路由、认证、租约、限速都在 `worker/index.js`；本地 `dev:api` 跑的就是它，改完立即对本地和托管同时生效。
 4. **服务器看不到消息类型。** 不要试图在服务端做业务校验；那会要求服务器解密，破坏整个模型。校验放 `sanitize.js`（客户端，输入不可信）。
 5. **不要给播放位置建 React state。** 它每秒变化多次；用外部 store。同理，进度条拖动只改 DOM。
 6. **不要叠加进度条图层。** 一条原生 track + CSS 变量渐变就够。
 7. **`solo` 分支到处都有。** 改同步逻辑时确认 solo 是否需要同样行为（通常不需要）。
-8. **扩展有两份 `BRIDGE_VERSION`。** `src/feed.js` 和 `content/feed.js` 必须同时改。
 9. **`public` 房间没有秘密。** 密钥由房间号推导；别把私密内容放进公开房。
-10. **不要提交 `apps/extension/src/{crypto,computer-key,polling,...}.js` 的手工改动**——它们会被同步覆盖。
+10. **共享协议改在 `packages/shared`，电脑端任务逻辑改在 `packages/agent-core`**——Node daemon 直接使用这两个包，无需同步源码副本。
 11. **房间关闭没有墓碑。** 客户端只能从轮询 `404` 得知，所以文案统一为"已过期或被销毁"。
-12. **`packages/agent-core` 也是复制的。** 扩展里跑 `apps/extension/src/agent-core/` 的副本（只改写 import），daemon 直接用 npm 包；改完公共调度必须 `sync:shared`，否则扩展和 daemon 行为不一致。
 13. **daemon 的控制台只绑回环。** 新增路由要同时满足 `Host`/`Origin` 检查和可编辑字段白名单；`serverUrl`、`account`、`computerToken` 故意不可热改（改服务器要重新登记公钥）。
 
 ---
@@ -720,7 +637,7 @@ npm run m2:check
 npm run sites:check
 ```
 
-其余：`polling:check`、`bridge:check`、`xapi:check`、`recommendation:check`、`settings:check`、`computer-settings:check`、`library:check`、`follows:check`、`m0:extension`、`m0:syndication`、`signals:check`。
+其余：`polling:check`、`follow-provider:check`、`xapi:check`、`recommendation:check`、`settings:check`、`computer-settings:check`、`library:check`、`follows:check`、`m0:syndication`、`signals:check`。
 
 daemon / agent-core（不需要服务端，也不启动浏览器）：
 
@@ -754,4 +671,4 @@ BASE_URL=http://127.0.0.1:8787 npm run m2:check
 3. `worker/index.js` 的 `validateEnvelope` / append / poll 扇出 —— 服务器到底有多"笨"。
 4. `apps/web/src/room/handlers.js` —— 客户端如何把事件变成状态。
 5. `apps/web/src/room/usePlaybackEngine.js` + `playback-sync.js` —— 同步最难的部分。
-6. `apps/extension/src/agent.js` 的 `handleFetch` —— 视频从哪来。
+6. `packages/agent-core/src/agent.js` 的 `handleFetch` —— 视频从哪来。

@@ -1,6 +1,6 @@
 import { pollingRoom } from '@wt/shared';
 import { createCipher, generateRoomKey, randomId } from '@wt/shared';
-import { resolveTweet } from '../apps/extension/src/syndication.js';
+import { resolveTweet } from '../packages/agent-core/src/syndication.js';
 
 const BASE = (process.env.BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 

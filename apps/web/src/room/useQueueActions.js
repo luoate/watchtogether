@@ -235,7 +235,7 @@ export function useQueueActions({
       }
     }
     if (!agentConnectedRef.current) {
-      setStatus('电脑端解析端不在线，请先让电脑端连接扩展');
+      setStatus('电脑端解析服务不在线，请先启动 Node 电脑端');
       return;
     }
     sendEvent({
@@ -249,7 +249,7 @@ export function useQueueActions({
     setStatus(
       roleRef.current === 'viewer'
         ? `已把${target.platform === 'youtube' ? ' YouTube 视频' : '链接'}交给电脑端解析`
-        : target.platform === 'youtube' ? '已请求电脑端解析 YouTube 视频' : '已请求扩展解析',
+        : target.platform === 'youtube' ? '已请求电脑端解析 YouTube 视频' : '已请求电脑端解析',
     );
   }
 

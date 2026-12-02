@@ -6,6 +6,7 @@
 // content script uses. Any failure that a real browser could plausibly fix is
 // surfaced as a degradable XError so the hybrid router can switch engines.
 
+import { effectiveSiteProxy } from './config.js';
 import { XError } from './x-errors.js';
 import {
   BEARER,
@@ -194,11 +195,9 @@ export class XDirectProvider {
   }
 
   proxyFor(url) {
-    const { url: proxyUrl, scope } = this.config.proxy;
-    if (!proxyUrl) return '';
-    if (scope === 'all') return proxyUrl;
-    const host = url instanceof URL ? url.hostname : new URL(url).hostname;
-    return /(^|\.)(x\.com|twitter\.com|twimg\.com)$/i.test(host) ? proxyUrl : '';
+    const host = url.hostname.toLowerCase();
+    if (/(^|\.)(x\.com|twitter\.com|twimg\.com)$/i.test(host)) return effectiveSiteProxy(this.config, 'x');
+    return this.config.proxy.scope === 'all' ? this.config.proxy.url : '';
   }
 
   headersFor(url, { kind = 'api', method = 'GET', extra = {} } = {}) {
@@ -611,12 +610,13 @@ export class XDirectProvider {
     let item = null;
     let primaryError = null;
     try {
-      item = toItem(await this.gql('TweetResultByRestId', {
+      const json = await this.gql('TweetResultByRestId', {
         tweetId: id,
         withCommunity: false,
         includePromotedContent: false,
         withVoice: false,
-      }));
+      });
+      item = toItem(json?.data?.tweetResult?.result, { strict: true });
     } catch (error) {
       primaryError = error;
       // A rate-limited GraphQL call is exactly the case yt-dlp covers with its
@@ -635,7 +635,6 @@ export class XDirectProvider {
   // the JSON instead of the bot wall; thrown errors keep the primary reason.
   async syndicationFallback(id, primaryError) {
     try {
-      const { resolveTweet } = await import('../../../packages/agent-core/src/syndication.js');
       const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
       const url = new URL('https://cdn.syndication.twimg.com/tweet-result');
       url.searchParams.set('id', id);
@@ -650,9 +649,7 @@ export class XDirectProvider {
           'accept-language': 'en-US,en;q=0.9',
         },
         timeoutMs: this.x.requestTimeoutMs,
-        // The syndication host has its own policy; direct is right even when
-        // x.com rides the proxy.
-        proxyUrl: '',
+        proxyUrl: effectiveSiteProxy(this.config, 'x'),
       }));
       if (!response.ok) throw new Error(`syndication HTTP ${response.status}`);
       const data = await response.json?.() ?? JSON.parse(response.body || '{}');

@@ -1,35 +1,12 @@
 import assert from 'node:assert/strict';
-import { computerKeyId } from '../apps/extension/src/computer-key.js';
+import { computerKeyId } from '@wt/shared';
+import { createComputerController, createMemoryStorage, createSettingsStore } from '../packages/agent-core/src/index.js';
 import { normalizeAgentSettings } from '../packages/shared/src/agent-settings.js';
 
 // Exercise the real controller with a fake server: no network, no Chrome. The
 // fake keeps server-side settings just like D1, returns them from the room
-// poll, and records the PUT the popup path makes.
-const local = new Map();
-const session = new Map();
-function storageArea(map) {
-  return {
-    async get(keys) {
-      const list = typeof keys === 'string'
-        ? [keys]
-        : (Array.isArray(keys) ? keys : Object.keys(keys || {}));
-      const out = {};
-      for (const key of list) {
-        if (map.has(key)) out[key] = map.get(key);
-      }
-      return out;
-    },
-    async set(values) {
-      for (const [key, value] of Object.entries(values)) map.set(key, value);
-    },
-    async remove(keys) {
-      for (const key of (Array.isArray(keys) ? keys : [keys])) map.delete(key);
-    },
-  };
-}
-globalThis.chrome = {
-  storage: { local: storageArea(local), session: storageArea(session) },
-};
+// poll, and records the PUT the controller makes.
+const storage = createMemoryStorage();
 
 let serverSettings = {
   exploreTopics: ['space'],
@@ -46,7 +23,7 @@ const jsonResponse = (data, status = 200) => ({
     return data;
   },
 });
-globalThis.fetch = async (input, options = {}) => {
+const fetchImpl = async (input, options = {}) => {
   const url = new URL(String(input));
   const method = options.method || 'GET';
   const body = options.body ? JSON.parse(options.body) : null;
@@ -76,8 +53,8 @@ const {
   saveComputerSettings,
   startComputer,
   stopComputer,
-} = await import('../apps/extension/src/computer.js');
-const { loadAgentSettings } = await import('../apps/extension/src/settings.js');
+} = createComputerController({ storage, fetch: fetchImpl, pollMs: 2_000 });
+const settingsStore = createSettingsStore({ storage });
 
 async function waitFor(check, message, timeoutMs = 6000, stepMs = 50) {
   const deadline = Date.now() + timeoutMs;
@@ -99,11 +76,11 @@ try {
   await waitFor(() => computerSettings().exploreTopics[0] === 'space',
     'controller did not apply settings from the room poll');
   assert.deepEqual(computerSettings(), normalizeAgentSettings(serverSettings));
-  assert.deepEqual(await loadAgentSettings(), normalizeAgentSettings(serverSettings));
-  assert.deepEqual(local.get('wtAgentSettings'), normalizeAgentSettings(serverSettings));
+  assert.deepEqual(await settingsStore.load(), normalizeAgentSettings(serverSettings));
+  assert.deepEqual((await storage.local.get(settingsStore.key))[settingsStore.key], normalizeAgentSettings(serverSettings));
 
   // Another endpoint changes the account settings; the poll must replace the
-  // local cache without restarting the extension.
+  // local cache without restarting the controller.
   serverSettings = normalizeAgentSettings({
     exploreTopics: 'music, travel',
     relatedEnabled: false,
@@ -112,7 +89,7 @@ try {
   });
   await waitFor(() => computerSettings().exploreTopics.length === 2,
     'controller did not pick up remotely changed settings');
-  assert.deepEqual(await loadAgentSettings(), serverSettings);
+  assert.deepEqual(await settingsStore.load(), serverSettings);
 
   const saved = await saveComputerSettings({
     exploreTopics: ' Cats\ncats, art ',
@@ -128,8 +105,8 @@ try {
   });
   assert.deepEqual(saved, expected);
   assert.deepEqual(serverSettings, expected);
-  assert.deepEqual(await loadAgentSettings(), expected);
-  assert.deepEqual(local.get('wtAgentSettings'), expected);
+  assert.deepEqual(await settingsStore.load(), expected);
+  assert.deepEqual((await storage.local.get(settingsStore.key))[settingsStore.key], expected);
   const saveRequest = requests.find(entry => entry.path === '/api/computer/settings' && entry.method === 'PUT');
   assert.ok(saveRequest);
   assert.equal(saveRequest.authorization, 'Bearer test-computer-token-123456');
@@ -137,7 +114,7 @@ try {
 
   await forgetComputer();
   await assert.rejects(() => saveComputerSettings({ exploreTopics: ['late'] }), /配对电脑端/);
-  console.log('[ok] extension controller applies account settings from polls, caches them, and saves through the server');
+  console.log('[ok] Node controller applies account settings from polls, caches them, and saves through the server');
 } finally {
   stopComputer();
   await forgetComputer();

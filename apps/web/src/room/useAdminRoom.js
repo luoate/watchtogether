@@ -1,16 +1,15 @@
 // Home's data layer: room entry (create / join) plus the admin console that
-// pairs the browser extension and manages the computer resolver, every live
+// manages the computer resolver, every live
 // room, and the user roster. Home keeps the public/my-room lists and renders
 // whatever this returns.
 
 import { useEffect, useRef, useState } from 'react';
 import { parseRoomEntry } from '../utils/room-url.js';
 import { publicRoomKey } from '@wt/shared';
-import { AGENT_URL, SERVER_URL } from '../config.js';
+import { SERVER_URL } from '../config.js';
 import {
   deliverRoomKeyToComputer,
   getComputerKey,
-  pairComputerExtension,
   requestComputerRooms,
 } from '../computer-key.js';
 
@@ -30,9 +29,6 @@ export function useAdminRoom({ account }) {
 
   // ── Admin console ────────────────────────────────────────────────────────
 
-  const [extensionId, setExtensionId] = useState(
-    () => localStorage.getItem('wt:extensionId') || '',
-  );
   const [computerOnline, setComputerOnline] = useState(false);
   const [computerKeyId, setComputerKeyId] = useState('');
   const [adminRooms, setAdminRooms] = useState([]);
@@ -45,8 +41,6 @@ export function useAdminRoom({ account }) {
   const [userDeleteBusy, setUserDeleteBusy] = useState('');
   const [userDeleteConfirm, setUserDeleteConfirm] = useState('');
   const [userDeleteError, setUserDeleteError] = useState('');
-  const [computerBusy, setComputerBusy] = useState(false);
-  const [computerNotice, setComputerNotice] = useState('');
   const [computerError, setComputerError] = useState('');
   const [homeToast, setHomeToast] = useState('');
 
@@ -172,28 +166,6 @@ export function useAdminRoom({ account }) {
     }
   }
 
-  async function pairComputer() {
-    setComputerBusy(true);
-    setComputerNotice('');
-    setComputerError('');
-    setHomeToast('正在连接电脑端扩展…');
-    try {
-      await pairComputerExtension(extensionId, {
-        serverUrl: SERVER_URL,
-        agentUrl: AGENT_URL,
-        computerToken: account.token,
-      });
-      localStorage.setItem('wt:extensionId', extensionId.trim());
-      setComputerNotice('已连接。扩展会保持在线，自动服务所有房间。');
-      setHomeToast('电脑端扩展已连接');
-    } catch (err) {
-      setComputerError(`配对失败：${err.message}`);
-      setHomeToast(`配对失败：${err.message}`);
-    } finally {
-      setComputerBusy(false);
-    }
-  }
-
   // ── Room entry actions ───────────────────────────────────────────────────
 
   async function startViewing() {
@@ -281,8 +253,6 @@ export function useAdminRoom({ account }) {
     joinPublic,
 
     // Admin console
-    extensionId,
-    setExtensionId,
     computerOnline,
     computerKeyId,
     adminRooms,
@@ -298,13 +268,10 @@ export function useAdminRoom({ account }) {
     userDeleteConfirm,
     setUserDeleteConfirm,
     userDeleteError,
-    computerBusy,
-    computerNotice,
     computerError,
     createManagedUser,
     deleteManagedUser,
     destroyAdminRoom,
-    pairComputer,
 
     // Toast shared by every action above
     homeToast,

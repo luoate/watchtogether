@@ -66,9 +66,9 @@ assert.throws(() => validateSiteCatalogs({ bilibili: { catalog: [links[2][0]] } 
 assert.deepEqual(planRecommendationSources({ platform: 'mixed', availableSites: [] }), []);
 assert(planRecommendationSources({ platform: 'mixed', topics: ['cats'], availableSites: ['bilibili'] })
   .every(source => source.platform === 'bilibili'));
-const opts = { settings: siteSettings(settings, 'bilibili'), fetchImpl: () => assert.fail('unexpected network request') };
+const opts = { settings: siteSettings(settings, 'bilibili'), fetchImpl: async () => { throw new Error('fixture offline'); } };
 assert.equal((await sitePage('bilibili', { ...opts, query: 'cats' })).items[0].id, links[0][1]);
-assert.equal((await sitePage('bilibili', { ...opts, query: 'other' })).items.length, 0);
+await assert.rejects(sitePage('bilibili', { ...opts, query: 'other' }), /fixture offline/);
 assert.equal((await sitePage('bilibili', { ...opts, query: 'other', browse: true })).items.length, 2);
 
 const json = value => Response.json(value);
@@ -106,7 +106,7 @@ assert.equal(twitch.cursor, 'last');
 
 // Bilibili keyword search goes through the WBI-signed web interface, merging
 // its results under any catalog entries that match the query.
-const bili = await sitePage('bilibili', { query: 'cats', settings: siteSettings(settings, 'bilibili'),
+const biliOptions = { query: 'cats', settings: siteSettings(settings, 'bilibili'),
   fetchImpl(url, init) {
     const request = new URL(url);
     if (request.origin === 'https://api.bilibili.com' && request.pathname === '/x/web-interface/nav') {
@@ -119,13 +119,16 @@ const bili = await sitePage('bilibili', { query: 'cats', settings: siteSettings(
     assert(request.searchParams.get('w_rid')?.length === 32, 'search request carries a w_rid signature');
     assert(request.searchParams.get('wts'), 'search request carries a timestamp');
     assert(init.headers.Cookie.includes('buvid3='), 'search request carries a buvid3 cookie');
-    return json({ code: 0, data: { numResults: 3, result: [
+    if (request.searchParams.get('page') === '2') return json({ code: 0, data: { numResults: 23, result: [{ bvid: 'BV1Search03C', title: 'Older cats' }] } });
+    assert.equal(request.searchParams.get('page'), '1');
+    return json({ code: 0, data: { numResults: 23, result: [
       { bvid: 'BV1Search01A', title: 'Cat <em class="keyword">highlight</em>', author: 'up1', mid: 42, duration: 91, pubdate: 1700000000 },
       { bvid: 'BV1Search01A', title: 'duplicate', author: 'up2', mid: 7, duration: 5, pubdate: 1700000001 },
       { bvid: 'BV1Search02B', title: 'More cats', author: 'up3', mid: 43, duration: 30 },
     ] } });
   },
-});
+};
+const bili = await sitePage('bilibili', biliOptions);
 assert.equal(bili.items[0].id, 'bilibili:BV1xx411c7mD~2');
 assert.equal(bili.items[1].id, 'bilibili:BV1Search01A');
 assert.equal(bili.items[1].text, 'Cat highlight');
@@ -133,7 +136,12 @@ assert.equal(bili.items[1].authorId, '42');
 assert.equal(bili.items[1].durationMs, 91000);
 assert.equal(bili.items[2].id, 'bilibili:BV1Search02B');
 assert.equal(bili.items.length, 3, 'duplicate search results are dropped');
-assert.equal(bili.cursor, '');
+assert.equal(bili.cursor, '2');
+assert.deepEqual((await sitePage('bilibili', biliOptions)).items, bili.items);
+const second = await sitePage('bilibili', { ...biliOptions, cursor: bili.cursor });
+assert.deepEqual(second.items.map(item => item.id), ['bilibili:BV1Search03C']);
+assert.equal(second.cursor, '');
+await assert.rejects(sitePage('bilibili', { ...opts, query: 'cats', cursor: '2' }), /fixture offline/);
 const local = createMemoryStorage().local;
 const fallback = { WT_VIMEO_ACCESS_TOKEN: 'from-environment' };
 assert.deepEqual(await accessStatus(local, 'vimeo', fallback), { source: 'environment' });

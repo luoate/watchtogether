@@ -34,11 +34,11 @@ the schema-only SQL migrations under `drizzle/` during publication.
 
 For the existing M2 suite against a running Sites preview or a local
 `npm run dev:api`, leave `BASE_URL` at its default (`http://127.0.0.1:8787`) and
-run `npm run m2:check`. This tests the actual extension resolver with mocked X
+run `npm run m2:check`. This tests the real Node room agent with mocked X
 responses, encrypted messages, shared queue controls and room closure.
 
-`npm run library:check`, `npm run bridge:check` and `npm run xapi:check` cover
-the account library envelope, the x.com tab bridge and X queryId lookup without
+`npm run library:check`, `npm run follow-provider:check` and `npm run xapi:check` cover
+the account library envelope, follow timeline and search fallback and X queryId lookup without
 a server.
 
 ## Accounts and room modes
@@ -52,10 +52,10 @@ Treat usernames as labels, not credentials. Room content stays protected by the
 key in the URL fragment, which never reaches the Worker.
 
 The preset account `computer` (display name `电脑`, `isComputer: true`) is created
-on first login. It is the only account that can pair the extension
+on first login. It is the only account that can pair the Node resolver
 (`/agent-token` returns `computer_only` for anyone else), and it never counts as a
-viewer or takes a viewer seat. Pairing happens once on the account home: the
-extension stores the computer token in `chrome.storage.local`, publishes an ECDH
+viewer or takes a viewer seat. Pair once with `wt-daemon init`: the
+daemon stores the computer token locally, publishes an ECDH
 P-256 public key, and then serves every room automatically. Anonymous room
 creation returns 401; web joins require `sessionToken` in the join body.
 
@@ -106,9 +106,9 @@ broadcast `seen:state` in the room — `{ userId, bloom, count }`, where `bloom`
 is a base64url 16,384-bit Bloom filter from `packages/shared/src/seen.js`.
 `feed:request` and `search:request` carry `userId`, `excludeIds` (up to 2,500),
 `excludeFilters` (up to 6 Bloom filters) and a random `shuffleSeed`; the
-extension applies them per account and room so the same viewer is not offered
+daemon applies them per account and room so the same viewer is not offered
 the same items twice and different viewers keep their own history. The
-extension itself keeps only pagination cursors, not a returned-item history, so
+daemon itself keeps only pagination cursors, not a returned-item history, so
 an item that was queued but never played can be offered again after it leaves
 the queue.
 `SYNC_REQUEST` / `SYNC_STATE` exist in the shared protocol but are not sent yet.
@@ -128,7 +128,7 @@ refused with 409 `computer_key_changed`; a missing registration with 409
 
 `GET /api/computer/rooms` is the resolver's heartbeat and room list: only rooms
 whose `computer_key_id` matches the registered key are returned, together with
-the wrapper. The extension unwraps each key locally, then exchanges its account
+the wrapper. The daemon unwraps each key locally, then exchanges its account
 for an ordinary per-room agent credential with
 `POST /api/rooms/:id/computer-join`. That inserts an `agent_tokens` row directly,
 without a page session. The server never sees a plaintext room key.
@@ -139,21 +139,21 @@ endpoint paired to the same computer account reads the same values.
 `PUT /api/computer/settings` replaces it, both computer-only; the body is
 normalized by `packages/shared/src/agent-settings.js` (topics cleaned,
 de-duplicated case-insensitively, capped at 30 × 40 characters; three booleans)
-and limited to 16 KiB. The extension controller also receives `settings` from
+and limited to 16 KiB. The daemon controller also receives `settings` from
 its four-second `GET /api/computer/rooms` poll and caches the normalized object
-in `chrome.storage.local` for room agents. The local copy is only a cache; no
+in its local state file for room agents. The local copy is only a cache; no
 endpoint owns settings.
 
 Migration `0003_computer.sql` adds `users.public_key`, `users.public_key_id`,
 `users.computer_seen_at`, `rooms.computer_key` and `rooms.computer_key_id`.
 Values are written only by the routes above; publish the migration before
-pairing a new extension. Migration `0007_computer_settings.sql` adds
+pairing a new resolver. Migration `0007_computer_settings.sql` adds
 `users.computer_settings` for the settings object; apply it before publishing a
 Worker that reads that column.
 
 Apply `drizzle/0008_solo_viewing.sql` with the updated Worker. It adds pending
 invitations, short-lived encrypted resolver requests, and the computer's solo
-capability heartbeat. Update the daemon or reload the updated extension to
+capability heartbeat. Update the daemon to
 enable computer-assisted search while watching alone.
 
 Viewers start with a device-local queue. Opening an invitation displays the
@@ -181,14 +181,14 @@ D1 migrations under `drizzle/` are applied on publication: `0001_accounts.sql`
 (admin flag on account tokens), `0005_library.sql` (`user_library`),
 `0006_room_signals.sql` (`room_signals`) and `0007_computer_settings.sql`
 (`users.computer_settings`). Existing rows default to `shared` and to empty
-computer settings, which the extension normalizes to the built-in defaults.
+computer settings, which the daemon normalizes to the built-in defaults.
 
 ## Transport and retention
 
 The Sites build polls once per second while connected, with retries backing off
 to ten seconds. Messages retain their encrypted envelope format and are ordered
 by server sequence. Retries with the same sender/sequence/nonce are deduplicated.
-Web sessions and extension agents use random bearer credentials stored only on
+Web sessions and Node room agents use random bearer credentials stored only on
 the client; D1 stores credential hashes. Plaintext room keys never reach the API;
 the server stores and relays only keys wrapped to the computer's public key.
 Private and solo room names are not stored. Public room keys remain intentionally derived
@@ -204,7 +204,7 @@ deletion cascades to sessions, agent grants and envelopes. The computer account
 counts as online while its key registration heartbeat is under 60 seconds old.
 Agent pairing grants last 24 hours; the global computer controller simply asks
 `computer-join` for a fresh grant when it reconnects or when a room rejects an
-expired token with 401, so a paired extension does not need to be paired again.
+expired token with 401, so a paired daemon does not need to be paired again.
 
 ## Ephemeral encrypted signals (stage 2)
 
@@ -247,28 +247,15 @@ slot limits, rate/sequence/TTL and lifecycle tests. Run `npm run signals:check`
 for the signal-specific integration check; it starts the Worker in-process
 against an in-memory D1 shim and shuts everything down in `finally`.
 
-## Extension
+## Node computer resolver
 
-Reload `apps/extension` from Chrome's extension manager after updating. Sign in
-with the `电脑` account on the hosted home page and pair the extension once; it
-stays online and serves every room the account can see. Re-pairing is only needed
-after moving to a different Site origin or clearing extension storage. The
-extension uses the HTTPS polling transport for both local and hosted origins.
-Hosted origins must be explicitly listed in both `manifest.json`
-(`host_permissions` and `externally_connectable`) and `src/sites-origins.js`,
-which `background.js` imports; run
-`node scripts/configure-extension-origin.js https://your-origin` instead of
-editing them by hand, and never add arbitrary origins or pass a room key to a
-different API host. The current hosted origin is
-`https://watchtogether.flaredpond2.chatgpt.site`, and the manifest is at version
-0.6.6.
+Run `wt-daemon init` once on the resolver computer with the hosted Site URL and
+computer account, then run `wt-daemon start`. For the portable Windows build,
+use `wt-daemon.cmd`. An already paired Node daemon can be upgraded without
+reinitializing; preserve its data directory. Site sign-in and browser fallback
+still use dedicated Chrome or Edge sessions when needed. The Worker never
+contacts x.com.
 
-X requests still run inside a logged-in `x.com` page on the paired computer. The
-extension reuses an existing x.com tab, opens one in the background
-(`active: false`, `autoDiscardable: false`) when none exists, and keeps it for
-requests from every room; the Worker never contacts x.com.
-
-The Site retains its existing owner-only audience. Room visibility does not grant
-access to a private Site: another visitor also needs Site access. Hosted browser
-sign-in and extension cookie behavior require a real Chrome check. The local
-transport tests do not verify X login, video CDN access or actual media playback.
+The Site retains its existing access controls: a room link does not grant
+access to a private Site. Local transport tests do not verify hosted sign-in,
+real media-site sessions, CDN access, or playback.

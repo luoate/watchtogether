@@ -3296,22 +3296,19 @@ button:focus-visible {
   .favorites-list { max-height: 280px; }
 }
 
-.follows-add,
-.follows-connect {
+.follows-add {
   display: flex;
   align-items: flex-end;
   gap: 8px;
   margin-bottom: 10px;
 }
 
-.follows-add .field,
-.follows-connect .field {
+.follows-add .field {
   flex: 1;
   min-width: 0;
 }
 
-.follows-add .btn,
-.follows-connect .btn {
+.follows-add .btn {
   height: 36px;
 }
 

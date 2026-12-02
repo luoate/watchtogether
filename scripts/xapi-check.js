@@ -1,10 +1,10 @@
 // Verifies x.com GraphQL operation lookup without a browser: the tolerant
 // bundle parser, the persisted last-good queryId, and the live retry. Uses the
-// real apps/extension/content/xapi.js inside a vm context.
+// real apps/daemon/content/xapi.js inside a vm context.
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const source = fs.readFileSync('apps/extension/content/xapi.js', 'utf8');
+const source = fs.readFileSync('apps/daemon/content/xapi.js', 'utf8');
 
 let passed = 0;
 function assert(condition, message) {

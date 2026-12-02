@@ -1,6 +1,4 @@
 // Shared browser/Node Web Crypto helpers.
-// This file is copied verbatim into apps/extension/src/crypto.js by
-// `npm run sync:shared`; keep it dependency-free.
 
 const te = new TextEncoder();
 const td = new TextDecoder();

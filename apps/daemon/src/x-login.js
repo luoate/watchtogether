@@ -7,6 +7,7 @@
 import path from 'node:path';
 
 import { CdpBrowser, findBrowserPath } from './cdp-client.js';
+import { effectiveSiteProxy } from './config.js';
 import { XError } from './x-errors.js';
 
 const LOGIN_URL = 'https://x.com/i/flow/login';
@@ -39,7 +40,7 @@ export async function runLoginHelper({
     executablePath,
     headless: false,
     userDataDir: profileDir,
-    proxyUrl: config.proxy.url || '',
+    proxyUrl: effectiveSiteProxy(config, 'x'),
     width: 520,
     height: 820,
     // Keep the browser's own UA: Google refuses sign-in when the UA string and
