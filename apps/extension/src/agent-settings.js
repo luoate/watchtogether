@@ -53,6 +53,29 @@ export const AGENT_SETTINGS_FIELDS = Object.freeze([
 
 const FIELD_BY_PATH = new Map(AGENT_SETTINGS_FIELDS.map(field => [field.path, field]));
 
+// Fields that each video site can either inherit from the global defaults or
+// override independently. Keeping this derived from AGENT_SETTINGS_FIELDS
+// guarantees normalization, daemon UI and extension UI never drift.
+export const SITE_OVERRIDABLE_PATHS = Object.freeze([
+  'defaultRecommendMode',
+  'relatedEnabled',
+  'exploreEnabled',
+  'manualLimit',
+  'autoLimit',
+  'exploreTopics',
+  'maxPerHandle',
+  'minDurationSeconds',
+  'maxDurationSeconds',
+  'filterSensitive',
+  'includeGifs',
+  'discoveryPageLimit',
+  'discoveryMaxPages',
+]);
+
+export const SITE_OVERRIDABLE_FIELDS = Object.freeze(
+  SITE_OVERRIDABLE_PATHS.map(path => FIELD_BY_PATH.get(path)).filter(Boolean),
+);
+
 function cleanTopic(value) {
   return String(value ?? '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
@@ -132,11 +155,21 @@ export function normalizeAgentSettings(value) {
     if (!input || typeof input !== 'object') continue;
     const profile = {};
     if (input.enabled === false) profile.enabled = false;
-    for (const key of ['manualLimit', 'autoLimit']) {
-      if (input[key] != null && input[key] !== '') profile[key] = normalizeField(FIELD_BY_PATH.get(key), input[key]);
+    for (const field of SITE_OVERRIDABLE_FIELDS) {
+      const value = input[field.path];
+      if (value === undefined || value === null || value === '') continue;
+      if (field.type === 'topics') {
+        const topics = parseAgentTopics(value);
+        if (topics.length) profile[field.path] = topics;
+      } else if (field.type === 'boolean') {
+        if (typeof value === 'boolean') profile[field.path] = value;
+      } else if (field.type === 'enum') {
+        if (field.options.includes(value)) profile[field.path] = value;
+      } else {
+        const num = Number(value);
+        if (Number.isFinite(num)) profile[field.path] = normalizeField(field, num);
+      }
     }
-    const topics = parseAgentTopics(input.exploreTopics);
-    if (topics.length) profile.exploreTopics = topics;
     if (site === 'peertube' && PEER_INSTANCES.includes(input.instance)) profile.instance = input.instance;
     if (Array.isArray(input.catalog)) {
       const seen = new Set();
@@ -153,6 +186,29 @@ export function normalizeAgentSettings(value) {
     }
     if (Object.keys(profile).length) next.sites[site] = profile;
   }
+  return next;
+}
+
+export function siteOverrideKeys(settings, site) {
+  const profile = settings?.sites?.[site];
+  if (!profile || typeof profile !== 'object') return [];
+  return SITE_OVERRIDABLE_PATHS.filter((path) => {
+    const value = profile[path];
+    if (Array.isArray(value)) return value.length > 0;
+    return value !== undefined;
+  });
+}
+
+export function resetSiteOverrides(settings, site, { keepCatalog = true } = {}) {
+  const next = normalizeAgentSettings(settings);
+  const current = next.sites?.[site];
+  if (!current) return next;
+  const kept = {};
+  if (current.enabled === false) kept.enabled = false;
+  if (current.instance) kept.instance = current.instance;
+  if (keepCatalog && current.catalog?.length) kept.catalog = [...current.catalog];
+  if (Object.keys(kept).length) next.sites[site] = kept;
+  else delete next.sites[site];
   return next;
 }
 

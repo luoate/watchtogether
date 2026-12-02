@@ -27,10 +27,13 @@ import { HybridXProvider } from '../src/x-hybrid.js';
 import { runLoginHelper } from '../src/x-login.js';
 import { findBrowserPath } from '../src/cdp-client.js';
 import { createSiteSessions } from '../src/site-session.js';
+import { createSiteAuth } from '../src/site-auth.js';
+import { createAdminActions, createAdminState } from '../src/admin-actions.js';
 import { createComputerController } from '../../../packages/agent-core/src/index.js';
 import {
   DEFAULT_CONFIG,
   applyConfigPatch,
+  effectiveSiteProxy,
   loadConfig,
   redactConfigForAdmin,
   resetConfigToDefaults,
@@ -741,7 +744,20 @@ async function commandStart(flags, runtime) {
   };
   const memoryProbe = createMemoryProbe();
   const siteSessions = await createSiteSessions({
-    dataDir: runtime.dataDir, storage: storage.local, browserPath: () => config.x.browserPath,
+    dataDir: runtime.dataDir,
+    storage: storage.local,
+    browserPath: () => config.x.browserPath,
+    proxyForSite: (site) => effectiveSiteProxy(runtime.config, site),
+  });
+  let loginXAction = async () => { throw new Error('登录未初始化'); };
+  const siteAuth = await createSiteAuth({
+    cookies,
+    direct,
+    session,
+    siteSessions,
+    storage: storage.local,
+    loginX: () => loginXAction(),
+    logger: runtime.logger,
   });
 
   // `wt-daemon stop` reaches the process through the loopback console; this
@@ -754,6 +770,7 @@ async function commandStart(flags, runtime) {
   let clock = null;
   const finish = async () => {
     clock?.stop();
+    siteAuth.stop();
     siteSessions.close();
     if (admin) await admin.close().catch(() => {});
     if (service) {
@@ -815,183 +832,41 @@ async function commandStart(flags, runtime) {
     return online ? 0 : 1;
   }
 
-  const adminActions = {
-    openSite(site, view, instance) {
-      return siteSessions.open(site, view, instance);
-    },
-    async reconnect() {
-      if (setupOnly) throw new Error('请先按照「本机服务」里的步骤配对电脑账号');
-      direct.invalidateShell();
-      await browser.reset();
-      await controller().reconnect();
-      return {};
-    },
-    async loginX() {
-      if (session.loginBusy) throw new Error('登录窗口已经打开，请先完成上一次登录');
-      session.loginBusy = true;
-      try {
-        const result = await runLoginHelper({
-          config,
-          cookies,
-          dataDir: runtime.dataDir,
-          logger: runtime.logger,
-        });
-        let account = null;
-        if (cookies.hasLogin()) {
-          try {
-            account = await direct.accountCheck();
-          } catch {
-            account = null;
-          }
-        }
-        if (account?.screenName) session.screenName = account.screenName;
-        return {
-          ok: true,
-          verified: Boolean(result.verified && account),
-          cookies: result.cookies,
-          login: result.login,
-          screenName: session.screenName,
-        };
-      } finally {
-        session.loginBusy = false;
-      }
-    },
-    importCookies(text) {
-      const result = cookies.import(text);
-      cookies.flushSync();
-      return {
-        format: result.format,
-        accepted: result.accepted,
-        total: result.total,
-        login: result.login,
-      };
-    },
-    async testX() {
-      const result = await hybrid.healthCheck();
-      if (!result.ok) {
-        return { ok: false, engine: result.engine, reason: result.reason || result.code || '不可用' };
-      }
-      if (cookies.hasLogin()) {
-        try {
-          const account = await direct.accountCheck();
-          if (account?.screenName) session.screenName = account.screenName;
-        } catch {
-          // The health check already proved X is reachable.
-        }
-      }
-      return { ok: true, engine: result.engine, screenName: session.screenName };
-    },
-    async testYouTube(input = {}) {
-      const [{ resolveYouTubeItem }, { parseMediaUrl }] = await Promise.all([
-        import('../../../packages/agent-core/src/youtube.js'),
-        import('../../../packages/shared/src/media.js'),
-      ]);
-      const raw = String(input?.url || input?.videoId || '').trim() || 'dQw4w9WgXcQ';
-      const parsed = parseMediaUrl(raw);
-      const rawId = parsed?.platform === 'youtube'
-        ? parsed.rawId
-        : (/^[A-Za-z0-9_-]{11}$/.test(raw) ? raw : '');
-      if (!rawId) return { ok: false, reason: '无效的 YouTube 链接或视频 ID' };
-      try {
-        const item = await resolveYouTubeItem(rawId, { fetch: daemonFetch });
-        return {
-          ok: true,
-          id: item.id,
-          title: item.text,
-          author: item.handle,
-          durationMs: item.durationMs || 0,
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          code: error?.code || 'error',
-          reason: String(error?.message || error),
-        };
-      }
-    },
-    async switchDirect() {
-      const result = await hybrid.probe();
-      return {
-        ok: Boolean(result?.ok),
-        engine: hybrid.state().engine,
-        reason: result?.reason || result?.code || '',
-      };
-    },
-    shutdown() {
-      // Give the HTTP reply a moment to reach `wt-daemon stop` before finish()
-      // closes the console.
-      setTimeout(() => requestStop('admin'), 100);
-      return { ok: true };
-    },
-    getSettings: () => ({
-      settings: controller().computerSettings(),
-      defaults: controller().computerDefaults(),
-      writable: !setupOnly,
-    }),
-    getSiteAccess: site => controller().getSiteAccess(site),
-    saveSiteAccess: (site, input) => controller().saveSiteAccess(site, input),
-    saveSettings: input => controller().saveComputerSettings(input),
-    resetSettings: input => controller().resetComputerSettings(input || {}),
-    getConfig: () => ({
-      config: redactConfigForAdmin(runtime.config),
-      defaults: redactConfigForAdmin(DEFAULT_CONFIG),
-      restartRequired: pendingRestart(),
-    }),
-    saveConfig(input) {
-      const next = applyConfigPatch(runtime.config, input);
-      const saved = saveConfig(runtime.dataDir, next);
-      const restartRequired = applyRuntimeConfig(saved);
-      runtime.logger.info('本机配置已更新', { restartRequired });
-      return { config: redactConfigForAdmin(runtime.config), restartRequired };
-    },
-    resetConfig() {
-      const next = resetConfigToDefaults(runtime.config);
-      const saved = saveConfig(runtime.dataDir, next);
-      const restartRequired = applyRuntimeConfig(saved);
-      runtime.logger.info('本机配置已恢复默认', { restartRequired });
-      return { config: redactConfigForAdmin(runtime.config), restartRequired };
-    },
-  };
+  const adminActions = createAdminActions({
+    runtime,
+    config,
+    cookies,
+    direct,
+    browser,
+    hybrid,
+    session,
+    siteSessions,
+    siteAuth,
+    daemonFetch,
+    setupOnly,
+    controller,
+    pendingRestart,
+    applyRuntimeConfig,
+    requestStop,
+  });
+  loginXAction = adminActions.loginX;
 
-  async function adminState() {
-    const computer = service
-      ? await service.controller.computerState()
-      : { configured: false, running: false, online: false, keyId: '', rooms: [], error: setupOnly ? '尚未配对' : '服务启动中' };
-    const engine = hybrid.state();
-    const browserState = browser.engineState();
-    const memoryMb = engine.engine === 'browser' && browserState.pid
-      ? await memoryProbe(browserState.pid)
-      : 0;
-    return {
-      now: Date.now(),
-      node: process.version,
-      dataDir: runtime.dataDir,
-      uptimeMs: Date.now() - session.startedAt,
-      serverUrl: config.serverUrl,
-      proxy: proxyLabel(config),
-      computer,
-      engine: {
-        mode: engine.mode,
-        engine: engine.engine,
-        degradeReason: engine.degradeReason,
-        degradedAt: engine.degradedAt,
-        direct: direct.engineState(),
-        browser: { ...browserState, memoryMb },
-      },
-      x: {
-        cookies: cookies.count(),
-        login: cookies.hasLogin(),
-        names: cookies.names(),
-        screenName: session.screenName,
-      },
-      siteLogins: siteSessions.snapshot(),
-      admin: {
-        host: config.adminHttp.host,
-        port: config.adminHttp.port,
-        restartRequired: pendingRestart(),
-      },
-    };
-  }
+  const adminState = createAdminState({
+    runtime,
+    config,
+    cookies,
+    direct,
+    browser,
+    hybrid,
+    session,
+    siteSessions,
+    siteAuth,
+    memoryProbe,
+    setupOnly,
+    getService: () => service,
+    pendingRestart,
+    proxyLabel,
+  });
 
   if (!flags.noAdmin && config.adminHttp.enabled) {
     try {
@@ -1032,6 +907,7 @@ async function commandStart(flags, runtime) {
     },
   });
   clock.start();
+  siteAuth.startBackgroundChecks();
 
   if (!flags.json) {
     print(flags, setupOnly ? '本机设置模式：完成电脑账号配对后即可连接房间' : `电脑端已登记（keyId ${service.keyId}），正在服务站点 ${config.serverUrl}`);

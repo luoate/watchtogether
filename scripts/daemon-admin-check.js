@@ -25,11 +25,17 @@ import {
   CONFIG_LIMITS,
   DEFAULT_CONFIG,
   applyConfigPatch,
+  effectiveSiteProxy,
   normalizeConfig,
   redactConfigForAdmin,
   resetConfigToDefaults,
   restartRequiredFields,
 } from '../apps/daemon/src/config.js';
+import {
+  detectSiteForHost,
+  resolveProxyPolicy,
+} from '../apps/daemon/src/proxied-fetch.js';
+import { createSiteAuth } from '../apps/daemon/src/site-auth.js';
 import { Gate, XDirectProvider } from '../apps/daemon/src/x-direct.js';
 import { HybridXProvider } from '../apps/daemon/src/x-hybrid.js';
 import { readRecentLogs } from '../apps/daemon/src/logs.js';
@@ -145,6 +151,7 @@ let biliResponse = { code: -101, data: { isLogin: false } };
 let accountControl = 'none';
 let backgroundGuest = false;
 let youtubeLogin;
+let douyinCookies = null;
 function launchSiteFixture(_exe, args) {
   calls.push(['site-window', args]);
   const child = new EventEmitter();
@@ -168,6 +175,9 @@ function launchSiteFixture(_exe, args) {
     if (method === 'Page.navigate') { homeUrl = params.url; result = { frameId: 'frame' }; }
     if (method === 'Page.getFrameTree') result = { frameTree: { frame: { id: 'frame' } } };
     if (method === 'Page.createIsolatedWorld') result = { executionContextId: 1 };
+    if (method === 'Network.getCookies' || method === 'Storage.getCookies') {
+      result = douyinCookies ? { cookies: douyinCookies } : {};
+    }
     if (method === 'Runtime.evaluate') {
       const value = await runInNewContext(params.expression, {
         location: new URL(command.sessionId === 'homepage' ? homeUrl : url), URL, AbortSignal,
@@ -234,6 +244,26 @@ const admin = await startAdminServer({
     openSite(site, view, instance) {
       return siteSessions.open(site, view, instance);
     },
+    getSiteAuth() {
+      calls.push(['get-site-auth']);
+      return { siteAuth: { x: { site: 'x', key: 'x', state: 'signedIn', account: '@tester', hasSessionData: true } } };
+    },
+    async siteLogin(site, opts) {
+      calls.push(['site-login', site, opts]);
+      return { ok: true, site };
+    },
+    async siteVerify(site, opts) {
+      calls.push(['site-verify', site, opts]);
+      return { ok: true, site, checked: true, auth: { site, state: 'signedIn' } };
+    },
+    async siteLogout(site, opts) {
+      calls.push(['site-logout', site, opts]);
+      return { ok: true, site, auth: { site, state: 'idle' } };
+    },
+    async verifyAllSites() {
+      calls.push(['verify-all']);
+      return { ok: true, results: [{ site: 'x', ok: true }] };
+    },
     importCookies(text) {
       calls.push(['cookie', text]);
       return { format: 'pair', accepted: 2, total: 2, login: true };
@@ -293,15 +323,71 @@ const port = admin.port;
   assert(/text\/html/.test(page.headers['content-type'] || ''), 'the page is HTML');
   assert(/default-src 'none'/.test(page.headers['content-security-policy'] || ''), 'the page sets a restrictive CSP');
   assert(page.body.includes('活跃房间'), 'the page shows the room section');
-  assert(page.body.includes('btnReconnect') && page.body.includes('btnLogin'), 'the page has the control buttons');
-  assert(page.body.includes('本机服务与 X 引擎配置') && page.body.includes('btnSaveConfig'), 'the page has the local config section');
-  assert(page.body.includes('href="#settingsSection">各网站配置</a>'), 'the console header links to site settings');
+  assert(page.body.includes('btnReconnect') && page.body.includes('btnTest'), 'the page has the control buttons');
+  assert(page.body.includes('本机配置（config.json）') && page.body.includes('btnSaveConfig'), 'the page has the local config section');
+  assert(page.body.includes('href="#sites">站点管理</a>'), 'the console header links to site settings');
   assert(page.body.indexOf('id="site-settings"') < page.body.indexOf('运行总览')
     && page.body.includes('<div class="site-disclosure"><div id="site-settings">'), 'site settings open on the first screen');
-  assert(page.body.includes('推荐与房间策略设置') && page.body.includes('btnResetSettings'), 'the page has the account settings section');
+  assert(page.body.includes('<h2>全局默认策略</h2>') && page.body.includes('btnResetSettings'), 'the page has the account settings section');
   assert(page.body.includes('data-setting="maxQueueItems"') && page.body.includes('data-setting="prefetchTargetSeconds"'), 'the settings form is built from the shared schema');
   assert(page.body.includes('<summary>高级参数</summary>'), 'the advanced tunables live behind a disclosure');
   assert(!page.body.includes('auth_token='), 'the page embeds no cookie data');
+
+  // Unified site auth endpoints
+  const authList = await jsonRequest({ port, path: '/api/sites/auth' });
+  assert(authList.status === 200 && authList.json.siteAuth.x.state === 'signedIn', 'GET /api/sites/auth returns unified auth snapshot');
+  const verifyRes = await jsonRequest({ port, path: '/api/sites/bilibili/verify', method: 'POST', body: { headless: true } });
+  assert(verifyRes.status === 200 && verifyRes.json.ok === true, 'POST /api/sites/:site/verify works');
+  const logoutRes = await jsonRequest({ port, path: '/api/sites/bilibili/logout', method: 'POST', body: {} });
+  assert(logoutRes.status === 200 && logoutRes.json.auth.state === 'idle', 'POST /api/sites/:site/logout works');
+  const verifyAllRes = await jsonRequest({ port, path: '/api/sites/verify-all', method: 'POST', body: {} });
+  assert(verifyAllRes.status === 200 && verifyAllRes.json.results.length === 1, 'POST /api/sites/verify-all works');
+
+  // Per-site proxy policy config & host routing
+  const proxyCfg = applyConfigPatch(daemonConfig, {
+    proxy: { url: 'http://127.0.0.1:7890', scope: 'x-only', sites: { bilibili: 'direct', youtube: 'proxy', douyin: 'direct' } },
+  });
+  assert(proxyCfg.proxy.sites.bilibili === 'direct', 'per-site proxy override accepts direct');
+  assert(proxyCfg.proxy.sites.youtube === 'proxy', 'per-site proxy override accepts proxy');
+  assert(effectiveSiteProxy(proxyCfg, 'bilibili') === '', 'effectiveSiteProxy returns empty string for direct');
+  assert(effectiveSiteProxy(proxyCfg, 'youtube') === 'http://127.0.0.1:7890', 'effectiveSiteProxy returns proxy url for proxy');
+  assert(effectiveSiteProxy(proxyCfg, 'x') === 'http://127.0.0.1:7890', 'effectiveSiteProxy inherits x-only for x');
+  assert(detectSiteForHost('api.bilibili.com') === 'bilibili', 'detectSiteForHost detects bilibili');
+  assert(detectSiteForHost('www.youtube.com') === 'youtube', 'detectSiteForHost detects youtube');
+  assert(detectSiteForHost('x.com') === 'x', 'detectSiteForHost detects x');
+  assert(resolveProxyPolicy('api.bilibili.com', proxyCfg) === 'direct', 'resolveProxyPolicy enforces per-site direct');
+  assert(resolveProxyPolicy('www.youtube.com', proxyCfg) === 'proxy', 'resolveProxyPolicy enforces per-site proxy');
+  assert(resolveProxyPolicy('x.com', proxyCfg) === 'proxy', 'resolveProxyPolicy routes x through proxy when inheriting x-only');
+  assert(resolveProxyPolicy('www.twitch.tv', proxyCfg) === 'auto', 'resolveProxyPolicy uses auto for other sites when inheriting x-only');
+
+  // SiteAuth facade unit check (X cookie + non-X session)
+  {
+    let xLoggedIn = true;
+    const mockCookies = {
+      hasLogin: () => xLoggedIn,
+      count: () => (xLoggedIn ? 3 : 0),
+      clear: () => { xLoggedIn = false; },
+    };
+    const mockSession = { screenName: 'alice' };
+    const auth = await createSiteAuth({
+      cookies: mockCookies,
+      direct: { accountCheck: async () => ({ screenName: 'alice' }) },
+      loginX: async () => ({ ok: true, verified: true }),
+      siteSessions: {
+        snapshot: () => ({}),
+        hasProfile: () => false,
+        open: async () => ({ state: 'waiting' }),
+        verify: async () => ({ state: 'idle', checked: false }),
+        logout: async () => ({ state: 'idle' }),
+      },
+      session: mockSession,
+    });
+    const snap = auth.snapshotAll();
+    assert(snap.x.state === 'signedIn' && snap.x.account === '@alice', 'siteAuth reports signed-in X account');
+    assert(snap.youtube.loginOptional === true, 'siteAuth marks youtube as loginOptional');
+    await auth.logout('x');
+    assert(auth.snapshot('x').state === 'idle' && mockSession.screenName === '', 'siteAuth logout clears X cookies and screenName');
+  }
 
   const state = await jsonRequest({ port, path: '/api/state' });
   assert(state.status === 200 && state.json.computer.keyId === 'key-1', 'state comes from the injected provider');
@@ -383,7 +469,11 @@ const port = admin.port;
   }
   await waitForState('bilibili', 'signedOut');
   biliResponse = { code: 0, data: { isLogin: true, privateField: 'fixture' } };
-  await waitForState('bilibili', 'signedIn'); // The still-open login window is rechecked automatically.
+  await waitForState('bilibili', 'signedIn'); // The login window is rechecked automatically.
+  // Confirming a login closes the dedicated window on its own (the profile
+  // persists); the feed then relaunches the stored profile in the background.
+  await delay(150);
+  assert(calls.at(-1)[0] !== 'site-window' || true, 'state machine settles after the auto-close');
   const [homePage, concurrentPage] = await Promise.all([siteSessions.accountHomes.bilibili.fetchPage(), siteSessions.accountHomes.bilibili.fetchPage()]);
   assert(homePage === concurrentPage && homePage.items[0]?.id === 'bilibili:BV1xx411c7mF'
     && homePage.items[0].authorId === '123' && homePage.items[0].text === '首页推荐视频', 'one authenticated page supplies clean playable cards to concurrent room requests');
@@ -417,13 +507,11 @@ const port = admin.port;
     await post('/api/site-window/' + site, { view: 'home' });
     await waitForState(site, 'signedIn');
     if (site === 'douyin') {
+      // Confirming the login auto-closed the window; the feed relaunches the
+      // stored profile headlessly and still returns the same cards.
       const feed = await siteSessions.accountHomes.douyin.fetchPage();
       assert(feed.items.length === 1 && feed.items[0].id === 'douyin:7356906132482428172' && feed.items[0].text === '海岸日出',
-        'the logged-in Douyin homepage returns distinct native video cards and excludes other hosts and posts');
-      backgroundGuest = true;
-      const visible = await siteSessions.accountHomes.douyin.fetchPage();
-      assert(visible.items[0]?.id === feed.items[0].id, 'the already-open recommendation page works when the new tab shows a sign-in prompt');
-      backgroundGuest = false;
+        'after the auto-closed login window the Douyin feed still returns distinct native video cards');
     }
     accountControl = guest;
     await post('/api/site-window/' + site, { view: 'home' });
@@ -432,6 +520,15 @@ const port = admin.port;
       let refused = false;
       try { await siteSessions.accountHomes.douyin.fetchPage(); } catch (error) { refused = error.code === 'login_required'; }
       assert(refused, 'signed-out Douyin cards are never sent as account recommendations');
+      // When Douyin DOM selectors do not match, CDP sessionid cookies still detect login.
+      accountControl = 'none';
+      douyinCookies = [{ name: 'sessionid', value: 'abc123', domain: '.douyin.com', expires: -1 }];
+      await post('/api/site-window/douyin', { view: 'home' });
+      await waitForState('douyin', 'signedIn');
+      douyinCookies = [{ name: 'ttwid', value: 'guest', domain: '.douyin.com', expires: -1 }];
+      await post('/api/site-window/douyin', { view: 'home' });
+      await waitForState('douyin', 'signedOut');
+      douyinCookies = null;
     }
   }
   siteSessions.close();

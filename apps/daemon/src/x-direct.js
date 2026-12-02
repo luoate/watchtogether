@@ -608,15 +608,98 @@ export class XDirectProvider {
   async fetchTweet({ tweetId } = {}) {
     const id = String(tweetId || '');
     if (!/^\d{5,25}$/.test(id)) throw new XError('bad_tweet_id', '推文 ID 无效');
-    const json = await this.gql('TweetResultByRestId', {
-      tweetId: id,
-      withCommunity: false,
-      includePromotedContent: false,
-      withVoice: false,
-    });
-    const item = toItem(json?.data?.tweetResult?.result);
-    if (!item) throw new XError('no_video', '这条推文没有可播放的视频');
+    let item = null;
+    let primaryError = null;
+    try {
+      item = toItem(await this.gql('TweetResultByRestId', {
+        tweetId: id,
+        withCommunity: false,
+        includePromotedContent: false,
+        withVoice: false,
+      }));
+    } catch (error) {
+      primaryError = error;
+      // A rate-limited GraphQL call is exactly the case yt-dlp covers with its
+      // syndication fallback (twitter.py 429 → tweet-result): the public
+      // endpoint has a separate budget and needs no session.
+      if (error?.code !== 'rate_limited') throw error;
+      this.logger?.info('X GraphQL 限流，回退公开 syndication 接口', { tweetId: id });
+    }
+    if (!item) {
+      item = await this.syndicationFallback(id, primaryError);
+    }
     return item;
+  }
+
+  // Public, cookie-less tweet-result endpoint. Googlebot's UA reliably receives
+  // the JSON instead of the bot wall; thrown errors keep the primary reason.
+  async syndicationFallback(id, primaryError) {
+    try {
+      const { resolveTweet } = await import('../../../packages/agent-core/src/syndication.js');
+      const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+      const url = new URL('https://cdn.syndication.twimg.com/tweet-result');
+      url.searchParams.set('id', id);
+      url.searchParams.set('lang', 'en');
+      url.searchParams.set('token', token);
+      const response = await this.gate.run(() => this.transport.request(url, {
+        method: 'GET',
+        kind: 'html',
+        headers: {
+          'user-agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+          accept: 'application/json',
+          'accept-language': 'en-US,en;q=0.9',
+        },
+        timeoutMs: this.x.requestTimeoutMs,
+        // The syndication host has its own policy; direct is right even when
+        // x.com rides the proxy.
+        proxyUrl: '',
+      }));
+      if (!response.ok) throw new Error(`syndication HTTP ${response.status}`);
+      const data = await response.json?.() ?? JSON.parse(response.body || '{}');
+      const media = Array.isArray(data?.mediaDetails)
+        ? data.mediaDetails.find((entry) => entry?.video_info && Array.isArray(entry.video_info.variants))
+        : null;
+      if (!media) throw new Error('post has no video');
+      const mp4s = media.video_info.variants
+        .filter((variant) => variant?.content_type === 'video/mp4' && typeof variant.url === 'string'
+          && /^https:\/\/video\.twimg\.com\//.test(variant.url))
+        .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+      if (!mp4s.length) throw new Error('no MP4 variants');
+      const original = media.original_info || {};
+      return {
+        id: String(data.id_str || id),
+        screenName: String(data.user?.screen_name || ''),
+        name: String(data.user?.name || ''),
+        avatar: String(data.user?.profile_image_url_https || ''),
+        text: String(data.text || data.full_text || ''),
+        video: {
+          url: mp4s[0].url,
+          urls: mp4s.map((variant) => variant.url),
+          variants: mp4s.map((variant) => ({
+            url: variant.url,
+            bitrate: Number(variant.bitrate) || 0,
+            contentType: 'video/mp4',
+          })),
+          poster: String(media.media_url_https || ''),
+          isGif: media.type === 'animated_gif',
+          aspect: Array.isArray(original.width) || Array.isArray(original.height) ? null
+            : (original.width && original.height ? [original.width, original.height] : null),
+          durationMs: Number(media.video_info.duration_millis) || 0,
+          shortUrl: '',
+        },
+        sensitive: Boolean(data.possibly_sensitive),
+        favorited: false,
+        bookmarked: false,
+        likes: 0,
+        views: null,
+        createdAt: '',
+      };
+    } catch (error) {
+      // Both paths failed: keep the primary reason visible (e.g. rate limit
+      // with its retryAt) rather than a bare "no video".
+      if (primaryError) throw primaryError;
+      throw new XError('no_video', `这条推文没有可播放的视频（${String(error?.message || error).slice(0, 120)}）`);
+    }
   }
 
   async setLike({ tweetId, liked = true } = {}) {

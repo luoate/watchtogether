@@ -9,13 +9,42 @@
 // answer is not from the app (network error or an HTML error page), and the
 // host is remembered so later requests skip the doomed direct attempt.
 
+import { PEER_INSTANCES } from '@wt/shared';
 import { createTransport } from './http-transport.js';
 
-const X_HOST = /(^|\.)(x\.com|twitter\.com|twimg\.com)$/i;
-// YouTube metadata hosts follow the same proxy policy as X: on the networks
-// where X needs the proxy, YouTube is equally unreachable directly.
-const YT_HOST = /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be|ytimg\.com|ggpht\.com)$/i;
-const RESTRICTED_HOST = new RegExp(`${X_HOST.source}|${YT_HOST.source}`, 'i');
+const SITE_HOST_PATTERNS = [
+  ['x', /(^|\.)(x\.com|twitter\.com|twimg\.com)$/i],
+  ['youtube', /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be|ytimg\.com|ggpht\.com)$/i],
+  ['bilibili', /(^|\.)(bilibili\.com|b23\.tv|hdslb\.com)$/i],
+  ['douyin', /(^|\.)(douyin\.com|iesdouyin\.com|douyinpic\.com)$/i],
+  ['tiktok', /(^|\.)(tiktok\.com|tiktokcdn\.com|tiktokv\.com)$/i],
+  ['twitch', /(^|\.)(twitch\.tv|jtvnw\.net)$/i],
+  ['vimeo', /(^|\.)(vimeo\.com|vimeocdn\.com)$/i],
+];
+
+export function detectSiteForHost(host) {
+  const value = String(host || '').toLowerCase();
+  if (!value) return '';
+  for (const [site, pattern] of SITE_HOST_PATTERNS) {
+    if (pattern.test(value)) return site;
+  }
+  if (PEER_INSTANCES.some((instance) => value === instance || value.endsWith('.' + instance))) {
+    return 'peertube';
+  }
+  return '';
+}
+
+export function resolveProxyPolicy(host, config) {
+  const proxyUrl = String(config?.proxy?.url || '').trim();
+  if (!proxyUrl) return 'direct';
+  const site = detectSiteForHost(host);
+  const siteMode = site ? (config?.proxy?.sites?.[site] || 'inherit') : 'inherit';
+  if (siteMode === 'direct') return 'direct';
+  if (siteMode === 'proxy') return 'proxy';
+  if (config?.proxy?.scope === 'all') return 'proxy';
+  if (site === 'x' || site === 'youtube') return 'proxy';
+  return 'auto';
+}
 
 function normalizeHeaders(headers) {
   if (!headers) return {};
@@ -67,12 +96,11 @@ export function createProxiedFetch({ config = null, timeoutMs = 20_000, logger =
 
   async function fetchImpl(input, init = {}) {
     const url = input instanceof URL ? input : new URL(String(input));
-    const proxyUrl = config?.proxy?.url || '';
-    if (!proxyUrl) return toResponse(await request(url, init, ''), url);
-
-    const scope = config?.proxy?.scope === 'all' ? 'all' : 'x-only';
+    const proxyUrl = String(config?.proxy?.url || '').trim();
     const host = url.hostname.toLowerCase();
-    if (scope === 'all' || RESTRICTED_HOST.test(host)) return toResponse(await request(url, init, proxyUrl), url);
+    const policy = resolveProxyPolicy(host, config);
+    if (policy === 'direct' || !proxyUrl) return toResponse(await request(url, init, ''), url);
+    if (policy === 'proxy') return toResponse(await request(url, init, proxyUrl), url);
 
     if (proxiedHosts.has(host)) {
       try {

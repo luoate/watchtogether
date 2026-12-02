@@ -5,11 +5,16 @@ import {
   DEFAULT_AGENT_SETTINGS,
   MAX_EXPLORE_TOPICS,
   MAX_TOPIC_LENGTH,
+  SITE_OVERRIDABLE_FIELDS,
+  SITE_OVERRIDABLE_PATHS,
   normalizeAgentSettings,
   parseAgentTopics as parseTopics,
   parseStoredAgentSettings,
   resetAgentSettings,
+  resetSiteOverrides,
   serializeAgentSettings,
+  siteOverrideKeys,
+  siteSettings,
 } from '../packages/shared/src/agent-settings.js';
 import {
   applyRecommendationSettings,
@@ -142,5 +147,43 @@ assert.deepEqual(applyRecommendationSettings([
   { kind: 'related', seedId: '123456', weight: 50 },
   { kind: 'explore', topic: 'space', queries: ['space'], weight: 50 },
 ], { relatedEnabled: false, exploreEnabled: false }, 1), []);
+
+// Per-site overridable fields: omitted keys inherit global defaults, explicit
+// keys override and clamp cleanly, and resetSiteOverrides restores inheritance.
+assert.equal(SITE_OVERRIDABLE_FIELDS.length, SITE_OVERRIDABLE_PATHS.length);
+assert(SITE_OVERRIDABLE_PATHS.includes('defaultRecommendMode'));
+assert(SITE_OVERRIDABLE_PATHS.includes('filterSensitive'));
+const withSiteOverrides = normalizeAgentSettings({
+  defaultRecommendMode: 'mixed',
+  manualLimit: 6,
+  filterSensitive: true,
+  sites: {
+    youtube: {
+      defaultRecommendMode: 'explore',
+      manualLimit: 12,
+      filterSensitive: false,
+      relatedEnabled: false,
+      minDurationSeconds: 15,
+      exploreTopics: ['music', 'tech'],
+    },
+    bilibili: {
+      catalog: ['https://www.bilibili.com/video/BV1xx411c7mD test'],
+    },
+  },
+});
+assert.deepEqual(
+  siteOverrideKeys(withSiteOverrides, 'youtube').sort(),
+  ['defaultRecommendMode', 'exploreTopics', 'filterSensitive', 'manualLimit', 'minDurationSeconds', 'relatedEnabled'],
+);
+assert.deepEqual(siteOverrideKeys(withSiteOverrides, 'bilibili'), []);
+assert.equal(siteSettings(withSiteOverrides, 'youtube').defaultRecommendMode, 'explore');
+assert.equal(siteSettings(withSiteOverrides, 'youtube').filterSensitive, false);
+assert.equal(siteSettings(withSiteOverrides, 'youtube').manualLimit, 12);
+assert.equal(siteSettings(withSiteOverrides, 'bilibili').defaultRecommendMode, 'mixed');
+assert.equal(siteSettings(withSiteOverrides, 'bilibili').manualLimit, 6);
+const afterSiteReset = resetSiteOverrides(withSiteOverrides, 'youtube');
+assert.deepEqual(siteOverrideKeys(afterSiteReset, 'youtube'), []);
+assert.equal(siteSettings(afterSiteReset, 'youtube').defaultRecommendMode, 'mixed');
+assert.equal(siteSettings(afterSiteReset, 'youtube').manualLimit, 6);
 
 console.log('[ok] shared computer settings normalization, D1 serialization, source toggles and explore selection checks passed');

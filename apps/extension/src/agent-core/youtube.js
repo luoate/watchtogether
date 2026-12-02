@@ -21,6 +21,72 @@ const DEFAULTS = Object.freeze({ hl: 'zh-CN', gl: 'US', timeoutMs: 15_000 });
 // "Video" filter for /search — without it results mix channels and playlists.
 const SEARCH_VIDEO_PARAMS = 'EgIQAQ%3D%3D';
 
+// Live WEB client material (clientVersion + visitorData) scraped from the
+// public homepage, mirroring yt-dlp's ytcfg extraction. Falls back to a known
+// recent version when the page cannot be fetched.
+const CLIENT_STATE_TTL_MS = 60 * 60 * 1000;
+const WEB_CLIENT_FALLBACK_VERSION = '2.20260708.00.00';
+let webClient = { clientVersion: WEB_CLIENT_FALLBACK_VERSION, visitorData: '', at: 0, pending: null };
+
+async function refreshWebClient(fetchImpl) {
+  if (Date.now() - webClient.at < CLIENT_STATE_TTL_MS) return webClient;
+  if (!webClient.pending) {
+    webClient.pending = (async () => {
+      try {
+        const html = await fetchText('https://www.youtube.com/', { fetchImpl, timeoutMs: 8000 });
+        const version = /"INNERTUBE_CLIENT_VERSION":"((?:\d+\.){3}\d\d\.\d\d)"/.exec(html)?.[1];
+        const visitor = /"visitorData":"([^"]+)"/.exec(html)?.[1];
+        if (version) webClient.clientVersion = version;
+        if (visitor) {
+          try { webClient.visitorData = JSON.parse(`"${visitor}"`); } catch { /* keep previous */ }
+        }
+      } catch {
+        // Keep the previous (or fallback) values; retry after the TTL.
+        webClient.at = Date.now();
+      } finally {
+        webClient.pending = null;
+        if (webClient.clientVersion && webClient.at === 0) webClient.at = Date.now();
+      }
+      webClient.at = webClient.at || Date.now();
+      return webClient;
+    })();
+  }
+  return webClient.pending;
+}
+
+function webClientContext({ hl, gl }) {
+  return { clientName: 'WEB', clientVersion: webClient.clientVersion, hl, gl };
+}
+
+// InnerTube API headers the web client itself sends. `X-Goog-Visitor-Id`
+// markedly reduces 400s / blank searches on the anonymous WEB client.
+function webApiHeaders() {
+  const headers = {
+    'X-YouTube-Client-Name': '1',
+    'X-YouTube-Client-Version': webClient.clientVersion,
+    'Origin': 'https://www.youtube.com',
+  };
+  if (webClient.visitorData) headers['X-Goog-Visitor-Id'] = webClient.visitorData;
+  return headers;
+}
+
+// Anonymous headset client: no JS-player requirement and frequently unaffected
+// by the WEB client's bot checks (pattern from yt-dlp's client fallback chain).
+function vrClientContext({ hl, gl }) {
+  return {
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.65.10',
+    deviceMake: 'Oculus',
+    deviceModel: 'Quest 3',
+    androidSdkVersion: 32,
+    osName: 'Android',
+    osVersion: '12L',
+    hl,
+    gl,
+  };
+}
+const VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+
 // An error the room can show verbatim. `code` distinguishes terminal cases the
 // retry path must not retry (author disabled embedding / private / deleted)
 // from transient ones (network, upstream hiccup).
@@ -62,7 +128,7 @@ export function isValidYouTubeRawId(value) {
   return YT_RAW_ID_RE.test(String(value ?? ''));
 }
 
-async function postJson(url, body, { timeoutMs, fetchImpl }) {
+async function postJson(url, body, { timeoutMs, fetchImpl, headers = {} }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -72,6 +138,7 @@ async function postJson(url, body, { timeoutMs, fetchImpl }) {
         'Content-Type': 'application/json',
         'User-Agent': UA,
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        ...headers,
       },
       body: JSON.stringify(body),
       signal: controller.signal,
@@ -91,18 +158,43 @@ async function postJson(url, body, { timeoutMs, fetchImpl }) {
   }
 }
 
+function attachHeaders(buildBody, headersFn) {
+  return (client) => {
+    const body = buildBody(client);
+    return { body, headers: headersFn(client) };
+  };
+}
+
+// One WEB attempt, then the anonymous ANDROID_VR client as a rescue path
+// (yt-dlp's tv→web→… chain condensed to the two clients that need no JS player).
+// `bodyHeaders: true` means buildBody takes only the client fn; per-client HTTP
+// headers are attached here instead of being returned by buildBody itself.
+async function postJsonWithFallback(url, buildBody, { timeoutMs, fetchImpl, bodyHeaders = false } = {}) {
+  await refreshWebClient(fetchImpl);
+  try {
+    if (bodyHeaders) {
+      const { body, headers } = attachHeaders(buildBody, (c) => (c === vrClientContext ? { 'User-Agent': VR_UA } : webApiHeaders()))(webClientContext);
+      return await postJson(url, body, { timeoutMs, fetchImpl, headers });
+    }
+    return await postJson(url, buildBody(webClientContext, webApiHeaders), { timeoutMs, fetchImpl });
+  } catch (webError) {
+    try {
+      if (bodyHeaders) {
+        const { body, headers } = attachHeaders(buildBody, () => ({ 'User-Agent': VR_UA }))(vrClientContext);
+        return await postJson(url, body, { timeoutMs, fetchImpl, headers });
+      }
+      return await postJson(url, buildBody(vrClientContext, () => ({ 'User-Agent': VR_UA })), { timeoutMs, fetchImpl });
+    } catch {
+      throw webError;
+    }
+  }
+}
+
 async function fetchPlayer(rawId, { fetchImpl, timeoutMs, hl, gl }) {
-  return postJson(PLAYER_URL, {
-    context: {
-      client: {
-        clientName: 'WEB',
-        clientVersion: '2.20240101.00.00',
-        hl,
-        gl,
-      },
-    },
+  return postJsonWithFallback(PLAYER_URL, (client) => ({
+    context: { client: client({ hl, gl }) },
     videoId: rawId,
-  }, { timeoutMs, fetchImpl });
+  }), { timeoutMs, fetchImpl, bodyHeaders: true });
 }
 
 // Cookie-less, zero-risk metadata when the player endpoint is blocked.
@@ -341,14 +433,14 @@ function pickNextCursor(json) {
 // The same walker finds the next-page token no matter which wrapper the
 // payload uses (two-column search results, richItemRenderer, shelf items).
 export function youTubeSearchVideos({ query, cursor = '', fetchImpl, timeoutMs = DEFAULTS.timeoutMs, hl = DEFAULTS.hl, gl = DEFAULTS.gl, filters = {} }) {
-  return postJson(SEARCH_URL, {
+  return postJsonWithFallback(SEARCH_URL, (client) => ({
     context: {
-      client: { clientName: 'WEB', clientVersion: '2.20240101.00.00', hl, gl },
+      client: client({ hl, gl }),
     },
     query: String(query || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120),
     params: SEARCH_VIDEO_PARAMS,
     ...(cursor ? { continuation: String(cursor).slice(0, 4000) } : {}),
-  }, { timeoutMs, fetchImpl }).then((json) => {
+  }), { timeoutMs, fetchImpl, bodyHeaders: true }).then((json) => {
     const items = [];
     walkContents(json, (raw) => {
       const item = toYouTubeFeedItem(raw, filters);
@@ -362,13 +454,13 @@ export function youTubeFetchRelated({ rawId, cursor = '', fetchImpl, timeoutMs =
   if (!isValidYouTubeRawId(rawId)) {
     return Promise.reject(new YouTubeResolveError('unavailable', '无效的 YouTube 视频 ID'));
   }
-  return postJson(NEXT_URL, {
+  return postJsonWithFallback(NEXT_URL, (client, headers) => ({
     context: {
-      client: { clientName: 'WEB', clientVersion: '2.20240101.00.00', hl, gl },
+      client: client({ hl, gl }),
     },
     videoId: rawId,
     ...(cursor ? { continuation: String(cursor).slice(0, 4000) } : {}),
-  }, { timeoutMs, fetchImpl }).then((json) => {
+  }), { timeoutMs, fetchImpl, bodyHeaders: true }).then((json) => {
     const items = [];
     walkContents(json, (raw) => {
       const item = toYouTubeFeedItem(raw, filters);
@@ -514,11 +606,7 @@ export async function youTubeFetchChannelVideos({
     }
   }
 
-  const body = {
-    context: {
-      client: { clientName: 'WEB', clientVersion: '2.20240101.00.00', hl, gl },
-    },
-  };
+  const body = { hl, gl };
   if (cursor && cursor !== 'browse:0') {
     body.continuation = String(cursor).slice(0, 4000);
   } else {
@@ -526,7 +614,10 @@ export async function youTubeFetchChannelVideos({
     body.params = CHANNEL_VIDEOS_PARAMS;
   }
 
-  const json = await postJson(BROWSE_URL, body, { timeoutMs, fetchImpl });
+  const json = await postJsonWithFallback(BROWSE_URL, (client) => ({
+    context: { client: client({ hl: body.hl, gl: body.gl }) },
+    ...(body.continuation ? { continuation: body.continuation } : { browseId: body.browseId, params: body.params }),
+  }), { timeoutMs, fetchImpl, bodyHeaders: true });
   const items = [];
   walkContents(json, (raw) => {
     const item = toYouTubeFeedItem(raw, filters);

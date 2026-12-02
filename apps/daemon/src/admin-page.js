@@ -6,7 +6,12 @@
 
 import { siteSettingsCss } from '../../../packages/shared/src/site-settings-style.js';
 import { bindSiteAccess, bindSiteSettings } from '../../../packages/shared/src/site-settings-form.js';
-import { AGENT_SETTINGS_FIELDS, SITE_NAMES, PEER_INSTANCES } from '@wt/shared';
+import {
+  AGENT_SETTINGS_FIELDS,
+  SITE_OVERRIDABLE_FIELDS,
+  SITE_NAMES,
+  PEER_INSTANCES,
+} from '@wt/shared';
 
 const ENUM_LABELS = {
   defaultRecommendMode: {
@@ -72,24 +77,22 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink);
     font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
-  header { display: flex; align-items: center; gap: 12px; padding: 18px 24px;
+  header { display: flex; align-items: center; gap: 12px; padding: 16px 24px;
     border-bottom: 1px solid var(--line); background: var(--panel); }
-  .header-settings { color: var(--accent); font-size: 13px; font-weight: 650; white-space: nowrap; }
-  #settingsSection details > .grid { margin-top: 12px; }
   header h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: .01em; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
   .dot.on { background: var(--accent); } .dot.off { background: var(--bad); }
   .chip { font: 12px var(--mono); color: var(--muted); border: 1px solid var(--line);
     border-radius: 999px; padding: 1px 9px; }
-  main { max-width: 980px; margin: 0 auto; padding: 20px 24px 60px;
+  main { max-width: 1080px; margin: 0 auto; padding: 18px 24px 60px;
     display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
   section.wide { grid-column: 1 / -1; }
-  h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase;
+  h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase;
     letter-spacing: .06em; color: var(--muted); font-weight: 650; }
   dl { display: grid; grid-template-columns: 96px 1fr; gap: 6px 12px; margin: 0; }
   dt { color: var(--muted); } dd { margin: 0; font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
-  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
   button { font: inherit; border: 1px solid var(--line); background: var(--bg); color: var(--ink);
     border-radius: 7px; padding: 6px 13px; cursor: pointer; }
   button:hover { border-color: var(--accent); color: var(--accent); }
@@ -132,12 +135,20 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   details summary { cursor: pointer; font-size: 12px; font-weight: 600; letter-spacing: .03em;
     color: var(--muted); }
   details[open] summary { margin-bottom: 10px; }
-  @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
-  .console-nav { display: flex; gap: .3rem; flex-wrap: wrap; max-width: 980px; margin: 16px auto 0; padding: 0 24px; }
-  .console-nav a { color: var(--muted); font-weight: 600; padding: .55rem .9rem; text-decoration: none; border-radius: 7px; }
+  .site-extra { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; }
+  .site-extra h3 { margin: 0 0 8px; font-size: 14px; font-weight: 650; }
+  .site-extra ol { margin: 8px 0 0; padding-inline-start: 22px; }
+  .site-extra li { padding: 4px 0; overflow-wrap: anywhere; }
+  .site-extra li a { color: var(--accent); text-decoration: underline; }
+  .site-extra li small { display: block; color: var(--muted); }
+  #sitesView:not(:has(#site-settings[data-site="x"])) .x-only-tool { display: none; }
+  #sitesView:not(:has(#site-settings[data-site="youtube"])) .yt-only-tool { display: none; }
+  .console-nav { display: flex; gap: .3rem; flex-wrap: wrap; max-width: 1080px; margin: 14px auto 0; padding: 0 24px; }
+  .console-nav a { color: var(--muted); font-weight: 600; padding: .5rem .95rem; text-decoration: none; border-radius: 8px; }
   .console-nav a[aria-current="page"] { background: var(--accent); color: var(--bg); }
   main > section[hidden] { display: none; }
-  @media (max-width: 520px) { .console-nav { padding: 0 12px; gap: 2px; } .console-nav a { padding: .55rem .5rem; } }
+  @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
+  @media (max-width: 520px) { .console-nav { padding: 0 12px; gap: 2px; } .console-nav a { padding: .5rem .6rem; } }
 ${siteSettingsCss}
 </style>
 </head>
@@ -150,87 +161,104 @@ ${siteSettingsCss}
   <span id="clock" class="chip"></span>
 </header>
 <nav class="console-nav" aria-label="电脑端控制台">
-  <a href="#settingsSection">各网站配置</a>
-  <a href="#policy">推荐与房间</a>
-  <a href="#service">本机服务</a>
-  <a href="#diagnostics">运行诊断</a>
+  <a href="#sites">站点管理</a>
+  <a href="#policy">全局默认策略</a>
+  <a href="#service">本机服务与诊断</a>
 </nav>
 <main>
   <section id="restartBanner" class="banner" hidden>
     <strong>以下修改需重启后台服务后生效：</strong><span id="restartFields"></span>
   </section>
 
-  <section class="wide" id="settingsSection" data-view="settingsSection" aria-labelledby="siteSettingsTitle">
-    <h2 id="siteSettingsTitle">各网站配置</h2>
-    <p class="hint">选择视频来源，登录账号或编辑本站片单。登录在本机生效；片单和推荐条数保存后同步到房间。</p>
-    <p class="hint" id="pairingHint" hidden>可以先登录视频站点。要保存片单并在房间使用，请先<a href="#service">配对这台电脑</a>。</p>
+  <!-- 1. 站点管理 -->
+  <section class="wide" id="sitesView" data-view="sites" aria-labelledby="siteSettingsTitle">
+    <h2 id="siteSettingsTitle">站点管理</h2>
+    <p class="hint">左侧总览全部视频站点的登录态与配置状态；右侧可为当前站点管理登录态、本机代理策略，以及选择「跟随全局默认」或独立覆写推荐策略。</p>
+    <p class="hint" id="pairingHint" hidden>可以先在本机登录站点并调整代理。要保存推荐配置与片单到房间，请先<a href="#service">配对这台电脑</a>。</p>
     <div class="site-disclosure"><div id="site-settings"></div></div>
+
+    <div class="site-extra x-only-tool">
+      <h3>X 引擎与 Cookie 工具</h3>
+      <dl>
+        <dt>引擎</dt><dd id="engine">—</dd>
+        <dt>X 账号</dt><dd id="xAccount">—</dd>
+        <dt>Cookie</dt><dd id="xCookies">—</dd>
+        <dt>无头进程</dt><dd id="browser">—</dd>
+        <dt>最近错误</dt><dd id="engineError">—</dd>
+      </dl>
+      <div class="row">
+        <button id="btnTest">测试 X 连通性</button>
+        <button id="btnDirect">切回直连引擎</button>
+      </div>
+      <div id="xMsg" class="msg" role="status"></div>
+      <details>
+        <summary>粘贴导入 X Cookie</summary>
+        <textarea id="cookieText" placeholder="粘贴 Cookie：键值对、Header 字符串、JSON 或 cookies.txt 内容"></textarea>
+        <div class="row"><button id="btnCookie">导入 Cookie</button></div>
+      </details>
+    </div>
+
+    <div class="site-extra starter-queue x-only-tool" aria-labelledby="starterQueueTitle">
+      <h3 id="starterQueueTitle">X 首播预备队列</h3>
+      <p id="starterQueueStatus" class="hint" role="status">正在读取队列…</p>
+      <p id="starterQueueUpdated" class="hint" hidden></p>
+      <ol id="starterQueueItems" hidden></ol>
+    </div>
+
+    <div class="site-extra yt-only-tool">
+      <h3>YouTube 解析测试</h3>
+      <p class="hint">匿名 InnerTube / oEmbed / RSS 可直接使用；输入链接或 11 位视频 ID 验证本机代理与解析是否畅通。</p>
+      <div class="row">
+        <input id="ytTestUrl" type="text" placeholder="输入 YouTube 链接或 11 位 ID（默认测试示例）" style="flex:1;min-width:180px;">
+        <button id="btnTestYt">试解析 YouTube</button>
+      </div>
+      <div id="ytMsg" class="msg" role="status"></div>
+    </div>
+
     <div class="row">
-      <button id="btnSaveSettings" class="primary" disabled>保存站点设置</button>
+      <button id="btnSaveSettings" class="primary" disabled>保存站点配置</button>
     </div>
     <div id="settingsMsg" class="msg" role="status"></div>
   </section>
+
+  <!-- 2. 全局默认策略 -->
   <section id="policy" data-view="policy" class="wide" hidden>
-      <h2>推荐与房间策略设置</h2>
-      <p class="hint">这些是所有站点共用的默认值。单个站点填写的值优先生效。</p>
-      <div class="grid">
+    <h2>全局默认策略</h2>
+    <p class="hint">所有设为「跟随全局默认」的站点都会继承这里的配置；在「站点管理」里单独自定义某项后，以站点自定义值为准。</p>
+    <div class="grid">
 ${SETTINGS_COMMON_HTML}
-      </div>
-      <details>
-        <summary>高级参数</summary>
-        <div class="grid">
+    </div>
+    <details>
+      <summary>高级参数</summary>
+      <div class="grid">
 ${SETTINGS_ADVANCED_HTML}
-        </div>
-      </details>
-      <div class="row"><button id="btnSavePolicy" class="primary" disabled>保存通用设置</button>
-        <button id="btnResetSettings" disabled>恢复通用默认值</button></div>
-      <div id="policyMsg" class="msg" role="status"></div>
+      </div>
+    </details>
+    <div class="row">
+      <button id="btnSavePolicy" class="primary" disabled>保存全局默认策略</button>
+      <button id="btnResetSettings" disabled>恢复全局默认值</button>
+    </div>
+    <div id="policyMsg" class="msg" role="status"></div>
   </section>
 
-  <section id="diagnostics" data-view="diagnostics" hidden>
+  <!-- 3. 本机服务与诊断 -->
+  <section id="service" data-view="service" hidden>
     <h2>运行总览</h2>
     <dl>
       <dt>站点</dt><dd id="serverUrl">—</dd>
       <dt>电脑端</dt><dd id="online">—</dd>
       <dt>keyId</dt><dd id="keyId">—</dd>
       <dt>进程</dt><dd id="uptime">—</dd>
-      <dt>代理</dt><dd id="proxy">—</dd>
-    </dl>
-  </section>
-
-  <section data-view="diagnostics" hidden>
-    <h2>X 引擎</h2>
-    <dl>
-      <dt>引擎</dt><dd id="engine">—</dd>
-      <dt>X 账号</dt><dd id="xAccount">—</dd>
-      <dt>Cookie</dt><dd id="xCookies">—</dd>
-      <dt>无头进程</dt><dd id="browser">—</dd>
-      <dt>最近错误</dt><dd id="engineError">—</dd>
+      <dt>默认代理</dt><dd id="proxy">—</dd>
     </dl>
     <div class="row">
-      <button id="btnLogin">弹出浏览器登录 X</button>
-      <button id="btnTest">测试 X 连通性</button>
-      <button id="btnDirect">切回直连引擎</button>
+      <button id="btnReconnect">手动重连</button>
+      <button id="btnLogs">刷新日志</button>
     </div>
-    <div id="xMsg" class="msg"></div>
-    <textarea id="cookieText" placeholder="粘贴 Cookie：键值对、Header 字符串、JSON 或 cookies.txt 内容"></textarea>
-    <div class="row"><button id="btnCookie">导入 Cookie</button></div>
+    <div id="ctrlMsg" class="msg" role="status"></div>
   </section>
 
-  <section data-view="diagnostics" hidden>
-    <h2>YouTube 解析</h2>
-    <dl>
-      <dt>状态</dt><dd id="ytStatus">可用（匿名 InnerTube / oEmbed / RSS）</dd>
-      <dt>代理范围</dt><dd id="ytProxy">—</dd>
-    </dl>
-    <div class="row">
-      <input id="ytTestUrl" type="text" placeholder="输入 YouTube 链接或 11 位 ID（默认测试示例）" style="flex:1;min-width:180px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:6px 9px;font:inherit;">
-      <button id="btnTestYt">试解析 YouTube</button>
-    </div>
-    <div id="ytMsg" class="msg"></div>
-  </section>
-
-  <section class="wide" data-view="diagnostics" hidden>
+  <section data-view="service" hidden>
     <h2>活跃房间</h2>
     <table>
       <thead><tr><th>房间</th><th>模式</th><th>人数</th><th>状态</th><th>最近错误</th></tr></thead>
@@ -238,22 +266,22 @@ ${SETTINGS_ADVANCED_HTML}
     </table>
   </section>
 
-  <section class="wide" id="service" data-view="service" hidden>
-    <h2>本机服务与 X 引擎配置</h2>
+  <section class="wide" data-view="service" hidden>
+    <h2>本机配置（config.json）</h2>
     <div id="setupHelp" hidden>
       <p class="hint">首次配对时，在 daemon 目录依次运行以下命令。初始化时填写 WatchTogether 站点地址和电脑账号。命令会沿用这次登录视频站点时使用的资料目录。</p>
       <pre id="setupCommands"></pre>
     </div>
-    <p class="hint">保存后写入本机 config.json。标「实时生效」的立即应用；标「需重启」的要重启 wt-daemon。</p>
+    <p class="hint">保存后写入本机 config.json。标「实时生效」的立即应用；标「需重启」的要重启 wt-daemon。各站点单独的代理覆写在「站点管理」中设置。</p>
     <details open>
-      <summary>代理与电脑端轮询</summary>
+      <summary>默认代理与电脑端轮询</summary>
       <div class="grid">
         <label class="field full"><span>代理地址 <span class="tag hot">实时生效</span></span>
-          <input type="text" data-path="proxy.url" placeholder="http://127.0.0.1:7890（留空表示直连 X）">
+          <input type="text" data-path="proxy.url" placeholder="http://127.0.0.1:7890（留空表示默认直连）">
         </label>
-        <label class="field"><span>代理范围</span>
+        <label class="field"><span>默认代理范围（站点设为跟随时生效）</span>
           <select data-path="proxy.scope">
-            <option value="x-only">仅 X 走代理</option>
+            <option value="x-only">仅 X / YouTube 走代理</option>
             <option value="all">全部请求走代理</option>
           </select>
         </label>
@@ -327,37 +355,42 @@ ${SETTINGS_ADVANCED_HTML}
       <button id="btnSaveConfig" class="primary">保存本机配置</button>
       <button id="btnResetConfig">恢复默认本机参数</button>
     </div>
-    <div id="configMsg" class="msg"></div>
+    <div id="configMsg" class="msg" role="status"></div>
   </section>
 
-  <section class="wide" data-view="diagnostics" hidden>
-    <h2>日志与控制</h2>
-    <div class="row" style="margin-top:0">
-      <button id="btnReconnect">手动重连</button>
-      <button id="btnLogs">刷新日志</button>
-    </div>
-    <div id="ctrlMsg" class="msg"></div>
-    <pre id="logs" style="margin-top:12px">（暂无日志）</pre>
+  <section class="wide" data-view="service" hidden>
+    <h2>最近日志</h2>
+    <pre id="logs">（暂无日志）</pre>
   </section>
 </main>
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
+  var HASH_ALIAS = { '#settingsSection': '#sites', '#diagnostics': '#service' };
   function selectView() {
+    var hash = HASH_ALIAS[location.hash] || location.hash;
     var links = Array.from(document.querySelectorAll('.console-nav a'));
-    var current = links.find(link => link.hash === location.hash) || links[0];
-    links.forEach(link => {
-      if (link === current) link.setAttribute('aria-current','page');
+    var current = links.find(function (link) { return link.hash === hash; }) || links[0];
+    links.forEach(function (link) {
+      if (link === current) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     });
-    document.querySelectorAll('[data-view]').forEach(section => { section.hidden = '#' + section.dataset.view !== current.hash; });
-      window.scrollTo(0, 0);
-    if (current.hash === '#diagnostics') loadLogs();
+    document.querySelectorAll('[data-view]').forEach(function (section) {
+      section.hidden = '#' + section.dataset.view !== current.hash;
+    });
+    window.scrollTo(0, 0);
+    if (current.hash === '#service') loadLogs();
   }
   window.addEventListener('hashchange', selectView);
-  function text(id, value) { $(id).textContent = value === undefined || value === null || value === '' ? '—' : String(value); }
+
+  function text(id, value) {
+    var el = $(id);
+    if (el) el.textContent = value === undefined || value === null || value === '' ? '—' : String(value);
+  }
   function say(id, message, kind) {
-    var el = $(id); el.textContent = message || '';
+    var el = $(id);
+    if (!el) return;
+    el.textContent = message || '';
     el.className = 'msg' + (kind ? ' ' + kind : '');
   }
   function fmtDuration(ms) {
@@ -380,16 +413,59 @@ ${SETTINGS_ADVANCED_HTML}
     if (state.engine === 'browser') return '无头浏览器兜底' + (state.degradeReason ? '（' + state.degradeReason + '）' : '');
     return '纯 Node 直连';
   }
-  var siteLogins, displayLogin;
+
+  var siteAuthMap = null;
+  var displayAuth = null;
+  var localConfig = { proxy: { sites: {} } };
+  var starterQueueView = '';
+
+  function renderStarterQueue(queue, computer) {
+    var items = (queue && queue.items) || [];
+    var status = '等待电脑端配对后开始准备视频';
+    if (queue) {
+      var detail = !queue.enabled ? 'X 已在站点设置中关闭'
+        : queue.refilling ? '正在补片'
+        : !computer.online ? '等待电脑端连接'
+        : queue.lastResult === 'error' ? '补片失败，稍后自动重试'
+        : queue.lastResult === 'empty' ? '暂时没有新视频，稍后自动重试'
+        : items.length >= queue.target ? '已备好' : '等待后台补片';
+      status = '剩余 ' + items.length + ' / ' + queue.target + ' 条 · ' + detail;
+    }
+    var rendered = JSON.stringify([status, queue && queue.lastRefillAt, items]);
+    if (starterQueueView === rendered) return;
+    starterQueueView = rendered;
+    text('starterQueueStatus', status);
+    var updated = $('starterQueueUpdated');
+    updated.hidden = !(queue && queue.lastRefillAt);
+    if (!updated.hidden) updated.textContent = '上次补片 ' + new Date(queue.lastRefillAt).toLocaleString();
+    var list = $('starterQueueItems');
+    list.hidden = !items.length;
+    list.replaceChildren.apply(list, items.map(function (item) {
+      var row = document.createElement('li');
+      var link = document.createElement('a');
+      link.href = 'https://x.com/i/web/status/' + encodeURIComponent(item.id);
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = item.text || (item.author ? '查看 @' + item.author + ' 的视频' : '查看视频 ' + item.id);
+      var meta = document.createElement('small');
+      meta.textContent = (item.author ? '@' + item.author + ' · ' : '') + new Date(item.addedAt).toLocaleTimeString() + ' 加入';
+      row.append(link, meta);
+      return row;
+    }));
+  }
+
   function render(state) {
-    siteLogins = state.siteLogins;
-    if (displayLogin) displayLogin(siteLogins);
+    siteAuthMap = state.siteAuth || {};
+    siteEditor.updateAuth(siteAuthMap);
+    if (displayAuth) displayAuth(siteAuthMap);
     var computer = state.computer || {};
+    renderStarterQueue(state.starterQueue, computer);
     $('setupHelp').hidden = Boolean(state.serverUrl);
     if (!state.serverUrl && state.dataDir) {
       var launcher = /^[A-Za-z]:/.test(state.dataDir) ? '.\\\\wt-daemon.cmd' : 'wt-daemon';
-      $('setupCommands').textContent = ['stop','init','start'].map(command =>
-        launcher + ' ' + command + ' --data-dir "' + state.dataDir + '"').join('\\n');
+      $('setupCommands').textContent = ['stop', 'init', 'start'].map(function (command) {
+        return launcher + ' ' + command + ' --data-dir "' + state.dataDir + '"';
+      }).join('\\n');
     }
     $('pairingHint').hidden = Boolean(state.serverUrl);
     $('btnReconnect').hidden = !state.serverUrl;
@@ -404,60 +480,118 @@ ${SETTINGS_ADVANCED_HTML}
     text('keyId', computer.keyId);
     text('uptime', fmtDuration(state.uptimeMs));
     text('proxy', state.proxy);
-    text('ytProxy', state.proxy || '直连');
     text('engine', engineLabel(engine));
     text('xAccount', x.screenName ? '@' + x.screenName : (x.login ? '已登录' : '未登录'));
     text('xCookies', x.cookies ? (x.cookies + ' 个' + (x.login ? ' · 登录态完整' : ' · 缺 auth_token/ct0')) : '—');
     text('browser', browser.running ? ('运行中' + (browser.pid ? ' · PID ' + browser.pid : '') + (browser.memoryMb ? ' · ' + browser.memoryMb + ' MB' : '')) : '未启动');
-    text('engineError', engine.degradeReason || engine.direct && engine.direct.lastError || computer.error || '');
-    var tbody = $('rooms'); tbody.textContent = '';
+    text('engineError', engine.degradeReason || (engine.direct && engine.direct.lastError) || computer.error || '');
+
+    var tbody = $('rooms');
+    tbody.textContent = '';
     var rooms = computer.rooms || [];
     if (!rooms.length) {
       var row = document.createElement('tr');
       var cell = document.createElement('td');
-      cell.colSpan = 5; cell.className = 'empty'; cell.textContent = '暂无房间';
-      row.appendChild(cell); tbody.appendChild(row);
+      cell.colSpan = 5;
+      cell.className = 'empty';
+      cell.textContent = '暂无房间';
+      row.appendChild(cell);
+      tbody.appendChild(row);
     } else {
       rooms.forEach(function (room) {
         var tr = document.createElement('tr');
         [room.roomId || room.id, room.mode || '', room.participants === undefined ? '' : room.participants,
-         room.connected === false ? '未连接' : '已连接', room.error || ''].forEach(function (value) {
-          var td = document.createElement('td'); td.textContent = value; tr.appendChild(td);
+          room.connected === false ? '未连接' : '已连接', room.error || ''].forEach(function (value) {
+          var td = document.createElement('td');
+          td.textContent = value;
+          tr.appendChild(td);
         });
         tbody.appendChild(tr);
       });
     }
   }
+
   async function refresh() {
     try { render(await api('/api/state')); }
     catch (error) {
-      $('dot').className = 'dot off'; text('chip', '本页面已断开');
-      siteLogins = null;
-      if (displayLogin) displayLogin(siteLogins);
+      $('dot').className = 'dot off';
+      text('chip', '本页面已断开');
+      text('starterQueueStatus', '控制台已断开，等待重新连接');
+      starterQueueView = '';
+      siteAuthMap = null;
+      if (displayAuth) displayAuth(null);
     }
   }
+
   function mountAccess(root) {
     return (${bindSiteAccess.toString()})(root, ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)}, {
-      status: site => api('/api/site-access/' + site),
-      openSite: (site, view, instance) => api('/api/site-window/' + site, { method: 'POST', body: JSON.stringify({ view, instance }) }),
-      watchLogin: (key, display) => {
-        displayLogin = values => display(values === null ? { state: 'offline' } : values && values[key]);
-        displayLogin(siteLogins);
-        return () => { displayLogin = null; };
+      status: function (site) { return api('/api/site-access/' + site); },
+      save: function (site, input) { return api('/api/site-access/' + site, { method: 'PUT', body: JSON.stringify(input) }); },
+      watchAuth: function (key, display) {
+        displayAuth = function (values) { display(values === null ? { state: 'offline' } : values && values[key]); };
+        displayAuth(siteAuthMap);
+        return function () { displayAuth = null; };
       },
-      save: (site, input) => api('/api/site-access/' + site, { method: 'PUT', body: JSON.stringify(input) }),
-      loginX: async () => {
-        const result = await api('/api/x/login', { method: 'POST', body: '{}' });
+      siteLogin: async function (site, instance) {
+        var res = await api('/api/sites/' + site + '/login', { method: 'POST', body: JSON.stringify({ instance: instance }) });
         refresh();
-        return result.verified ? 'X 登录成功' : '已保存 Cookie，账号待确认';
-      }
+        return res;
+      },
+      siteVerify: async function (site, instance, headless) {
+        var res = await api('/api/sites/' + site + '/verify', { method: 'POST', body: JSON.stringify({ instance: instance, headless: headless !== false }) });
+        refresh();
+        return res;
+      },
+      siteLogout: async function (site, instance) {
+        var res = await api('/api/sites/' + site + '/logout', { method: 'POST', body: JSON.stringify({ instance: instance }) });
+        refresh();
+        return res;
+      },
     });
   }
-  var siteEditor = (${bindSiteSettings.toString()})(document.getElementById('site-settings'), ${JSON.stringify(SITE_NAMES)}, ${JSON.stringify(PEER_INSTANCES)}, mountAccess);
+
+  var siteEditor = (${bindSiteSettings.toString()})(
+    document.getElementById('site-settings'),
+    ${JSON.stringify(SITE_NAMES)},
+    ${JSON.stringify(PEER_INSTANCES)},
+    mountAccess,
+    {
+      overridableFields: ${JSON.stringify(SITE_OVERRIDABLE_FIELDS)},
+      enumLabels: ${JSON.stringify(ENUM_LABELS)},
+      proxyControl: {
+        get: function (site) { return (localConfig.proxy && localConfig.proxy.sites && localConfig.proxy.sites[site]) || 'inherit'; },
+        set: async function (site, mode) {
+          var patch = { proxy: { sites: {} } };
+          patch.proxy.sites[site] = mode;
+          try {
+            var res = await api('/api/config', { method: 'PUT', body: JSON.stringify(patch) });
+            if (res && res.config) localConfig = res.config;
+            say('settingsMsg', '已更新 ' + (${JSON.stringify(SITE_NAMES)}[site] || site) + ' 的本机代理策略并实时生效', 'ok');
+          } catch (error) {
+            say('settingsMsg', '更新代理策略失败：' + error.message, 'err');
+          }
+        },
+      },
+      onVerifyAll: async function () {
+        say('settingsMsg', '正在后台串行核验已登录站点…');
+        try {
+          var res = await api('/api/sites/verify-all', { method: 'POST', body: '{}' });
+          var results = res && res.results;
+          var count = Array.isArray(results) ? results.length : (results ? Object.keys(results).length : 0);
+          say('settingsMsg', count ? ('已完成 ' + count + ' 个站点的登录态核验') : '本机暂无需要核验的站点会话', 'ok');
+          refresh();
+        } catch (error) {
+          say('settingsMsg', '批量核验失败：' + error.message, 'err');
+        }
+      },
+    }
+  );
+
   function settingsInputs() { return document.querySelectorAll('[data-setting]'); }
   function fillSettings(settings, scope) {
     var values = settings || {};
-    if (scope !== 'policy') siteEditor.fill(values.sites);
+    if (scope !== 'policy') siteEditor.fill(values.sites, values);
+    else siteEditor.fill(siteEditor.read(), values);
     if (scope === 'sites') return;
     Array.prototype.forEach.call(settingsInputs(), function (el) {
       var path = el.getAttribute('data-setting');
@@ -489,22 +623,30 @@ ${SETTINGS_ADVANCED_HTML}
     try {
       var data = await api('/api/settings');
       fillSettings(data.settings || {});
-      document.querySelectorAll('#site-settings .site-toggle input, #site-settings .site-prefs input, #site-settings .site-prefs textarea, [data-setting]').forEach(input => {
+      siteEditor.setWritable(data.writable !== false);
+      Array.prototype.forEach.call(settingsInputs(), function (input) {
         input.disabled = data.writable === false;
       });
-      ['btnSaveSettings','btnSavePolicy','btnResetSettings'].forEach(id => { $(id).disabled = data.writable === false; });
+      ['btnSaveSettings', 'btnSavePolicy', 'btnResetSettings'].forEach(function (id) {
+        $(id).disabled = data.writable === false;
+      });
       if (data.writable === false) {
-        ['settingsMsg','policyMsg'].forEach(id => say(id, '可在本机登录站点。同步设置需要先配对电脑账号，步骤见「本机服务」。'));
+        ['settingsMsg', 'policyMsg'].forEach(function (id) {
+          say(id, '可在本机登录站点与调整代理。同步推荐配置需先配对电脑账号，步骤见「本机服务与诊断」。');
+        });
       }
     } catch (error) {
-      ['settingsMsg','policyMsg'].forEach(id => say(id, '正在重新读取设置。' + error.message, 'err'));
+      ['settingsMsg', 'policyMsg'].forEach(function (id) {
+        say(id, '正在重新读取设置：' + error.message, 'err');
+      });
       setTimeout(loadSettings, 3000);
     }
   }
+
   var CONFIG_LABELS = {
     'adminHttp.enabled': '控制台开关',
     'adminHttp.host': '控制台监听地址',
-    'adminHttp.port': '控制台端口'
+    'adminHttp.port': '控制台端口',
   };
   function pathGet(object, dotted) {
     var value = object;
@@ -540,15 +682,17 @@ ${SETTINGS_ADVANCED_HTML}
   async function loadConfig() {
     try {
       var data = await api('/api/config');
+      localConfig = data.config || { proxy: { sites: {} } };
       Array.prototype.forEach.call(configInputs(), function (el) {
         var path = el.getAttribute('data-path');
         var scale = Number(el.getAttribute('data-scale') || 0);
-        var value = pathGet(data.config || {}, path);
+        var value = pathGet(localConfig, path);
         if (el.tagName === 'SELECT') el.value = value === undefined || value === null ? '' : String(value);
         else if (scale) el.value = value === undefined || value === null ? '' : String(Math.round((Number(value) / scale) * 1000) / 1000);
         else el.value = value === undefined || value === null ? '' : String(value);
       });
       showRestart(data.restartRequired || []);
+      siteEditor.updateProxy();
     } catch (error) { say('configMsg', '读取本机配置失败：' + error.message, 'err'); }
   }
   function collectConfig() {
@@ -590,6 +734,7 @@ ${SETTINGS_ADVANCED_HTML}
       refresh();
     }).catch(function (error) { say('configMsg', '恢复失败：' + error.message, 'err'); });
   };
+
   async function loadLogs() {
     try {
       var data = await api('/api/logs?lines=100');
@@ -605,7 +750,8 @@ ${SETTINGS_ADVANCED_HTML}
     run(this, 'ctrlMsg', async function () {
       say('ctrlMsg', '正在重连…');
       await api('/api/reconnect', { method: 'POST', body: '{}' });
-      say('ctrlMsg', '已重连', 'ok'); refresh();
+      say('ctrlMsg', '已重连', 'ok');
+      refresh();
     }).catch(function (error) { say('ctrlMsg', error.message, 'err'); });
   };
   $('btnTest').onclick = function () {
@@ -636,14 +782,6 @@ ${SETTINGS_ADVANCED_HTML}
       refresh();
     }).catch(function (error) { say('xMsg', error.message, 'err'); });
   };
-  $('btnLogin').onclick = function () {
-    run(this, 'xMsg', async function () {
-      say('xMsg', '已弹出浏览器，请在窗口中完成登录…');
-      var result = await api('/api/x/login', { method: 'POST', body: '{}' });
-      say('xMsg', result.verified ? ('登录成功' + (result.screenName ? '：@' + result.screenName : '')) : 'Cookie 已保存，但未能确认账号', result.verified ? 'ok' : 'err');
-      refresh();
-    }).catch(function (error) { say('xMsg', error.message, 'err'); });
-  };
   $('btnCookie').onclick = function () {
     run(this, 'xMsg', async function () {
       var content = $('cookieText').value;
@@ -654,35 +792,37 @@ ${SETTINGS_ADVANCED_HTML}
       refresh();
     }).catch(function (error) { say('xMsg', error.message, 'err'); });
   };
+
   async function saveScope(scope, reset) {
     var msg = scope === 'sites' ? 'settingsMsg' : 'policyMsg';
-    var buttons = ['btnSaveSettings','btnSavePolicy','btnResetSettings'];
-    buttons.forEach(id => { $(id).disabled = true; });
+    var buttons = ['btnSaveSettings', 'btnSavePolicy', 'btnResetSettings'];
+    buttons.forEach(function (id) { $(id).disabled = true; });
     try {
       say(msg, '正在保存…');
       var current = await api('/api/settings');
       var draft = collectSettings();
-      var next = scope === 'sites' ? Object.assign({}, current.settings, {sites: draft.sites})
-        : Object.assign({}, reset ? current.defaults : draft, {sites: current.settings.sites});
+      var next = scope === 'sites' ? Object.assign({}, current.settings, { sites: draft.sites })
+        : Object.assign({}, reset ? current.defaults : draft, { sites: current.settings.sites });
       if (reset) next.exploreTopics = current.settings.exploreTopics;
       var data = await api('/api/settings', { method: 'PUT', body: JSON.stringify(next) });
       fillSettings(data.settings, scope);
       say(msg, '已保存，在线房间已同步', 'ok');
     } catch (error) { say(msg, '保存失败：' + error.message, 'err'); }
-    finally { buttons.forEach(id => { $(id).disabled = false; }); }
+    finally { buttons.forEach(function (id) { $(id).disabled = false; }); }
   }
-  $('btnSaveSettings').onclick = () => saveScope('sites');
-  $('btnSavePolicy').onclick = () => saveScope('policy');
+  $('btnSaveSettings').onclick = function () { saveScope('sites'); };
+  $('btnSavePolicy').onclick = function () { saveScope('policy'); };
   $('btnResetSettings').onclick = function () {
-    if (window.confirm('恢复通用策略默认值？已保存的探索话题和各站点配置会保留。')) saveScope('policy', true);
+    if (window.confirm('恢复全局默认策略？已保存的探索话题和各站点配置会保留。')) saveScope('policy', true);
   };
   $('btnLogs').onclick = loadLogs;
+
   refresh();
   loadSettings();
   loadConfig();
   selectView();
   setInterval(refresh, 3000);
-  setInterval(() => { if (location.hash === '#diagnostics' && !document.hidden) loadLogs(); }, 10000);
+  setInterval(function () { if ((HASH_ALIAS[location.hash] || location.hash) === '#service' && !document.hidden) loadLogs(); }, 10000);
 })();
 </script>
 </body>

@@ -583,6 +583,7 @@ export function createComputerController({
     stopComputer,
     forgetComputer,
     computerState,
+    starterQueueState: () => starterQueue?.snapshot(),
     computerSettings,
     saveComputerSettings,
     resetComputerSettings,

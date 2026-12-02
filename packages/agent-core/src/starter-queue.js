@@ -10,19 +10,23 @@ export function createStarterQueue({ storage, serverUrl, settings, resolver, now
   let queue = [];
   let recent = [];
   let writes = Promise.resolve();
-  const refills = new Map();
-  const retryAfter = new Map();
+  let refillJob;
+  let retryAt = 0;
+  let enabled = true;
+  let lastRefillAt = 0;
+  let lastResult = '';
 
   const restored = storage.get(KEY).then(data => {
     const saved = data[KEY];
     if (saved?.serverUrl !== serverUrl) return;
     revision = saved.revision;
-    queue = saved.queue || [];
+    queue = (saved.queue || []).filter(entry => entry.item?.platform === 'x').slice(0, TARGET);
     recent = saved.recent || [];
+    lastRefillAt = saved.lastRefillAt || 0;
   }).catch(() => {});
 
   function persist() {
-    const state = { serverUrl, revision, queue: queue.slice(), recent: recent.slice() };
+    const state = { serverUrl, revision, queue: queue.slice(), recent: recent.slice(), lastRefillAt };
     writes = writes.catch(() => {}).then(() => storage.set({ [KEY]: state }));
     return writes.catch(() => {});
   }
@@ -34,57 +38,63 @@ export function createStarterQueue({ storage, serverUrl, settings, resolver, now
     if (next !== revision) {
       revision = next;
       queue = [];
-      retryAfter.clear();
+      retryAt = 0;
+      lastResult = '';
     }
     const cutoff = now() - FRESH_MS;
     queue = queue.filter(entry => entry.at > cutoff);
     recent = recent.filter(entry => entry.at > cutoff);
-    return value;
+    const profile = siteSettings(value, 'x');
+    enabled = profile.enabled;
+    return profile;
   }
 
-  function refill(value, platforms) {
+  function refill(profile) {
     const generation = revision;
-    return platforms.map(platform => {
-      if (queue.filter(entry => entry.item.platform === platform).length >= TARGET) return;
-      if (refills.has(platform)) return refills.get(platform);
-      if ((retryAfter.get(platform) || 0) > now()) return;
-      const job = (async () => {
-        const excludeIds = queue.map(entry => entry.item.id);
-        const items = await resolver.starterCandidates(platform, siteSettings(value, platform), excludeIds);
-        if (revision !== generation) return;
-        const reserved = new Set(queue.map(entry => mediaKey(entry.item) || entry.item.id));
-        const lastServed = new Map(recent.map(entry => [entry.key || entry.id, entry.at]));
-        const candidates = items.map(cleanFeedItem).filter(item => item?.platform === platform)
-          .map(item => ({ item, key: mediaKey(item) || item.id }))
-          .sort((a, b) => (lastServed.get(a.key) || 0) - (lastServed.get(b.key) || 0));
-        let added = 0;
-        let capacity = TARGET - queue.filter(entry => entry.item.platform === platform).length;
-        for (const { item, key } of candidates) {
-          if (capacity <= 0) break;
-          if (reserved.has(key)) continue;
-          reserved.add(key);
-          queue.push({ at: now(), item });
-          added++;
-          capacity--;
-        }
-        if (added) await persist();
-        else retryAfter.set(platform, now() + RETRY_MS);
-      })().catch(() => {
-        if (revision === generation) retryAfter.set(platform, now() + RETRY_MS);
-      }).finally(() => refills.delete(platform));
-      refills.set(platform, job);
-      return job;
-    }).filter(Boolean);
+    if (refillJob) return refillJob;
+    if (!enabled || queue.length >= TARGET || retryAt > now()) return;
+    refillJob = (async () => {
+      const excludeIds = queue.map(entry => entry.item.id);
+      const items = await resolver.starterCandidates('x', profile, excludeIds);
+      if (revision !== generation) return;
+      const reserved = new Set(queue.map(entry => mediaKey(entry.item) || entry.item.id));
+      const lastServed = new Map(recent.map(entry => [entry.key || entry.id, entry.at]));
+      const candidates = items.map(cleanFeedItem).filter(item => item?.platform === 'x')
+        .map(item => ({ item, key: mediaKey(item) || item.id }))
+        .sort((a, b) => (lastServed.get(a.key) || 0) - (lastServed.get(b.key) || 0));
+      let added = 0;
+      let capacity = TARGET - queue.length;
+      for (const { item, key } of candidates) {
+        if (capacity <= 0) break;
+        if (reserved.has(key)) continue;
+        reserved.add(key);
+        queue.push({ at: now(), item });
+        added++;
+        capacity--;
+      }
+      if (added) {
+        lastRefillAt = now();
+        lastResult = '';
+        await persist();
+      } else {
+        lastResult = 'empty';
+        retryAt = now() + RETRY_MS;
+      }
+    })().catch(() => {
+      if (revision !== generation) return;
+      lastResult = 'error';
+      retryAt = now() + RETRY_MS;
+    }).finally(() => { refillJob = null; });
+    return refillJob;
   }
 
   async function warm() {
-    const value = await currentSettings();
-    await Promise.all(refill(value, await resolver.availableSites(value)));
+    await refill(await currentSettings());
   }
 
-  function shift(platform, excludeIds, excludeFilters, value) {
+  function shift(excludeIds, excludeFilters) {
     const index = queue.findIndex(({ item }) => {
-      if ((platform !== 'mixed' && item.platform !== platform) || !siteSettings(value, item.platform).enabled || excludeIds.includes(item.id)) return false;
+      if (excludeIds.includes(item.id)) return false;
       const key = mediaKey(item);
       return !excludeFilters.some(filter => filter.has(item.id) || (key && filter.has('m:' + key)));
     });
@@ -96,20 +106,26 @@ export function createStarterQueue({ storage, serverUrl, settings, resolver, now
 
   return {
     warm,
+    async snapshot() {
+      await currentSettings();
+      return {
+        enabled, target: TARGET, refilling: Boolean(refillJob), lastRefillAt, lastResult, retryAt,
+        items: enabled ? queue.map(({ item, at }) => ({ id: item.id, author: item.handle, text: item.text, addedAt: at })) : [],
+      };
+    },
     async take(platform, excludeIds, excludeFilters, limit = RECOMMEND_STARTER_LIMIT) {
-      const value = await currentSettings();
-      let item = shift(platform, excludeIds, excludeFilters, value);
-      if (!item) {
-        const pending = new Set(platform === 'mixed' ? refills.values() : [refills.get(platform)].filter(Boolean));
-        while (!item && pending.size) {
-          await Promise.race([...pending].map(job => job.then(() => pending.delete(job))));
-          item = shift(platform, excludeIds, excludeFilters, value);
-        }
+      if (platform !== 'mixed' && platform !== 'x') return [];
+      await currentSettings();
+      if (!enabled) return [];
+      let item = shift(excludeIds, excludeFilters);
+      if (!item && refillJob) {
+        await refillJob;
+        if (enabled) item = shift(excludeIds, excludeFilters);
       }
       if (!item) return [];
       const items = [item];
       while (items.length < limit) {
-        const next = shift(platform, excludeIds, excludeFilters, value);
+        const next = shift(excludeIds, excludeFilters);
         if (!next) break;
         items.push(next);
       }

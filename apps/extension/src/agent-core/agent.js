@@ -1001,6 +1001,7 @@ export class RoomAgent {
     const result = await this.recommendSource(source, {
       settings, excludeIds, excludeFilters: [], shuffleSeed, deadline: shuffleSeed + 50_000, weight: 100,
     });
+    if (!result.pools.length && result.failures.length) throw new Error(result.failures[0].message);
     return result.pools.flatMap(pool => pool.items);
   }
 
@@ -1060,7 +1061,8 @@ export class RoomAgent {
       if (cooldown) excludeFilters.push(cooldown);
     }
 
-    if (origin === 'initial' && event.starter === true && this.starterQueue) {
+    if (origin === 'initial' && event.starter === true && this.starterQueue
+      && (event.platform === 'x' || event.platform === 'mixed')) {
       const platform = Object.hasOwn(SITE_NAMES, event.platform) ? event.platform : 'mixed';
       const count = Math.max(1, Math.min(RECOMMEND_STARTER_LIMIT, Math.floor(Number(event.limit)) || RECOMMEND_STARTER_LIMIT));
       const items = await this.starterQueue.take(platform, excludeIds, excludeFilters, count);

@@ -752,8 +752,9 @@ export default function Room({ roomId, localSolo = false, account, onLogout, she
       return;
     }
     const legacySourcesReady = libraryState === 'ready' && (topics.length || recommendation.settings.accountHomeSites?.includes(platform));
+    const useStarterQueue = localSolo && (platform === 'x' || platform === 'mixed');
     const initialKey = localSolo ? platform : roomId;
-    if (!isSoloRoom || !joined || roomInfo?.ownerUserId !== user.id || (!localSolo && !legacySourcesReady)
+    if (!isSoloRoom || !joined || roomInfo?.ownerUserId !== user.id || (!useStarterQueue && !legacySourcesReady)
       || initialQueueRoomRef.current === initialKey) return;
     if (queueRef.current.length || currentItemRef.current || recommendPendingRef.current || searchPendingRef.current) return;
     initialQueueRoomRef.current = initialKey;

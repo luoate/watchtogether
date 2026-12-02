@@ -368,6 +368,12 @@ export class CookieJar {
     return this.entries().map(entry => entry.name).sort();
   }
 
+  clear() {
+    this.cookies.clear();
+    this.dirty = true;
+    this.scheduleFlush();
+  }
+
   // CDP accepts cookies for a browser context, not for a request. Domain
   // cookies are written with a leading dot so x.com and www.x.com share them.
   toCdpCookies() {

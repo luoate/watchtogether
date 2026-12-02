@@ -415,6 +415,19 @@ function userInfo(tweet) {
 export function toItem(raw) {
   const outer = unwrapTweet(raw);
   if (!outer) return null;
+  // Tombstones: X answers unavailable posts with reason codes instead of data.
+  // Surfacing them distinctly keeps "no playable video" from masking cases a
+  // re-login (or a different account) would fix.
+  if (outer.__typename === 'TweetUnavailable' || outer.tombstone) {
+    const reason = String(outer.reason || outer.tombstone?.reason || '');
+    if (reason === 'NsfwLoggedOut' || reason === 'NsfwViewerHasNoStatedAge') {
+      throw Object.assign(new Error('这条推文包含敏感内容，需要登录后才能查看'), { code: 'auth_required' });
+    }
+    if (reason === 'Protected') {
+      throw Object.assign(new Error('这条推文来自受保护账号，当前会话无权查看'), { code: 'auth_required' });
+    }
+    throw Object.assign(new Error(reason || '推文不可用'), { code: 'no_video' });
+  }
   const candidates = [
     outer,
     unwrapTweet(outer.legacy.retweeted_status_result?.result),

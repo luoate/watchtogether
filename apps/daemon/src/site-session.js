@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { PEER_INSTANCES, SITE_NAMES, siteAccountUrl } from '@wt/shared';
 import { CdpConnection, findBrowserPath } from './cdp-client.js';
@@ -33,8 +33,8 @@ const accountControls = {
   twitch: ['[data-a-target="user-menu-item-logout"]', '[data-a-target="login-button"]'],
   tiktok: ['[data-e2e="logout"], a[data-e2e="nav-profile"][href^="/@"]', '[data-e2e="top-login-button"], [data-e2e="nav-login-button"]'],
   douyin: [
-    'header a[href^="/logout"], [data-e2e="user-menu-logout"], [data-e2e="top-avatar"] a[href*="/user/"], [data-e2e="top-avatar"] img[src], [data-e2e="user-menu"] a[href*="/user/self"]',
-    '[data-e2e="top-login-button"], [data-e2e="login-button"]',
+    'header a[href^="/logout"], [data-e2e="user-menu-logout"], [data-e2e="top-avatar"] a[href*="/user/"], [data-e2e="top-avatar"] img[src], [data-e2e="user-menu"] a[href*="/user/self"], #douyin-header a[href*="/user/self"], header a[href*="/user/self"] img[src], [data-e2e="douyin-navigation"] a[href*="/user/self"] img[src]',
+    '[data-e2e="top-login-button"], [data-e2e="login-button"], #douyin-header-login-btn',
   ],
   vimeo: ['header a[href^="/log_out"], nav a[href^="/log_out"], [role="menu"] a[href^="/log_out"]', 'header a[href^="/log_in"], nav a[href^="/log_in"]'],
 };
@@ -81,12 +81,52 @@ function connectPipe(child) {
   return connection;
 }
 
+const DOUYIN_AUTH_COOKIES = new Set(['sessionid', 'sessionid_ss', 'sid_guard', 'uid_tt', 'uid_tt_ss']);
+
+async function checkDouyinCookies(send, sessionId) {
+  let list = null;
+  if (sessionId) {
+    try {
+      const res = await send('Network.getCookies', { urls: ['https://www.douyin.com', 'https://douyin.com'] }, sessionId);
+      if (Array.isArray(res?.cookies)) list = res.cookies;
+    } catch {
+      // Fall through to Storage.getCookies.
+    }
+  }
+  if (!list) {
+    try {
+      const res = await send('Storage.getCookies', {}, sessionId || '');
+      if (Array.isArray(res?.cookies)) {
+        list = res.cookies.filter((c) => /(?:^|\.)douyin\.com$/i.test(String(c.domain || '')));
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!list || !list.length) return null;
+  const nowSec = Date.now() / 1000;
+  return list.some((c) => (
+    DOUYIN_AUTH_COOKIES.has(c.name)
+    && String(c.value || '').trim().length > 0
+    && (!c.expires || c.expires === -1 || c.expires > nowSec)
+  ));
+}
+
 async function checkWindow(connection, site, origin, preferredTarget) {
   const send = (method, params, sessionId) => connection.send(method, params, sessionId, { timeoutMs: 8500 });
   const { targetInfos } = await send('Target.getTargets');
   const pages = targetInfos.filter(t => t.type === 'page' && (site === 'bilibili'
-    ? /^https:\/\/(?:passport|www|space)\.bilibili\.com\//.test(t.url) : t.url.startsWith(origin + '/')));
-  if (!pages.length) return 'waiting';
+    ? /^https:\/\/(?:passport|www|space)\.bilibili\.com(?:\/|$)/.test(t.url)
+    : site === 'douyin'
+      ? /^https:\/\/(?:www|sso|login|live|creator)\.douyin\.com(?:\/|$)/.test(t.url)
+      : (t.url === origin || t.url.startsWith(origin + '/'))));
+  if (!pages.length) {
+    if (site === 'douyin') {
+      const cookieFlag = await checkDouyinCookies(send, '');
+      if (typeof cookieFlag === 'boolean') return cookieFlag;
+    }
+    return 'waiting';
+  }
   pages.sort((a, b) => Number(b.targetId === preferredTarget) - Number(a.targetId === preferredTarget));
   for (const target of pages) {
     const value = await checkPage(send, target, site, origin, pages.length > 1);
@@ -115,13 +155,15 @@ async function checkPage(send, target, site, origin, multiplePages) {
       contextId: executionContextId,
       awaitPromise: true, returnByValue: true,
     }, sessionId);
-    return typeof result?.value === 'boolean' ? result.value : null;
+    if (typeof result?.value === 'boolean') return result.value;
+    if (site === 'douyin') return await checkDouyinCookies(send, sessionId);
+    return null;
   } finally {
     await send('Target.detachFromTarget', { sessionId }).catch(() => {});
   }
 }
 
-async function createSession({ dataDir, browserPath, storage, launch }, site, instance) {
+async function createSession({ dataDir, browserPath, storage, launch, proxyForSite }, site, instance) {
   const key = 'siteLogin:' + (instance || site);
   const origin = new URL(siteAccountUrl(site, 'home', instance)).origin;
   const profile = path.resolve(dataDir, 'site-profiles', site, instance || '');
@@ -149,7 +191,22 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
     clearTimeout(timer);
     active = null;
     generation++;
-    state = 'closed';
+    // A window the daemon closed right after confirming a login keeps the
+    // signed-in state; only an abrupt/user-driven close lands on 'closed'.
+    if (state !== 'signedIn' && state !== 'signedOut') state = 'closed';
+  }
+  // The dedicated window exists to capture a login. Once the poll observes a
+  // fresh signed-in state (a transition out of waiting/signedOut), the daemon
+  // closes the window itself — the profile persists, so nothing is lost, and
+  // the user is not left with a dangling browser window to close by hand.
+  async function closeActiveWindow() {
+    const connection = active;
+    if (!connection || connection.closed) return;
+    clearTimeout(timer);
+    finish(connection);
+    await connection.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
+    connection.handleClose();
+    connection.close();
   }
   async function poll(connection, version) {
     if (connection !== active || version !== generation) return;
@@ -157,13 +214,22 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
     if (connection !== active || version !== generation) return;
     if (connection.closed) { finish(connection); return; }
     let nextCheckMs = site === 'bilibili' ? 6000 : 2000;
+    let confirmedLogin = false;
     if (typeof value === 'boolean') {
       nextCheckMs = value ? 15_000 : 3000;
       await recordCheck(value);
       if (connection !== active || version !== generation) return;
+      // Only a transition INTO signed-in state (after the window was opened
+      // showing logged-out/waiting) means "login just completed". A window
+      // opened while already signed in stays open so the user can browse.
+      confirmedLogin = value && state !== 'signedIn' && state !== 'closed';
       state = value ? 'signedIn' : 'signedOut';
     } else {
       state = value === 'waiting' ? 'waiting' : 'unavailable';
+    }
+    if (confirmedLogin) {
+      await closeActiveWindow();
+      return;
     }
     if (connection === active && version === generation) {
       timer = setTimeout(() => void poll(connection, version), nextCheckMs);
@@ -171,15 +237,23 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
     }
   }
 
+  async function hasProfile() {
+    return Boolean((await stat(profile).catch(() => null))?.isDirectory());
+  }
+
   async function launchProfile(url, headless) {
     const executable = findBrowserPath(browserPath());
     if (!executable) throw new Error('请安装 Chrome 或 Edge，或在本机配置中填写浏览器路径。');
     await mkdir(profile, { recursive: true, mode: 0o700 });
     if (stopped) throw new Error('服务正在关闭');
-    const child = launch(executable, [
+    const proxyUrl = String(proxyForSite?.(site) || '').trim();
+    const args = [
       '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check',
-      '--disable-background-mode', '--remote-debugging-pipe', ...(headless ? ['--headless=new'] : ['--new-window']), url,
-    ], { windowsHide: headless, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+      '--disable-background-mode', '--remote-debugging-pipe',
+      ...(proxyUrl ? ['--proxy-server=' + proxyUrl] : []),
+      ...(headless ? ['--headless=new'] : ['--new-window']), url,
+    ];
+    const child = launch(executable, args, { windowsHide: headless, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
     const connection = connectPipe(child);
     if (headless) background = connection;
     else active = connection;
@@ -221,8 +295,80 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
     })();
     try { return await starting; } finally { starting = null; }
   }
+  async function verifyHeadless() {
+    if (stopped) throw new Error('服务正在关闭');
+    if (active && !active.closed) {
+      const value = await checkWindow(active, site, origin, preferredTarget).catch(() => null);
+      if (typeof value === 'boolean') {
+        await recordCheck(value);
+        state = value ? 'signedIn' : 'signedOut';
+      }
+      return { checked: typeof value === 'boolean', ...snapshot() };
+    }
+    if (!(await hasProfile())) {
+      return { checked: false, ...snapshot() };
+    }
+    if (feedJob) {
+      await feedJob.catch(() => {});
+      return { checked: Boolean(lastCheck), ...snapshot() };
+    }
+    const url = siteAccountUrl(site, 'home', instance);
+    state = 'checking';
+    let checked = false;
+    feedJob = (async () => {
+      try {
+        const connection = await launchProfile(url, true);
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          if (stopped || connection.closed) break;
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 2200 : 1500));
+          const value = await checkWindow(connection, site, origin, undefined).catch(() => null);
+          if (typeof value === 'boolean') {
+            await recordCheck(value);
+            state = value ? 'signedIn' : 'signedOut';
+            checked = true;
+            break;
+          }
+        }
+        if (!checked) state = lastCheck?.signedIn ? 'signedIn' : 'unavailable';
+      } catch {
+        state = lastCheck?.signedIn ? 'signedIn' : 'unavailable';
+      } finally {
+        if (background) {
+          await background.send('Browser.close', {}, '', { timeoutMs: 2500 }).catch(() => {});
+          background.close();
+          background = null;
+        }
+      }
+    })();
+    try { await feedJob; } finally { feedJob = null; }
+    return { checked, ...snapshot() };
+  }
+
+  async function logout() {
+    clearTimeout(timer);
+    generation += 1;
+    if (background) {
+      await background.send('Browser.close', {}, '', { timeoutMs: 2000 }).catch(() => {});
+      background.handleClose();
+      background.close();
+      background = null;
+    }
+    if (active) {
+      const connection = active;
+      finish(connection);
+      await connection.send('Browser.close', {}, '', { timeoutMs: 2000 }).catch(() => {});
+      connection.handleClose();
+      connection.close();
+    }
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+    lastCheck = null;
+    state = 'idle';
+    await storage.remove?.(key);
+    return snapshot();
+  }
+
   return {
-    open, snapshot,
+    open, snapshot, hasProfile, verifyHeadless, logout,
     async homepage() {
       if (stopped) throw new Error('服务正在关闭');
       if (feedJob) return feedJob;
@@ -266,24 +412,43 @@ async function createSession({ dataDir, browserPath, storage, launch }, site, in
   };
 }
 
-export async function createSiteSessions({ dataDir, browserPath, storage, launch = spawn }) {
+export async function createSiteSessions({ dataDir, browserPath, storage, launch = spawn, proxyForSite = null }) {
   const sessions = new Map();
   for (const site of Object.keys(SITE_NAMES).filter(id => id !== 'x')) {
     for (const instance of site === 'peertube' ? PEER_INSTANCES : [undefined]) {
-      sessions.set(instance || site, await createSession({ dataDir, browserPath, storage, launch }, site, instance));
+      sessions.set(instance || site, await createSession({ dataDir, browserPath, storage, launch, proxyForSite }, site, instance));
     }
   }
   const accountHomes = Object.fromEntries(['bilibili', 'douyin'].map(site => [site, {
     available: () => sessions.get(site).snapshot().lastCheck?.signedIn === true,
     fetchPage: () => sessions.get(site).homepage(),
   }]));
+  function resolveSession(site, instance) {
+    if (site === 'x') return null;
+    const key = site === 'peertube' ? (instance || PEER_INSTANCES[0]) : site;
+    return sessions.get(key) || null;
+  }
   return {
     accountHomes, bilibiliHome: accountHomes.bilibili,
     open(site, view, instance) {
       if (site === 'x' || !siteAccountUrl(site, view, instance)) {
         throw Object.assign(new Error('站点、实例或打开方式无效'), { status: 400 });
       }
-      return sessions.get(site === 'peertube' ? instance : site).open(view);
+      return resolveSession(site, instance).open(view);
+    },
+    verify(site, instance) {
+      const session = resolveSession(site, instance);
+      if (!session) throw Object.assign(new Error('不支持核验该站点'), { status: 400 });
+      return session.verifyHeadless();
+    },
+    logout(site, instance) {
+      const session = resolveSession(site, instance);
+      if (!session) throw Object.assign(new Error('不支持退出该站点'), { status: 400 });
+      return session.logout();
+    },
+    async hasProfile(site, instance) {
+      const session = resolveSession(site, instance);
+      return session ? session.hasProfile() : false;
     },
     snapshot() { return Object.fromEntries(Array.from(sessions, ([key, session]) => [key, session.snapshot()])); },
     close() { for (const session of sessions.values()) session.close(); },

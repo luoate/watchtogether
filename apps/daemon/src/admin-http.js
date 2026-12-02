@@ -182,6 +182,27 @@ export async function startAdminServer({
       return sendJson(res, 200, readRecentLogs(dataDir, { lines }));
     }
 
+    if (req.method === 'GET' && pathName === '/api/sites/auth') {
+      if (!actions.getSiteAuth) return sendJson(res, 501, { error: '站点登录态接口不可用' });
+      return sendJson(res, 200, await actions.getSiteAuth());
+    }
+
+    if (req.method === 'POST' && pathName === '/api/sites/verify-all') {
+      await readJsonBody(req, 1024);
+      if (!actions.verifyAllSites) return sendJson(res, 501, { error: '批量核验接口不可用' });
+      return sendJson(res, 200, await actions.verifyAllSites());
+    }
+
+    const siteAuthAction = /^\/api\/sites\/([a-z]+)\/(login|verify|logout)$/.exec(pathName);
+    if (siteAuthAction && req.method === 'POST') {
+      const [, site, op] = siteAuthAction;
+      const body = await readJsonBody(req, 1024);
+      const map = { login: actions.siteLogin, verify: actions.siteVerify, logout: actions.siteLogout };
+      const fn = map[op];
+      if (!fn) return sendJson(res, 501, { error: '站点登录态操作不可用' });
+      return sendJson(res, 200, await fn(site, body));
+    }
+
     const siteWindow = /^\/api\/site-window\/([a-z]+)$/.exec(pathName);
     if (siteWindow && req.method === 'POST') {
       const { view, instance } = await readJsonBody(req, 1024);

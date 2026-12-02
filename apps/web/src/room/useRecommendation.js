@@ -421,7 +421,7 @@ export function useRecommendation(deps) {
     const seed = Math.floor(Math.random() * 0x7fffffff);
     const settings = roomSettings();
     const platform = depsRef.current.platformRef?.current;
-    const starter = !depsRef.current.roomId;
+    const starter = !depsRef.current.roomId && (platform === 'x' || platform === 'mixed');
     const sources = !topicsRef.current.length && settings.accountHomeSites?.includes(platform)
       ? [{ kind: 'account', platform, weight: 100 }]
       : planInitialSources({

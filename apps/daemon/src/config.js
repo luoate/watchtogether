@@ -4,15 +4,20 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { SITE_NAMES } from '@wt/shared';
 
 export const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+export const SITE_PROXY_MODES = Object.freeze(['inherit', 'proxy', 'direct']);
+const SITE_KEYS = Object.freeze(Object.keys(SITE_NAMES));
+const DEFAULT_SITE_PROXIES = Object.freeze(Object.fromEntries(SITE_KEYS.map((site) => [site, 'inherit'])));
 
 export const DEFAULT_CONFIG = Object.freeze({
   serverUrl: '',
   account: Object.freeze({ username: '', password: '' }),
   computerToken: '',
-  proxy: Object.freeze({ url: '', scope: 'x-only' }),
+  proxy: Object.freeze({ url: '', scope: 'x-only', sites: DEFAULT_SITE_PROXIES }),
   // How the daemon talks to the WatchTogether server itself (not to X).
   computer: Object.freeze({ pollMs: 4_000, retryMs: 10_000, apiTimeoutMs: 10_000 }),
   x: Object.freeze({
@@ -64,6 +69,7 @@ export const RESTART_CONFIG_PATHS = Object.freeze([
 export const EDITABLE_CONFIG_PATHS = Object.freeze({
   'proxy.url': 'string',
   'proxy.scope': Object.freeze(['x-only', 'all']),
+  ...Object.fromEntries(SITE_KEYS.map((site) => [`proxy.sites.${site}`, SITE_PROXY_MODES])),
   'x.mode': Object.freeze(['auto', 'direct', 'browser']),
   'x.browserPath': 'string',
   'x.userAgent': 'string',
@@ -159,6 +165,10 @@ export function normalizeConfig(value) {
     proxy: {
       url: String(merged.proxy?.url || '').trim(),
       scope: merged.proxy?.scope === 'all' ? 'all' : 'x-only',
+      sites: Object.fromEntries(SITE_KEYS.map((site) => {
+        const mode = merged.proxy?.sites?.[site];
+        return [site, SITE_PROXY_MODES.includes(mode) ? mode : 'inherit'];
+      })),
     },
     computer: {
       pollMs: bounded(merged.computer?.pollMs, 'computer.pollMs', DEFAULT_CONFIG.computer.pollMs),
@@ -246,7 +256,7 @@ export function redactConfigForAdmin(config) {
     serverUrl: value.serverUrl,
     account: { username: value.account.username, hasPassword: Boolean(value.account.password) },
     hasComputerToken: Boolean(value.computerToken),
-    proxy: { ...value.proxy },
+    proxy: { ...value.proxy, sites: { ...value.proxy.sites } },
     computer: { ...value.computer },
     x: { ...value.x },
     adminHttp: { ...value.adminHttp },
@@ -266,8 +276,22 @@ export function resetConfigToDefaults(current) {
     serverUrl: value.serverUrl,
     account: value.account,
     computerToken: value.computerToken,
-    proxy: { url: value.proxy.url, scope: DEFAULT_CONFIG.proxy.scope },
+    proxy: { url: value.proxy.url, scope: DEFAULT_CONFIG.proxy.scope, sites: { ...DEFAULT_SITE_PROXIES } },
   });
+}
+
+/**
+ * Effective proxy URL for a given media site ('x', 'youtube', 'bilibili', ...).
+ * Returns '' when the site should connect directly.
+ */
+export function effectiveSiteProxy(config, site) {
+  const url = String(config?.proxy?.url || '').trim();
+  if (!url) return '';
+  const mode = config?.proxy?.sites?.[site] || 'inherit';
+  if (mode === 'direct') return '';
+  if (mode === 'proxy') return url;
+  if (config?.proxy?.scope === 'all') return url;
+  return ['x', 'youtube'].includes(site) ? url : '';
 }
 
 export function loadConfig(dataDir, env = process.env) {
