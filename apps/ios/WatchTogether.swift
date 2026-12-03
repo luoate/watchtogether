@@ -800,7 +800,7 @@ struct TheaterView: View {
     }
 }
 
-private struct SystemPlayer: UIViewControllerRepresentable {
+struct SystemPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()

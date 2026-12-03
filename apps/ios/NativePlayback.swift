@@ -44,7 +44,7 @@ final class NativePlayback: ObservableObject {
         preload = nil
     }
 
-    func load(_ url: URL?, autoplay: Bool = false) {
+    func load(_ url: URL?, autoplay: Bool = false, assetOptions: [String: Any] = [:]) {
         generation += 1
         let loadingGeneration = generation
         statusObserver = nil
@@ -66,7 +66,7 @@ final class NativePlayback: ObservableObject {
             return
         }
         let item: AVPlayerItem
-        if let preload, preload.url == url, preload.player.status != .failed,
+        if assetOptions.isEmpty, let preload, preload.url == url, preload.player.status != .failed,
            let prepared = preload.player.currentItem, prepared.status != .failed {
             // The buffered data stays with the player that prepared it.
             self.preload = nil
@@ -77,7 +77,7 @@ final class NativePlayback: ObservableObject {
             item = prepared
         } else {
             discardPreload()
-            item = AVPlayerItem(url: url)
+            item = AVPlayerItem(asset: AVURLAsset(url: url, options: assetOptions))
             player.replaceCurrentItem(with: item)
         }
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in

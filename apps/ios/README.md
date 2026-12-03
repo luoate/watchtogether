@@ -41,3 +41,24 @@ npm run dev:sites
 首页和剧场都有「关注列表」和「收藏列表」。在「搜索与关键词」里添加常用关键词，点关键词即可搜索，向左滑可删除。关键词、收藏和关注通过账号加密同步。搜索结果、收藏和观看历史都显示视频封面。点击收藏或观看历史中的视频，直接在单人剧场播放。上下滑按进入时的列表顺序切换，返回时回到原列表。列表播放使用独立队列，自动补片只在首页的推荐剧场运行。没有可用封面的条目显示占位图。观看历史详情保存在本机，已看条目标识同步给账号供推荐过滤。同步失败会保留本机改动，可下拉或点同步按钮重试。
 
 [设计与分阶段验收](../../docs/ios-port-design.md)
+
+## HLS 直连验证
+
+首页底部打开「HLS 直连验证」。在首轮关闭自定义头，在第二轮打开并填入测试源要求的值。每次点「开始新一轮」都会创建新的播放条目。观察播放秒数，拖动进度条，并在「播放诊断」查看错误。该入口直接连媒体服务器，表单值留在本次页面会话。
+
+测试服务器可以直接使用 `scripts/hls-header-fixture.mjs`。以下命令在临时目录生成测试样片，需要本机有 ffmpeg。
+
+```zsh
+WT_HLS_DIR=$(mktemp -d)
+ffmpeg -stream_loop 2 -i apps/ios/DemoMedia/ocean.mp4 -t 36 \
+  -vf fps=24 -c:v libx264 -g 48 -sc_threshold 0 -c:a aac -f hls -hls_time 2 \
+  -hls_playlist_type vod -hls_segment_filename "$WT_HLS_DIR/segment%02d.ts" "$WT_HLS_DIR/video.m3u8"
+printf '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nvideo.m3u8\n' > "$WT_HLS_DIR/master.m3u8"
+node scripts/hls-header-fixture.mjs "$WT_HLS_DIR"
+```
+
+模拟器先播放 `http://127.0.0.1:18791/off/master.m3u8`，关闭自定义头，应返回 403。然后播放 `http://127.0.0.1:18791/on/master.m3u8`，开启自定义头，填写 Referer 为 `https://player.example.test/` 和 Origin 为 `https://player.example.test`。服务端应记录主列表、子列表、媒体分片通过校验。拖到尚未加载的位置，再检查后续分片。
+
+真机使用具有受信 TLS 证书的 HTTPS 地址。测试服务器接受可选的证书和私钥路径 `node scripts/hls-header-fixture.mjs "$WT_HLS_DIR" certificate.pem key.pem`。需要从其他设备访问时，可以显式设置 `WT_HLS_TEST_BIND` 为测试服务器的可访问地址。真机播放页只接受 HTTPS。
+
+Referer 和 Origin 的实验路径使用 Apple 未支持的 AVURLAsset 选项。服务器的日志可以确认头是否送达。真实 CDN 的兼容性需要用 iOS 16.3.1 和获授权的流单独测试。

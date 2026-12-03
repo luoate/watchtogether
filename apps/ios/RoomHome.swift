@@ -173,6 +173,7 @@ struct RoomHome: View {
     @State private var offline = false
     @State private var librarySection: LibrarySection?
     @State private var startWithSearch = false
+    @State private var showingHLSTest = false
 
     var body: some View {
         Group {
@@ -231,11 +232,13 @@ struct RoomHome: View {
                 if !model.error.isEmpty { Text(model.error).foregroundStyle(.orange) }
                 if model.busy { ProgressView() }
                 Button("打开离线剧场") { offline = true }
+                Button("HLS 直连验证", systemImage: "waveform.path") { showingHLSTest = true }
             }
             .navigationTitle("WatchTogether")
             .sheet(item: $librarySection) { section in
                 if let library = model.library { LibrarySheet(library: library, section: section) }
             }
+            .sheet(isPresented: $showingHLSTest) { DirectHLSTestView() }
             .refreshable { if model.user != nil { await model.refresh() } }
             .toolbar {
                 if model.user != nil {
