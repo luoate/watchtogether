@@ -56,6 +56,7 @@ export function createComputerController({
   apiTimeoutMs = 10_000,
   timers = {},
   refreshToken = null,
+  resolveDirectHLS = null,
 } = {}) {
   if (!storage?.local || !storage?.session) throw new Error('createComputerController requires a storage adapter with local and session');
   const setTimeoutImpl = timers.setTimeout || ((fn, ms) => setTimeout(fn, ms));
@@ -405,7 +406,15 @@ export function createComputerController({
       const resolver = new RoomAgent({ userId: job.userId }, {
         ...roomAgentOptions, starterQueue, computerPrivateKey: privateKey, deliverSoloReply: value => replies.push(value),
       });
-      if (event?.type === 'solo:settings') await resolver.sendSettings();
+      if (event?.type === 'solo:hls') {
+        const requestId = String(event.requestId || '').slice(0, 80);
+        try {
+          if (!resolveDirectHLS) throw new Error('当前电脑端版本未启用 HLS 直连。');
+          replies.push({ type: 'solo:hls:item', requestId, ...await resolveDirectHLS(event.query) });
+        } catch (error) {
+          replies.push({ type: 'agent:error', requestId, message: String(error.message).slice(0, 200) });
+        }
+      } else if (event?.type === 'solo:settings') await resolver.sendSettings();
       else await resolver.handleRequest(event, job.request);
       if (!replies.length) replies.push({ type: 'agent:error', requestId: event?.requestId, message: '电脑端未返回结果，请重试' });
       payload = { reply: await cipher.seal('computer', 1, { replies }) };

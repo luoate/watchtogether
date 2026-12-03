@@ -140,6 +140,7 @@ struct DiscoverySheet: View {
     @State private var keyword = ""
     @State private var keywordMessage = ""
     @State private var requestedLink: String?
+    @State private var requestedHLSPage: URL?
     @Binding var source: VideoSource
     @State private var feedback = ""
 
@@ -213,9 +214,14 @@ struct DiscoverySheet: View {
             }
             .onChange(of: source) { _ in feedback = "" }
             .onChange(of: room.discoveryBusy) { busy in
-                if !busy, let requestedLink {
-                    if room.isLocalSolo, room.state.current?.id == requestedLink { dismiss() }
+                if !busy {
+                    if room.isLocalSolo {
+                        let current = room.state.current
+                        if let requestedLink, current?.id == requestedLink { dismiss() }
+                        if let requestedHLSPage, current?.isDirectHLS == true, current?.original == requestedHLSPage { dismiss() }
+                    }
                     self.requestedLink = nil
+                    requestedHLSPage = nil
                 }
             }
             .navigationTitle("搜索与关键词")
@@ -236,6 +242,8 @@ struct DiscoverySheet: View {
         let input = query
         let selectedSource = source
         requestedLink = recommend ? nil : RoomMedia.resolverID(input.trimmingCharacters(in: .whitespacesAndNewlines))
+        requestedHLSPage = recommend || requestedLink != nil ? nil
+            : DirectHLSPlayback.httpsURL(input.trimmingCharacters(in: .whitespacesAndNewlines))
         Task {
             await room.discover(input, source: selectedSource, userID: userID, watched: library.seen,
                                 recommend: recommend, topics: library.topics)

@@ -81,6 +81,7 @@ export async function startRoomService({
   bilibiliHome = null,
   accountHomes = bilibiliHome ? { bilibili: bilibiliHome } : {},
   metadataProviders = null,
+  resolveDirectHLS = null,
   logger = null,
   fetchImpl = globalThis.fetch,
   onTokenRefreshed = null,
@@ -127,6 +128,7 @@ export async function startRoomService({
     apiTimeoutMs,
     timers,
     refreshToken,
+    resolveDirectHLS,
   });
   const keyId = await controller.startComputer({
     serverUrl: config.serverUrl,

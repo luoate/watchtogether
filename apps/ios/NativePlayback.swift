@@ -1,6 +1,20 @@
 import AVFoundation
 import SwiftUI
 
+extension DirectHLSPlayback {
+    var assetOptions: [String: Any] {
+        var options: [String: Any] = [:]
+        let fields = ["Referer": referer, "Origin": origin].compactMapValues { value in
+            value.flatMap { DirectHLSPlayback.httpsURL($0) == nil ? nil : $0 }
+        }
+        if !fields.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = fields }
+        if let userAgent, userAgent.utf8.count <= 512, userAgent.rangeOfCharacter(from: .controlCharacters) == nil {
+            options[AVURLAssetHTTPUserAgentKey] = userAgent
+        }
+        return options
+    }
+}
+
 @MainActor
 final class NativePlayback: ObservableObject {
     enum Status: Equatable {

@@ -470,3 +470,43 @@ let asset = AVURLAsset(url: streamURL, options: [
 3. 是否需要下载/离线模式（C）在第一个版本就提供？建议放到 M7。
 4. `curl-cffi` sidecar 是否接受随 daemon 分发 Python 运行时，还是要求用户自备 Python？（当前机器已具备，但分发要考虑）
 5. profile 的 `headers` 是否需要支持模板变量（如 `{{referer}}`），还是保持纯字符串？（建议第一版纯字符串）
+
+## 仅启用 A 方案
+
+### 电脑端配置
+
+这一版借用已有的加密单人解析通道。daemon 只请求播放页并返回清单地址与必要的请求头，视频由 iOS 原生 AVPlayer 向媒体服务器请求。
+
+将下面的 JSON 保存为 daemon 数据目录下的 `streaming.json`。该目录与现有 `config.json` 相同，支持 `--data-dir` 和 `WT_DATA_DIR`。文件应当只保存在电脑端。替换示例域名和页面后保存，新请求会读取修改后的配置。
+
+```json
+{
+  "enabled": true,
+  "profiles": [
+    {
+      "name": "我的视频站",
+      "pageHosts": ["player.example.test"],
+      "mediaHosts": ["media.example.test"],
+      "headers": {
+        "referer": "page"
+      },
+      "entries": []
+    }
+  ]
+}
+```
+
+- `pageHosts` 列出允许访问的播放页完整域名，`mediaHosts` 列出允许返回给播放器的 HLS 清单域名。子域单独列出。
+- `headers.referer` 设为 `page` 时使用解析后的播放页地址（包含路径），也可以设置同一白名单里的固定 HTTPS 地址。仅在站点有要求时添加 `headers.origin` 或 `headers.userAgent`。
+- daemon 会从普通 HTTPS 播放页静态提取 HLS 地址，支持纯文本方式解析 Packer 脚本。站点要求浏览器验证时会返回提示。对已获授权且已知清单地址的条目，可在 `entries` 写入 `pageUrl`、`playlistUrl` 和可选的 `title`。地址过期时更新映射。
+- iOS 会话内复用解析结果。同步到个人资料库的是播放页地址和标题。重新打开收藏或历史会向 daemon 重新解析。
+
+升级后使用原来的账号和数据目录启动 daemon。若从源码安装，执行 `npm run daemon:build -- --system-node` 可生成使用系统 Node 的发行目录。在同一 WatchTogether 站点登录 App，从「搜索与关键词」粘贴已配置的播放页地址。
+
+### 电脑端网页列表方案
+
+现有 X 的电脑端承担找片和推荐，App 按批次收结果。配置站点可以沿用这种分工。每站配置一个列表入口和采集方式，daemon 缓存列表、按稳定条目标识去重并维护分页。手机在进入该站点或待播不足时通过现有加密通道请求一批条目，返回标题、播放页和可选封面。选中某条时才调用 HLS 解析，避免列表里积累过期地址。
+
+优先采用站点提供的 API 或订阅。对于用户在电脑端已经能正常打开的列表页，可以用 daemon 管理的独立 Chrome 配置复用当前网页，并通过 CDP 的 DOM 查询读取可见视频卡片。按配置读取标题和链接，分页只使用页面提供的下一页或加载更多操作。翻页或页面结构变更后，用站点提供的已知样本确认顺序和去重。首次验证宜选能稳定看到两页的列表。 [Chrome DevTools Protocol DOM](https://chromedevtools.github.io/devtools-protocol/tot/DOM/)
+
+电脑端继续运行一个 daemon 即可，使用浏览器适配时另启动一个专用 Chrome 实例。浏览器调试端口保留在回环地址，列表批次走已有 Worker 转发通道。站点的列表页结构和翻页方式还需在电脑端实测。

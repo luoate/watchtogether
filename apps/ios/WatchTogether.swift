@@ -16,10 +16,13 @@ private struct Clip: Identifiable {
     let title: String
     let fillsFrame: Bool
     var media: RoomMedia? = nil
+    var direct: DirectHLSPlayback? = nil
 
     var format: String { media == nil ? (fillsFrame ? "竖屏" : "横屏") : (media?.platform ?? "").capitalized }
-    var url: URL? { media == nil ? mediaURL("mp4") : media?.url }
-    var playbackKey: String { id + "|" + (url?.absoluteString ?? "") }
+    var url: URL? { direct?.playlist ?? (media == nil ? mediaURL("mp4") : media?.url) }
+    var playbackKey: String {
+        id + "|" + (url?.absoluteString ?? "") + "|" + (direct.map { String($0.hashValue) } ?? "")
+    }
     var thumbnail: UIImage? {
         guard media == nil else { return nil }
         return mediaURL("jpg").flatMap { UIImage(contentsOfFile: $0.path) }
@@ -95,13 +98,16 @@ struct TheaterView: View {
         guard clipIndices.contains(index) else { return nil }
         guard let room else { return Clip.samples[index] }
         let item = room.state.items[index]
-        return Clip(id: item.id, title: item.title, fillsFrame: (item.aspect ?? 1.7) < 1, media: item)
+        return Clip(id: item.id, title: item.title, fillsFrame: (item.aspect ?? 1.7) < 1, media: item,
+                    direct: room.isLocalSolo ? room.directStreams[item.id] : nil)
     }
 
     private var preloadURL: URL? {
         guard scenePhase == .active, !collectionPresented, clip?.playbackKey == loadedClip,
               playback.status == .ready || clip?.url == nil else { return nil }
-        let url = nextClip?.url ?? previousClip?.url
+        let next = nextClip.flatMap { $0.direct == nil ? $0.url : nil }
+        let previous = previousClip.flatMap { $0.direct == nil ? $0.url : nil }
+        let url = next ?? previous
         return url == clip?.url ? nil : url
     }
     private var feedConfiguration: SoloFeedConfiguration {
@@ -226,9 +232,9 @@ struct TheaterView: View {
             guard !Task.isCancelled else { return }
             playback.prepare(preloadURL)
         }
-        .task(id: scenePhase == .active && room?.connected == true && isCollection ? clip?.id : nil) {
-            if scenePhase == .active, let room, room.connected, let item = clip?.media, isCollection {
-                await room.resolveCollectionVideo(item)
+        .task(id: scenePhase == .active && room?.connected == true ? clip?.id : nil) {
+            if scenePhase == .active, let room, room.connected, let item = clip?.media, isCollection || item.isDirectHLS {
+                await room.resolvePlaybackIfNeeded(item)
             }
         }
         .task(id: feedConfiguration) { [feedConfiguration] in
@@ -278,7 +284,7 @@ struct TheaterView: View {
         let selected = next ?? clip
         scrubPosition = nil
         appliedLocalIntent = nil
-        playback.load(selected?.url, autoplay: autoplay)
+        playback.load(selected?.url, autoplay: autoplay, assetOptions: selected?.direct?.assetOptions ?? [:])
         loadedClip = selected?.playbackKey
         if let room { applyRoomPlayback(room) }
     }
@@ -430,7 +436,7 @@ struct TheaterView: View {
     }
 
     @ViewBuilder private var playbackOverlay: some View {
-        if let clip, room?.collectionResolvingID == clip.id {
+        if let clip, room?.resolvingMediaID == clip.id {
             ProgressView("正在解析视频…")
         } else if let clip, let original = clip.original, clip.url == nil {
             Link(destination: original) {
@@ -466,7 +472,16 @@ struct TheaterView: View {
             case .failed:
                 VStack(spacing: 12) {
                     Text("无法播放视频")
-                    Button("重试") { loadClip() }
+                    Button("重试") {
+                        if let room, let item = clip?.media, item.isDirectHLS {
+                            Task {
+                                await room.resolvePlaybackIfNeeded(item, refresh: true)
+                                if self.clip?.id == item.id, playback.status == .failed { loadClip() }
+                            }
+                        } else {
+                            loadClip()
+                        }
+                    }
                         .buttonStyle(.borderedProminent)
                     if let original = clip?.original { Link("打开原站", destination: original) }
                 }
@@ -751,7 +766,9 @@ struct TheaterView: View {
     private func enqueue(_ room: RoomConnection) {
         let link = queueLink
         guard let item = RoomMedia.fromLink(link) else {
-            guard let id = RoomMedia.resolverID(link) else {
+            let id = RoomMedia.resolverID(link)
+            let page = room.isLocalSolo ? DirectHLSPlayback.httpsURL(link.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+            guard id != nil || page != nil else {
                 queueError = "暂时无法识别这个链接，请使用支持站点的完整播放页地址。"
                 return
             }
@@ -762,6 +779,7 @@ struct TheaterView: View {
             queueError = ""
             Task {
                 await room.discover(link, source: videoSource, userID: userID, watched: library?.seen ?? [])
+                if let page, room.state.current?.original == page { panel = nil }
             }
             return
         }

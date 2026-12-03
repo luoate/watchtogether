@@ -28,6 +28,7 @@ import { runLoginHelper } from '../src/x-login.js';
 import { findBrowserPath } from '../src/cdp-client.js';
 import { createSiteSessions } from '../src/site-session.js';
 import { createSiteAuth } from '../src/site-auth.js';
+import { createDirectHLSResolver } from '../src/direct-hls.js';
 import { createAdminActions, createAdminState } from '../src/admin-actions.js';
 import { createComputerController } from '../../../packages/agent-core/src/index.js';
 import {
@@ -730,6 +731,7 @@ async function commandStart(flags, runtime) {
     xProvider: hybrid,
     accountHomes: siteSessions.accountHomes,
     metadataProviders: siteSessions.metadataProviders,
+    resolveDirectHLS: createDirectHLSResolver(path.join(runtime.dataDir, 'streaming.json')),
     logger: runtime.logger,
     fetchImpl: daemonFetch,
     // A token refreshed after a server-side revocation survives a restart.

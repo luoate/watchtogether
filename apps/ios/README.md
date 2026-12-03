@@ -62,3 +62,7 @@ node scripts/hls-header-fixture.mjs "$WT_HLS_DIR"
 真机使用具有受信 TLS 证书的 HTTPS 地址。测试服务器接受可选的证书和私钥路径 `node scripts/hls-header-fixture.mjs "$WT_HLS_DIR" certificate.pem key.pem`。需要从其他设备访问时，可以显式设置 `WT_HLS_TEST_BIND` 为测试服务器的可访问地址。真机播放页只接受 HTTPS。
 
 Referer 和 Origin 的实验路径使用 Apple 未支持的 AVURLAsset 选项。服务器的日志可以确认头是否送达。真实 CDN 的兼容性需要用 iOS 16.3.1 和获授权的流单独测试。
+
+### 在单人剧场播放 daemon 配置的 HLS
+
+将新版 daemon 放到电脑端，参考[配置和部署步骤](../../docs/ios-stream-relay-design.md#仅启用-a-方案)。在 App 的「搜索与关键词」粘贴一个已配置的 HTTPS 播放页链接，点「搜索或解析链接」。等待电脑端解析后，App 会在单人剧场播放。收藏和历史保留播放页地址，下次选中时重新解析。

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createCipher, generateRoomKey, wrapRoomKey } from '@wt/shared';
 import { createComputerController } from '../packages/agent-core/src/computer.js';
 import { sealInviteQueue } from '../apps/web/src/room/invite-queue.js';
@@ -7,12 +10,30 @@ import { createMemoryStorage } from '../packages/agent-core/src/storage.js';
 import { localD1 } from './local-d1.js';
 import { serveWorker } from './dev-sites.js';
 import worker from '../worker/index.js';
+import { createDirectHLSResolver } from '../apps/daemon/src/direct-hls.js';
 
+const fixture = await mkdtemp(join(tmpdir(), 'wt-solo-hls-'));
+const settingsPath = join(fixture, 'streaming.json');
+const profile = {
+  name: '测试站点',
+  pageHosts: ['player.example.test'],
+  mediaHosts: ['media.example.test'],
+  headers: { referer: 'page' },
+  entries: [{ pageUrl: 'https://player.example.test/known', playlistUrl: 'https://media.example.test/known.m3u8' }],
+};
+await writeFile(settingsPath, JSON.stringify({ enabled: true, profiles: [profile] }));
+let pageRequests = 0;
+const resolveDirectHLS = createDirectHLSResolver(settingsPath, {
+  loadPage: async page => {
+    pageRequests++;
+    return { page, html: '<title>Fixture</title>https://other.example.test/disallowed.m3u8 https://media.example.test/stream.m3u8?key=fixture' };
+  },
+});
 const db = localD1();
 const server = serveWorker(worker, db, 0);
 await new Promise(resolve => server.once('listening', resolve));
 const base = 'http://127.0.0.1:' + server.address().port;
-const controller = createComputerController({ storage: createMemoryStorage(), pollMs: 2000 });
+const controller = createComputerController({ storage: createMemoryStorage(), pollMs: 2000, resolveDirectHLS });
 const countRooms = () => db.sqlite.prepare('SELECT COUNT(*) AS n FROM rooms').get().n;
 async function api(path, token, method = 'GET', body) {
   const response = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json',
@@ -39,7 +60,16 @@ try {
   await controller.startComputer({ serverUrl: base, computerToken: admin.token });
   const pc = await waitFor(async () => { const v = await api('/api/computer/key', host); return v.soloAvailable && v; });
   const secret = generateRoomKey();
-  for (const event of [{ type: 'solo:settings' }, { type: 'agent:fetch', requestId: 'sample', itemId: 'bilibili:BV1xx411c7mD' }]) {
+  const known = await resolveDirectHLS('https://player.example.test/known');
+  assert.equal(known.direct.url, 'https://media.example.test/known.m3u8');
+  await assert.rejects(resolveDirectHLS('https://player.example.test.invalid.test/known'), /未匹配/);
+  await assert.rejects(resolveDirectHLS('https://127.0.0.1/private'), /有效的 HTTPS/);
+  assert.equal(pageRequests, 0);
+  for (const [event, expected] of [
+    [{ type: 'solo:settings' }, 'agent:settings'],
+    [{ type: 'agent:fetch', requestId: 'sample', itemId: 'bilibili:BV1xx411c7mD' }, 'item'],
+    [{ type: 'solo:hls', requestId: 'stream', query: 'https://player.example.test/video' }, 'solo:hls:item'],
+  ]) {
     const id = crypto.randomUUID();
     const scope = 'solo-job-' + id;
     const endpoint = '/api/solo/requests/' + id;
@@ -50,7 +80,14 @@ try {
     assert.equal((await api(endpoint, guest, 'PUT', { failed: true })).status, 403);
     const reply = await waitFor(async () => (await api(endpoint, host)).reply);
     const { replies } = await cipher.open(reply);
-    assert.equal(replies[0].type, event.type === 'solo:settings' ? 'agent:settings' : 'item');
+    assert.equal(replies[0].type, expected);
+    if (expected === 'solo:hls:item') {
+      const { item, direct } = replies[0];
+      assert.match(item.id, /^hls:[a-f0-9]{64}$/);
+      assert.equal(item.pageUrl, event.query);
+      assert.deepEqual(direct, { url: 'https://media.example.test/stream.m3u8?key=fixture', referer: event.query });
+      assert.equal(pageRequests, 1);
+    }
   }
   assert.equal(countRooms(), 0);
   const invite = '/api/invitations/' + crypto.randomUUID();
@@ -85,10 +122,11 @@ try {
   assert.equal((await api('/api/rooms/' + roomId, host, 'DELETE')).status, 200);
   assert.equal((await api(invite + '/accept', friend, 'POST', {})).status, 410);
   assert.equal(countRooms(), 0);
-  console.log('Solo resolver, deferred invitations, concurrent acceptance and encrypted handoff passed');
+  console.log('Solo resolver, direct HLS profiles, deferred invitations and encrypted handoff passed');
 } finally {
   await controller.shutdown();
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
   db.sqlite.close();
+  await rm(fixture, { recursive: true, force: true });
 }

@@ -51,6 +51,26 @@ struct IntentVersion: Codable, Comparable {
     var generation: String { "\(counter):\(actor)" }
 }
 
+struct DirectHLSPlayback: Codable, Hashable {
+    let url: String
+    var referer: String?
+    var origin: String?
+    var userAgent: String?
+
+    var playlist: URL? {
+        guard let value = Self.httpsURL(url), value.pathExtension.lowercased() == "m3u8" else { return nil }
+        return value
+    }
+
+    static func httpsURL(_ value: String) -> URL? {
+        guard value.utf8.count <= 4_096, value.rangeOfCharacter(from: .controlCharacters) == nil,
+              let components = URLComponents(string: value), components.scheme == "https",
+              let host = components.host, !host.isEmpty, components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443, components.fragment == nil else { return nil }
+        return components.url
+    }
+}
+
 struct RoomMedia: Codable, Identifiable, Equatable {
     struct Variant: Codable, Equatable {
         let url: String
@@ -68,6 +88,8 @@ struct RoomMedia: Codable, Identifiable, Equatable {
     var durationMs: Double?
     var variants: [Variant]?
     var aspect: Double?
+    var pageUrl: String?
+    var isDirectHLS: Bool { id.hasPrefix("hls:") }
 
     var title: String {
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -113,6 +135,9 @@ struct RoomMedia: Codable, Identifiable, Equatable {
         guard parts.count == 2 else { return nil }
         let value = parts[1]
         switch parts[0] {
+        case "hls":
+            guard let pageUrl else { return nil }
+            return DirectHLSPlayback.httpsURL(pageUrl)
         case "yt":
             guard value.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil else { return nil }
             return URL(string: "https://www.youtube.com/watch?v=" + value)
@@ -220,7 +245,7 @@ struct RoomMedia: Codable, Identifiable, Equatable {
 
 extension RoomMedia {
     enum CodingKeys: String, CodingKey {
-        case id, platform, rawId, text, handle, channelId, poster, durationMs, variants, aspect
+        case id, platform, rawId, text, handle, channelId, poster, durationMs, variants, aspect, pageUrl
     }
 
     init(from decoder: Decoder) throws {
@@ -234,6 +259,7 @@ extension RoomMedia {
         poster = try? values.decode(String.self, forKey: .poster)
         durationMs = try? values.decode(Double.self, forKey: .durationMs)
         variants = try? values.decode([Variant].self, forKey: .variants)
+        pageUrl = try? values.decode(String.self, forKey: .pageUrl)
         aspect = try? values.decode(Double.self, forKey: .aspect)
         if aspect == nil, let pair = try? values.decode([Double].self, forKey: .aspect),
            pair.count == 2, pair[0] > 0, pair[1] > 0 {
@@ -260,6 +286,7 @@ struct RoomEvent: Codable {
     var type: String
     var items: [RoomMedia]?
     var item: RoomMedia?
+    var direct: DirectHLSPlayback?
     var mode: String?
     var action: String?
     var text: String?
@@ -299,7 +326,7 @@ struct RoomEvent: Codable {
     var signalProtocol: Int?
 
     enum CodingKeys: String, CodingKey {
-        case type, items, item, mode, action, text, fromItemId, toItemId, selectItemId, afterItemId
+        case type, items, item, direct, mode, action, text, fromItemId, toItemId, selectItemId, afterItemId
         case itemId, index, moveToFront, autoPlay, paused, positionMs, anchorServerMs, rate, updatedBy, seek
         case version, generation, requestId, targetClient, targetSession, state
         case query, platform, batchId, origin, starter, limit, userId, expiresAt, sources, excludeIds, interestTopics, message, failures

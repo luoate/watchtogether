@@ -221,8 +221,9 @@ final class RoomConnection: ObservableObject {
     @Published private(set) var discoveryItems: [RoomMedia] = []
     @Published private(set) var soloFeedLoading = false
     @Published private(set) var soloFeedMessage = ""
-    @Published private(set) var collectionResolvingID: String?
-    private var collectionRequest: UUID?
+    @Published private(set) var resolvingMediaID: String?
+    @Published private(set) var directStreams: [String: DirectHLSPlayback] = [:]
+    private var mediaResolveRequest: UUID?
     private var soloFeedID: String?
     private var soloStarterConsumed = false
     private var soloInitialLoaded = false
@@ -297,8 +298,8 @@ final class RoomConnection: ObservableObject {
         if isLocalSolo {
             soloFeedID = nil
             soloFeedLoading = false
-            collectionRequest = nil
-            collectionResolvingID = nil
+            mediaResolveRequest = nil
+            resolvingMediaID = nil
             if let playback = state.playback, !playback.paused {
                 applyLocal(RoomEvent(type: "playback", itemId: playback.itemId, paused: true,
                                      positionMs: (position ?? playback.position(at: serverTime)) * 1_000,
@@ -318,26 +319,35 @@ final class RoomConnection: ObservableObject {
         }
     }
 
-    func resolveCollectionVideo(_ item: RoomMedia) async {
-        guard soloCollection != nil, connected, item.url == nil, item.original?.host == "x.com",
-              state.current?.id == item.id, !Task.isCancelled else { return }
+    func resolvePlaybackIfNeeded(_ item: RoomMedia, refresh: Bool = false) async {
+        let page = item.isDirectHLS ? item.original : nil
+        let legacyX = soloCollection != nil && item.url == nil && item.original?.host == "x.com"
+        guard isLocalSolo, connected, state.current?.id == item.id, !Task.isCancelled,
+              (page != nil && (refresh || directStreams[item.id] == nil)) || legacyX else { return }
         let request = UUID()
-        collectionRequest = request
-        collectionResolvingID = item.id
+        mediaResolveRequest = request
+        resolvingMediaID = item.id
         defer {
-            if collectionRequest == request {
-                collectionRequest = nil
-                collectionResolvingID = nil
+            if mediaResolveRequest == request {
+                mediaResolveRequest = nil
+                resolvingMediaID = nil
             }
         }
 
         let id = "ios-collection-" + request.uuidString.lowercased()
-        let event = RoomEvent(type: "agent:fetch", mode: "append", itemId: item.id, requestId: id)
+        let event = page.map { RoomEvent(type: "solo:hls", requestId: id, query: $0.absoluteString) }
+            ?? RoomEvent(type: "agent:fetch", mode: "append", itemId: item.id, requestId: id)
         guard let replies = try? await SoloResolver(api: api, token: accountToken).resolve(event, isCurrent: {
-            self.collectionRequest == request && self.state.current?.id == item.id && !Task.isCancelled
-        }), collectionRequest == request, !Task.isCancelled,
-              let media = replies.first(where: { $0.type == "item" && $0.requestId == id })?.item,
-              media.url != nil else { return }
+            self.mediaResolveRequest == request && self.state.current?.id == item.id && !Task.isCancelled
+        }), mediaResolveRequest == request, !Task.isCancelled,
+              let reply = replies.first(where: { $0.requestId == id }),
+              let media = reply.item, media.id == item.id else { return }
+        if page != nil {
+            guard let stream = reply.direct, stream.playlist != nil else { return }
+            directStreams[item.id] = stream
+        } else if media.url == nil {
+            return
+        }
         state.updateCurrentMedia(media)
     }
 
@@ -423,6 +433,8 @@ final class RoomConnection: ObservableObject {
                               sources: source.recommendationSources.map { RecommendationSource(kind: "explore", platform: $0, weight: 1) })
         } else if let itemID = RoomMedia.resolverID(input) {
             event = RoomEvent(type: "agent:fetch", mode: "append", itemId: itemID, requestId: id)
+        } else if isLocalSolo, let page = DirectHLSPlayback.httpsURL(input) {
+            event = RoomEvent(type: "solo:hls", requestId: id, query: page.absoluteString)
         } else if input.hasPrefix("http://") || input.hasPrefix("https://") {
             discoverySource = source
             discoveryItems = []
@@ -446,13 +458,17 @@ final class RoomConnection: ObservableObject {
                 guard discoveryID == id else { return }
                 agentConnected = true
                 let results = replies.filter {
-                    $0.requestId == id && ["item", "search:items", "recommend:items", "agent:error"].contains($0.type)
+                    $0.requestId == id && ["item", "solo:hls:item", "search:items", "recommend:items", "agent:error"].contains($0.type)
                 }
                 guard !results.isEmpty else {
                     finishDiscovery("电脑端没有返回与本次请求匹配的结果。")
                     return
                 }
                 for reply in results {
+                    if reply.type == "solo:hls:item" {
+                        await openDirectHLS(reply)
+                        continue
+                    }
                     if reply.type == "item" { applyLocal(reply) }
                     receiveDiscovery(reply)
                 }
@@ -475,6 +491,28 @@ final class RoomConnection: ObservableObject {
                 finishDiscovery(error.localizedDescription)
             }
         }
+    }
+
+    private func openDirectHLS(_ event: RoomEvent) async {
+        guard let item = event.item, item.isDirectHLS, item.original != nil,
+              let stream = event.direct, stream.playlist != nil else {
+            finishDiscovery("电脑端没有返回可播放的 HLS 地址。")
+            return
+        }
+        directStreams[item.id] = stream
+        if !state.items.contains(where: { $0.id == item.id }) {
+            let count = await enqueue([item], reclaimPlayed: true, autoplay: true)
+            guard discoveryID == event.requestId else { return }
+            guard count > 0 else {
+                directStreams[item.id] = nil
+                finishDiscovery("队列已满，暂时无法添加视频。")
+                return
+            }
+        }
+        if state.current?.id != item.id {
+            applyLocal(RoomEvent(type: "queue:jump", toItemId: item.id, paused: false))
+        }
+        finishDiscovery("HLS 视频已就绪。")
     }
 
     func fillSoloQueue(source: VideoSource, userID: String, watched: [String], topics: [String],
@@ -616,6 +654,8 @@ final class RoomConnection: ObservableObject {
             var trimmed = state
             trimmed.discardOldestPlayed(overflow)
             state = trimmed
+            let retainedIDs = Set(trimmed.items.map(\.id) + items.map(\.id))
+            directStreams = directStreams.filter { retainedIDs.contains($0.key) }
         }
         guard await send(RoomEvent(type: "queue:add", items: items, autoPlay: autoplay ? true : nil)) else { return 0 }
         return items.count
