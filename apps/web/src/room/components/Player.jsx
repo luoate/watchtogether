@@ -93,7 +93,11 @@ function Player({
   const media = localPlaybackEnabled ? (
     nativeEmbed ? (
       <div className="site-picture">
+        {/* WebKit inherits the page's no-referrer meta into this frame, which
+            makes Bilibili's mobile player refuse third-party embeds. Origin is
+            enough for its whitelist and keeps the room path hidden. */}
         <iframe key={currentItem.id} src={nativeEmbed.embed} title={nativeEmbed.label + ' 播放器'}
+          referrerPolicy={currentItem?.platform === 'bilibili' ? 'origin' : undefined}
           allow="autoplay; fullscreen; picture-in-picture" allowFullScreen />
       </div>
     ) : isEmbedded ? (
