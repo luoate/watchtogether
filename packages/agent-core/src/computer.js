@@ -56,7 +56,7 @@ export function createComputerController({
   apiTimeoutMs = 10_000,
   timers = {},
   refreshToken = null,
-  resolveDirectHLS = null,
+  directHLS = null,
 } = {}) {
   if (!storage?.local || !storage?.session) throw new Error('createComputerController requires a storage adapter with local and session');
   const setTimeoutImpl = timers.setTimeout || ((fn, ms) => setTimeout(fn, ms));
@@ -406,11 +406,18 @@ export function createComputerController({
       const resolver = new RoomAgent({ userId: job.userId }, {
         ...roomAgentOptions, starterQueue, computerPrivateKey: privateKey, deliverSoloReply: value => replies.push(value),
       });
-      if (event?.type === 'solo:hls') {
+      if (['solo:hls', 'solo:hls:catalogs', 'solo:hls:list'].includes(event?.type)) {
         const requestId = String(event.requestId || '').slice(0, 80);
         try {
-          if (!resolveDirectHLS) throw new Error('当前电脑端版本未启用 HLS 直连。');
-          replies.push({ type: 'solo:hls:item', requestId, ...await resolveDirectHLS(event.query) });
+          if (!directHLS) throw new Error('当前电脑端版本未启用 HLS 直连。');
+          if (event.type === 'solo:hls:catalogs') {
+            replies.push({ type: 'solo:hls:catalogs', requestId, catalogs: await directHLS.catalogs() });
+          } else if (event.type === 'solo:hls:list') {
+            const result = await directHLS.list({ id: event.catalogId, cursor: event.cursor, userID: job.userId });
+            replies.push({ type: 'solo:hls:list', requestId, ...result });
+          } else {
+            replies.push({ type: 'solo:hls:item', requestId, ...await directHLS.resolve(event.query) });
+          }
         } catch (error) {
           replies.push({ type: 'agent:error', requestId, message: String(error.message).slice(0, 200) });
         }

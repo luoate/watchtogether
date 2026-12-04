@@ -15,6 +15,11 @@ enum LibrarySection: String, Identifiable {
     }
 }
 
+private struct OpenedCollection: Identifiable {
+    let id = UUID()
+    let room: RoomConnection
+}
+
 struct LibrarySheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var library: PersonalLibrary
@@ -23,11 +28,6 @@ struct LibrarySheet: View {
     var onPlayingCollection: ((Bool) -> Void)?
     @State private var feedback = ""
     @State private var openedCollection: OpenedCollection?
-
-    private struct OpenedCollection: Identifiable {
-        let id = UUID()
-        let room: RoomConnection
-    }
 
     var body: some View {
         NavigationStack {
@@ -142,6 +142,7 @@ struct DiscoverySheet: View {
     @State private var requestedLink: String?
     @State private var requestedHLSPage: URL?
     @Binding var source: VideoSource
+    var onPlayingCollection: ((Bool) -> Void)?
     @State private var feedback = ""
 
     var body: some View {
@@ -159,6 +160,13 @@ struct DiscoverySheet: View {
                         .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || room.discoveryBusy || room.sending || !room.connected)
                     Button("刷一批推荐", systemImage: "sparkles") { request(recommend: true) }
                         .disabled(room.discoveryBusy || room.sending || !room.connected)
+                    if room.isLocalSolo {
+                        NavigationLink {
+                            HLSCatalogSites(room: room, library: library, onPlayingCollection: onPlayingCollection)
+                        } label: {
+                            Label("HLS 站点列表", systemImage: "list.bullet.rectangle")
+                        }
+                    }
                 } footer: {
                     Text(room.agentConnected ? "电脑端已连接" : "通过电脑端搜索、解析和获取推荐。")
                 }
@@ -247,6 +255,110 @@ struct DiscoverySheet: View {
         Task {
             await room.discover(input, source: selectedSource, userID: userID, watched: library.seen,
                                 recommend: recommend, topics: library.topics)
+        }
+    }
+}
+
+private struct HLSCatalogSites: View {
+    @ObservedObject var room: RoomConnection
+    let library: PersonalLibrary
+    let onPlayingCollection: ((Bool) -> Void)?
+    @State private var catalogs: [HLSCatalog] = []
+    @State private var loading = false
+    @State private var error = ""
+
+    var body: some View {
+        List {
+            if loading {
+                ProgressView("正在读取电脑端站点…")
+            } else if !error.isEmpty {
+                Text(error).foregroundStyle(.secondary)
+                Button("重试") { Task { await reload() } }
+            } else if catalogs.isEmpty {
+                Text("请在电脑端 HLS 站点设置里填写列表地址和链接选择器。").foregroundStyle(.secondary)
+            }
+            ForEach(catalogs) { catalog in
+                NavigationLink(catalog.name) {
+                    HLSCatalogItems(room: room, library: library, catalog: catalog,
+                                    onPlayingCollection: onPlayingCollection)
+                }
+            }
+        }
+        .navigationTitle("HLS 站点")
+        .refreshable { await reload() }
+        .task { if catalogs.isEmpty { await reload() } }
+    }
+
+    private func reload() async {
+        guard !loading else { return }
+        loading = true
+        error = ""
+        defer { loading = false }
+        do { catalogs = try await room.loadHLSCatalogs() }
+        catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+}
+
+private struct HLSCatalogItems: View {
+    @ObservedObject var room: RoomConnection
+    let library: PersonalLibrary
+    let catalog: HLSCatalog
+    let onPlayingCollection: ((Bool) -> Void)?
+    @State private var items: [RoomMedia] = []
+    @State private var cursor: String?
+    @State private var loaded = false
+    @State private var loading = false
+    @State private var error = ""
+    @State private var opened: OpenedCollection?
+
+    var body: some View {
+        List {
+            ForEach(items) { item in
+                Button {
+                    if let session = room.openHLSCatalog(items, startingAt: item.id) {
+                        onPlayingCollection?(true)
+                        opened = OpenedCollection(room: session)
+                    }
+                } label: {
+                    MediaRowLabel(item: item)
+                }
+                .buttonStyle(.plain)
+            }
+            if loading { ProgressView("正在读取网页列表…") }
+            if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
+            if !loading && (cursor != nil || !error.isEmpty) {
+                Button(error.isEmpty ? "加载更多" : "重新读取列表") {
+                    Task { await load(reset: !error.isEmpty || cursor == nil) }
+                }
+            } else if loaded && !loading && items.isEmpty && error.isEmpty {
+                Text("这个列表暂时没有可显示的视频。").foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle(catalog.name)
+        .task { if !loaded { await load(reset: true) } }
+        .refreshable { await load(reset: true) }
+        .fullScreenCover(item: $opened, onDismiss: { onPlayingCollection?(false) }) { collection in
+            RoomScreen(room: collection.room, library: library, userID: library.userID, startWithSearch: false) {
+                collection.room.suspend(leaving: true)
+                opened = nil
+            }
+        }
+    }
+
+    private func load(reset: Bool) async {
+        guard !loading else { return }
+        loading = true
+        error = ""
+        defer { loading = false }
+        do {
+            let page = try await room.loadHLSCatalogPage(id: catalog.id, cursor: reset ? nil : cursor)
+            if reset { items = [] }
+            var ids = Set(items.map(\.id))
+            items += page.items.filter { ids.insert($0.id).inserted }
+            cursor = page.cursor
+            loaded = true
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
         }
     }
 }

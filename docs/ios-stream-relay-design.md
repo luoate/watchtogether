@@ -477,7 +477,7 @@ let asset = AVURLAsset(url: streamURL, options: [
 
 这一版借用已有的加密单人解析通道。daemon 只请求播放页并返回清单地址与必要的请求头，视频由 iOS 原生 AVPlayer 向媒体服务器请求。
 
-将下面的 JSON 保存为 daemon 数据目录下的 `streaming.json`。该目录与现有 `config.json` 相同，支持 `--data-dir` 和 `WT_DATA_DIR`。文件应当只保存在电脑端。替换示例域名和页面后保存，新请求会读取修改后的配置。
+打开 daemon 本机网页的「HLS 站点」可读取、编辑和保存配置。也可以将下面的 JSON 保存为 daemon 数据目录下的 `streaming.json`。该目录与现有 `config.json` 相同，支持 `--data-dir` 和 `WT_DATA_DIR`。文件应当只保存在电脑端。替换示例域名和页面后保存，新请求会读取修改后的配置。
 
 ```json
 {
@@ -487,16 +487,23 @@ let asset = AVURLAsset(url: streamURL, options: [
       "name": "我的视频站",
       "pageHosts": ["player.example.test"],
       "mediaHosts": ["media.example.test"],
+      "network": "inherit",
       "headers": {
         "referer": "page"
       },
-      "entries": []
+      "entries": [],
+      "catalog": {
+        "url": "https://player.example.test/videos",
+        "linkSelector": ".video-card a[href]",
+        "nextSelector": "a[rel~=next][href]"
+      }
     }
   ]
 }
 ```
 
 - `pageHosts` 列出允许访问的播放页完整域名，`mediaHosts` 列出允许返回给播放器的 HLS 清单域名。子域单独列出。
+- 在「本机服务与诊断」保存 daemon 电脑可访问的代理地址，再将 HLS 站点的「网页请求网络」设为「强制走代理」。对应配置为 `"network": "proxy"`。列表页和播放页请求都会走代理，由代理解析目标域名。默认 `inherit` 跟随全局范围，`direct` 强制直连。iOS 原生播放器仍按手机的网络访问媒体 CDN。
 - `headers.referer` 设为 `page` 时使用解析后的播放页地址（包含路径），也可以设置同一白名单里的固定 HTTPS 地址。仅在站点有要求时添加 `headers.origin` 或 `headers.userAgent`。
 - daemon 会从普通 HTTPS 播放页静态提取 HLS 地址，支持纯文本方式解析 Packer 脚本。站点要求浏览器验证时会返回提示。对已获授权且已知清单地址的条目，可在 `entries` 写入 `pageUrl`、`playlistUrl` 和可选的 `title`。地址过期时更新映射。
 - iOS 会话内复用解析结果。同步到个人资料库的是播放页地址和标题。重新打开收藏或历史会向 daemon 重新解析。
@@ -505,8 +512,13 @@ let asset = AVURLAsset(url: streamURL, options: [
 
 ### 电脑端网页列表方案
 
-现有 X 的电脑端承担找片和推荐，App 按批次收结果。配置站点可以沿用这种分工。每站配置一个列表入口和采集方式，daemon 缓存列表、按稳定条目标识去重并维护分页。手机在进入该站点或待播不足时通过现有加密通道请求一批条目，返回标题、播放页和可选封面。选中某条时才调用 HLS 解析，避免列表里积累过期地址。
+现有 X 的电脑端承担找片和推荐，App 按批次收结果。HLS 站点列表现在也走同一条加密单人通道。daemon 获取配置的 HTTPS 列表页，从返回的 HTML 中提取视频链接。每批最多返回 20 条，并在配置更新后使用新配置。
 
-优先采用站点提供的 API 或订阅。对于用户在电脑端已经能正常打开的列表页，可以用 daemon 管理的独立 Chrome 配置复用当前网页，并通过 CDP 的 DOM 查询读取可见视频卡片。按配置读取标题和链接，分页只使用页面提供的下一页或加载更多操作。翻页或页面结构变更后，用站点提供的已知样本确认顺序和去重。首次验证宜选能稳定看到两页的列表。 [Chrome DevTools Protocol DOM](https://chromedevtools.github.io/devtools-protocol/tot/DOM/)
+在 daemon 控制台打开「HLS 站点」，编辑现有站点的「视频列表」。
 
-电脑端继续运行一个 daemon 即可，使用浏览器适配时另启动一个专用 Chrome 实例。浏览器调试端口保留在回环地址，列表批次走已有 Worker 转发通道。站点的列表页结构和翻页方式还需在电脑端实测。
+1. 填写能看到视频卡片的列表页地址。该地址必须属于「播放页域名」。
+2. 填写选中卡片内播放页链接的 CSS 选择器。它应选中带 `href` 的链接。下一页可填同类选择器，留空时读取 `rel=next`。
+3. 选择列表读取方式。默认「读取网页 HTML」使用所选的网页请求网络访问列表。如果卡片由网页 JavaScript 加载，选择「Chrome／Edge」。点「预览列表」会在运行 daemon 的电脑上打开专用浏览器窗口。代理需要账号密码时使用「读取网页 HTML」。
+4. 在 App 的「搜索与关键词 → HLS 站点列表」选择站点，可逐页加载。点视频即进入独立单人剧场，上下滑在已加载的站点列表中切换。选中视频时才解析 HLS 清单。
+
+预览成功后点「保存」，标题、播放页和下一页状态可用于核对选择器。预览草稿时不会修改本机文件。手动编辑 JSON 时可以在 `catalog` 内设置 `"mode": "browser"`。这个选项用于列表读取，选中视频后的清单解析仍按 A 方案处理。浏览器模式使用电脑桌面会话及单独的浏览器资料目录。

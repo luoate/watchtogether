@@ -34,14 +34,16 @@ function normalizeHeaders(headers) {
   return out;
 }
 
-function decompress(buffer, encoding) {
+function decompress(buffer, encoding, maxResponseBytes) {
   if (!buffer.length) return '';
   const value = String(encoding || '').toLowerCase().trim();
+  const options = maxResponseBytes === undefined ? undefined : { maxOutputLength: maxResponseBytes };
   try {
-    if (value === 'gzip' || value === 'x-gzip') return zlib.gunzipSync(buffer).toString('utf8');
-    if (value === 'deflate') return zlib.inflateSync(buffer).toString('utf8');
-    if (value === 'br') return zlib.brotliDecompressSync(buffer).toString('utf8');
-  } catch {
+    if (value === 'gzip' || value === 'x-gzip') return zlib.gunzipSync(buffer, options).toString('utf8');
+    if (value === 'deflate') return zlib.inflateSync(buffer, options).toString('utf8');
+    if (value === 'br') return zlib.brotliDecompressSync(buffer, options).toString('utf8');
+  } catch (error) {
+    if (error.code === 'ERR_BUFFER_TOO_LARGE') throw networkError('response_too_large', '响应超过大小上限', error);
     // Fall through: some servers label an already-decoded body.
   }
   return buffer.toString('utf8');
@@ -52,7 +54,7 @@ function targetPort(url) {
   return url.protocol === 'https:' ? 443 : 80;
 }
 
-function tunnelSocket(proxyUrl, host, port, timeoutMs) {
+function tunnelSocket(proxyUrl, host, port, timeoutMs, signal) {
   const proxy = new URL(proxyUrl);
   const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
   const lib = proxy.protocol === 'https:' ? https : http;
@@ -64,6 +66,7 @@ function tunnelSocket(proxyUrl, host, port, timeoutMs) {
       path: `${host}:${port}`,
       headers: { host: `${host}:${port}` },
       timeout: timeoutMs,
+      signal,
     };
     if (proxy.username) {
       const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password || '')}`;
@@ -81,6 +84,7 @@ function tunnelSocket(proxyUrl, host, port, timeoutMs) {
       resolve(socket);
     });
     request.once('error', (error) => {
+      if (signal?.aborted) return reject(abortError());
       reject(networkError('proxy_failed', `无法连接代理 ${proxy.hostname}:${proxyPort}：${error.message}`, error));
     });
     request.end();
@@ -129,11 +133,11 @@ function socketReader(socket) {
   };
 }
 
-async function socks5Tunnel(proxyUrl, host, port, timeoutMs) {
+async function socks5Tunnel(proxyUrl, host, port, timeoutMs, signal) {
   const proxy = new URL(proxyUrl);
   const proxyPort = Number(proxy.port) || 1080;
   const socket = await new Promise((resolve, reject) => {
-    const connection = net.connect({ host: proxy.hostname, port: proxyPort });
+    const connection = net.connect({ host: proxy.hostname, port: proxyPort, signal });
     const timer = setTimeout(() => {
       connection.destroy();
       reject(networkError('proxy_timeout', 'SOCKS5 代理连接超时'));
@@ -145,6 +149,7 @@ async function socks5Tunnel(proxyUrl, host, port, timeoutMs) {
     });
     connection.once('error', (error) => {
       clearTimeout(timer);
+      if (signal?.aborted) return reject(abortError());
       reject(networkError('proxy_failed', `无法连接 SOCKS5 代理：${error.message}`, error));
     });
   });
@@ -198,23 +203,23 @@ async function socks5Tunnel(proxyUrl, host, port, timeoutMs) {
   return socket;
 }
 
-async function openTunnel(proxyUrl, host, port, timeoutMs) {
+async function openTunnel(proxyUrl, host, port, timeoutMs, signal) {
   if (!proxyUrl) return null;
   const proxy = new URL(proxyUrl);
   if (proxy.protocol === 'socks5:' || proxy.protocol === 'socks5h:' || proxy.protocol === 'socks:') {
-    return socks5Tunnel(proxyUrl, host, port, timeoutMs);
+    return socks5Tunnel(proxyUrl, host, port, timeoutMs, signal);
   }
   if (proxy.protocol === 'http:' || proxy.protocol === 'https:') {
-    return tunnelSocket(proxyUrl, host, port, timeoutMs);
+    return tunnelSocket(proxyUrl, host, port, timeoutMs, signal);
   }
   throw networkError('proxy_failed', `不支持的代理协议：${proxy.protocol}`);
 }
 
 function requestOnce(url, {
-  method = 'GET', headers = {}, body, timeoutMs = 20_000, proxyUrl = '', signal = null,
+  method = 'GET', headers = {}, body, timeoutMs = 20_000, proxyUrl = '', signal, maxResponseBytes,
 } = {}) {
   if (signal?.aborted) return Promise.reject(abortError());
-  return openTunnel(proxyUrl, url.hostname, targetPort(url), timeoutMs).then((tunnel) => new Promise((resolve, reject) => {
+  return openTunnel(proxyUrl, url.hostname, targetPort(url), timeoutMs, signal ?? undefined).then((tunnel) => new Promise((resolve, reject) => {
     if (signal?.aborted) {
       tunnel?.destroy();
       reject(abortError());
@@ -254,16 +259,31 @@ function requestOnce(url, {
 
     const request = lib.request(options, (response) => {
       const chunks = [];
-      response.on('data', (chunk) => chunks.push(chunk));
+      let size = 0;
+      response.on('data', (chunk) => {
+        size += chunk.length;
+        if (maxResponseBytes !== undefined && size > maxResponseBytes) {
+          request.destroy(networkError('response_too_large', '响应超过大小上限'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.once('error', error => {
+        cleanup();
+        reject(signal?.aborted ? abortError() : error);
+      });
       response.on('end', () => {
         cleanup();
         const raw = Buffer.concat(chunks);
         const finalHeaders = normalizeHeaders(response.headers);
+        let body;
+        try { body = decompress(raw, finalHeaders['content-encoding'], maxResponseBytes); }
+        catch (error) { return reject(error); }
         resolve({
           ok: response.statusCode >= 200 && response.statusCode < 300,
           status: response.statusCode,
           headers: finalHeaders,
-          body: decompress(raw, finalHeaders['content-encoding']),
+          body,
           url: url.toString(),
         });
       });

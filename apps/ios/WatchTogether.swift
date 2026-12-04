@@ -199,7 +199,10 @@ struct TheaterView: View {
         .sheet(item: $panel) { selected in
             switch selected {
             case .discovery:
-                if let room, let library { DiscoverySheet(room: room, library: library, userID: userID, source: $videoSource) }
+                if let room, let library {
+                    DiscoverySheet(room: room, library: library, userID: userID, source: $videoSource,
+                                   onPlayingCollection: setCollectionPresented)
+                }
             case .favorites, .follows:
                 if let room, let library {
                     LibrarySheet(library: library, section: selected == .favorites ? .favorites : .follows,

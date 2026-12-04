@@ -26,6 +26,12 @@ struct RoomList: Decodable { let rooms: [RoomInfo] }
 enum SoloCollection: String {
     case favorites = "收藏播放"
     case history = "历史播放"
+    case catalog = "站点播放"
+}
+
+struct HLSCatalogError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
 struct InvitationReply: Decodable {
@@ -276,6 +282,38 @@ final class RoomConnection: ObservableObject {
     }
 
     var isLocalSolo: Bool { cipher == nil }
+
+    func loadHLSCatalogs() async throws -> [HLSCatalog] {
+        let reply = try await requestHLSCatalog(RoomEvent(type: "solo:hls:catalogs"))
+        return reply.catalogs ?? []
+    }
+
+    func loadHLSCatalogPage(id: String, cursor: String?) async throws -> (items: [RoomMedia], cursor: String?) {
+        let reply = try await requestHLSCatalog(RoomEvent(type: "solo:hls:list", catalogId: id, cursor: cursor))
+        let items = (reply.items ?? []).filter { $0.isDirectHLS && $0.original != nil }
+        return (items, reply.cursor)
+    }
+
+    private func requestHLSCatalog(_ input: RoomEvent) async throws -> RoomEvent {
+        guard isLocalSolo, connected else { throw HLSCatalogError(message: "单人连接尚未就绪。") }
+        var event = input
+        let requestID = "ios-catalog-" + UUID().uuidString.lowercased()
+        event.requestId = requestID
+        let replies = try await SoloResolver(api: api, token: accountToken).resolve(event) {
+            self.connected && !Task.isCancelled
+        }
+        guard let reply = replies.first(where: { $0.requestId == requestID && $0.type == event.type }) else {
+            let reason = replies.first(where: { $0.requestId == requestID && $0.type == "agent:error" })?.message
+            throw HLSCatalogError(message: reason ?? "电脑端没有返回 HLS 列表，请检查 daemon 版本。")
+        }
+        return reply
+    }
+
+    func openHLSCatalog(_ items: [RoomMedia], startingAt itemID: String) -> RoomConnection? {
+        guard isLocalSolo else { return nil }
+        return RoomConnection(soloAPI: api, accountToken: accountToken, collection: .catalog,
+                              items: items, startingAt: itemID)
+    }
 
     private var path: String { "/api/rooms/" + info.roomId }
     private var localTime: Double { Date().timeIntervalSince1970 * 1000 }

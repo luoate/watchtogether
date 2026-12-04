@@ -36,4 +36,13 @@ export {
   selectBestPlaylistUrl,
 } from "./playlist.js";
 
+export {
+  encodePackerIndex,
+  extractPlaylistUrls,
+  extractPlaylistUrlsFromHtml,
+  extractPlaylistUrlsFromText,
+  findPackerBlocks,
+  unpackPacker,
+} from "./packer.js";
+
 export { buildYtDlpArgs, extractHlsStream } from "./extractor.js";

@@ -71,6 +71,11 @@ struct DirectHLSPlayback: Codable, Hashable {
     }
 }
 
+struct HLSCatalog: Codable, Identifiable {
+    let id: String
+    let name: String
+}
+
 struct RoomMedia: Codable, Identifiable, Equatable {
     struct Variant: Codable, Equatable {
         let url: String
@@ -287,6 +292,9 @@ struct RoomEvent: Codable {
     var items: [RoomMedia]?
     var item: RoomMedia?
     var direct: DirectHLSPlayback?
+    var catalogs: [HLSCatalog]?
+    var catalogId: String?
+    var cursor: String?
     var mode: String?
     var action: String?
     var text: String?
@@ -326,7 +334,7 @@ struct RoomEvent: Codable {
     var signalProtocol: Int?
 
     enum CodingKeys: String, CodingKey {
-        case type, items, item, direct, mode, action, text, fromItemId, toItemId, selectItemId, afterItemId
+        case type, items, item, direct, catalogs, catalogId, cursor, mode, action, text, fromItemId, toItemId, selectItemId, afterItemId
         case itemId, index, moveToFront, autoPlay, paused, positionMs, anchorServerMs, rate, updatedBy, seek
         case version, generation, requestId, targetClient, targetSession, state
         case query, platform, batchId, origin, starter, limit, userId, expiresAt, sources, excludeIds, interestTopics, message, failures

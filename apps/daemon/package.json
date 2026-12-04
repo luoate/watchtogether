@@ -9,5 +9,8 @@
   "scripts": {
     "start": "node ./bin/wt-daemon.js start",
     "check": "node ../../scripts/daemon-x-check.js"
+  },
+  "dependencies": {
+    "cheerio": "^1.2.0"
   }
 }

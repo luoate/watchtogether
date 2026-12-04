@@ -66,7 +66,7 @@
             buildSettings = {
                 ALWAYS_SEARCH_USER_PATHS = NO;
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 8;
+                CURRENT_PROJECT_VERSION = 9;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
                 IPHONEOS_DEPLOYMENT_TARGET = 16.3;
@@ -88,7 +88,7 @@
             buildSettings = {
                 ALWAYS_SEARCH_USER_PATHS = NO;
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 8;
+                CURRENT_PROJECT_VERSION = 9;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_UILaunchScreen_Generation = YES;
                 IPHONEOS_DEPLOYMENT_TARGET = 16.3;

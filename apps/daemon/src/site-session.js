@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { PEER_INSTANCES, SITE_NAMES, siteAccountUrl } from '@wt/shared';
-import { CdpConnection, findBrowserPath } from './cdp-client.js';
+import { connectPipe, findBrowserPath } from './cdp-client.js';
 import { fetchAccountHome, fetchDouyinMetadata } from './account-home.js';
 
 // Runs inside an isolated world in the dedicated Bilibili window. Only the
@@ -57,28 +57,6 @@ function readAccountControls(origin, selectors) {
 function loginExpression(site, origin) {
   return site === 'bilibili' ? '(' + readLoginFlag.toString() + ')()'
     : '(' + readAccountControls.toString() + ')(' + JSON.stringify(origin) + ',' + JSON.stringify(accountControls[site]) + ')';
-}
-
-function connectPipe(child) {
-  const [, , , writer, reader] = child.stdio;
-  const connection = new CdpConnection({
-    send: message => writer.write(message + '\0'),
-    close() { writer.end(); reader.destroy(); },
-  });
-  let pending = '';
-  reader.setEncoding('utf8');
-  reader.on('data', chunk => {
-    const messages = (pending + chunk).split('\0');
-    pending = messages.pop();
-    for (const message of messages) connection.handleMessage(message);
-  });
-  const closed = () => connection.handleClose();
-  writer.on('error', closed);
-  reader.on('error', closed);
-  reader.once('close', closed);
-  child.once('error', closed);
-  child.once('exit', closed);
-  return connection;
 }
 
 const DOUYIN_AUTH_COOKIES = new Set(['sessionid', 'sessionid_ss', 'sid_guard', 'uid_tt', 'uid_tt_ss']);

@@ -28,7 +28,8 @@ import { runLoginHelper } from '../src/x-login.js';
 import { findBrowserPath } from '../src/cdp-client.js';
 import { createSiteSessions } from '../src/site-session.js';
 import { createSiteAuth } from '../src/site-auth.js';
-import { createDirectHLSResolver } from '../src/direct-hls.js';
+import { createDirectHLSService } from '../src/direct-hls.js';
+import { createHLSCatalogBrowser } from '../src/hls-catalog-browser.js';
 import { createAdminActions, createAdminState } from '../src/admin-actions.js';
 import { createComputerController } from '../../../packages/agent-core/src/index.js';
 import {
@@ -724,6 +725,14 @@ async function commandStart(flags, runtime) {
   // of the top-level imports keeps the engine-only commands independent.
   const { startRoomService } = await import('../src/index.js');
   const daemonFetch = createProxiedFetch({ config, logger: runtime.logger });
+  const browserCatalog = createHLSCatalogBrowser({
+    dataDir: path.join(runtime.dataDir, 'hls-catalog-browser'),
+    browserPath: () => config.x.browserPath,
+  });
+  const directHLS = createDirectHLSService(path.join(runtime.dataDir, 'streaming.json'), {
+    proxyConfig: () => config.proxy,
+    browserCatalog,
+  });
   const localController = setupOnly ? createComputerController({ storage, fetch: daemonFetch }) : null;
   const startService = () => startRoomService({
     config,
@@ -731,7 +740,7 @@ async function commandStart(flags, runtime) {
     xProvider: hybrid,
     accountHomes: siteSessions.accountHomes,
     metadataProviders: siteSessions.metadataProviders,
-    resolveDirectHLS: createDirectHLSResolver(path.join(runtime.dataDir, 'streaming.json')),
+    directHLS,
     logger: runtime.logger,
     fetchImpl: daemonFetch,
     // A token refreshed after a server-side revocation survives a restart.
@@ -774,6 +783,7 @@ async function commandStart(flags, runtime) {
   const finish = async () => {
     clock?.stop();
     siteAuth.stop();
+    await browserCatalog.close();
     await siteSessions.close().catch(error => runtime.logger.warn(error.message));
     if (admin) await admin.close().catch(() => {});
     if (service) {
@@ -851,6 +861,7 @@ async function commandStart(flags, runtime) {
     pendingRestart,
     applyRuntimeConfig,
     requestStop,
+    directHLS,
   });
   loginXAction = adminActions.loginX;
 

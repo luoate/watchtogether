@@ -8,8 +8,11 @@
   "exports": {
     ".": "./src/index.js"
   },
+  "bin": {
+    "unpack-hls": "./bin/unpack-hls.mjs"
+  },
   "scripts": {
-    "test": "node --test test/hls-extractor.test.js"
+    "test": "node --test test/hls-extractor.test.js test/packer.test.js"
   },
   "dependencies": {
     "puppeteer": "^24.0.0"

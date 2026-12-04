@@ -26,6 +26,7 @@ export function createAdminActions({
   pendingRestart,
   applyRuntimeConfig,
   requestStop,
+  directHLS = null,
 }) {
   async function loginX() {
     if (session.loginBusy) throw new Error('登录窗口已经打开，请先完成上一次登录');
@@ -155,6 +156,11 @@ export function createAdminActions({
       defaults: redactConfigForAdmin(DEFAULT_CONFIG),
       restartRequired: pendingRestart(),
     }),
+    ...(directHLS ? {
+      getStreaming: () => directHLS.getConfig(),
+      saveStreaming: ({ config, revision }) => directHLS.saveConfig(config, revision),
+      previewStreaming: ({ config, index }) => directHLS.preview(config, index),
+    } : {}),
     saveConfig(input) {
       const next = applyConfigPatch(runtime.config, input);
       const saved = saveConfig(runtime.dataDir, next);

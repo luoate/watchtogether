@@ -131,6 +131,9 @@ export function adminPage({ title = 'WatchTogether 电脑端' } = {}) {
   .field.check { flex-direction: row; align-items: center; gap: 8px;
     font-size: 13px; color: var(--ink); }
   .field.check input { width: auto; }
+  #hlsProfiles { display: grid; gap: 12px; margin-top: 12px; }
+  .hls-profile { border: 1px solid var(--line); border-radius: 10px; margin: 0; padding: 12px; min-width: 0; }
+  .hls-profile legend { color: var(--muted); padding: 0 6px; }
   details { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 10px; }
   details summary { cursor: pointer; font-size: 12px; font-weight: 600; letter-spacing: .03em;
     color: var(--muted); }
@@ -162,6 +165,7 @@ ${siteSettingsCss}
 </header>
 <nav class="console-nav" aria-label="电脑端控制台">
   <a href="#sites">站点管理</a>
+  <a href="#hls">HLS 站点</a>
   <a href="#policy">全局默认策略</a>
   <a href="#service">本机服务与诊断</a>
 </nav>
@@ -169,6 +173,53 @@ ${siteSettingsCss}
   <section id="restartBanner" class="banner" hidden>
     <strong>以下修改需重启后台服务后生效：</strong><span id="restartFields"></span>
   </section>
+
+  <section class="wide" id="hlsView" data-view="hls" hidden>
+    <h2>HLS 站点</h2>
+    <label class="field check"><input type="checkbox" id="hlsEnabled">启用 HLS 直连</label>
+    <p class="hint">保存到本机 streaming.json。填写列表地址及视频链接选择器后，手机可以按页浏览。</p>
+    <div id="hlsProfiles"></div>
+    <div class="row">
+      <button id="hlsAdd" type="button" disabled>添加站点</button>
+      <button id="hlsSave" type="button" class="primary" disabled>保存 HLS 配置</button>
+      <button id="hlsReload" type="button">重新读取</button>
+    </div>
+    <div id="hlsMessage" class="msg" role="status"></div>
+  </section>
+
+  <template id="hlsProfileTemplate">
+    <fieldset class="hls-profile">
+      <legend>站点配置</legend>
+      <div class="grid">
+        <label class="field"><span>站点名称</span><input type="text" data-hls="name"></label>
+        <label class="field"><span>播放页域名</span><input type="text" data-hls="pageHosts" placeholder="多个域名用逗号分隔"></label>
+        <label class="field"><span>媒体 CDN 域名</span><input type="text" data-hls="mediaHosts" placeholder="多个域名用逗号分隔"></label>
+        <label class="field"><span>Referer</span><input type="text" data-hls="referer" placeholder="page 或固定 HTTPS 地址"></label>
+        <label class="field"><span>网页请求网络</span><select data-hls="network"><option value="inherit">跟随全局代理范围</option><option value="proxy">强制走代理</option><option value="direct">强制直连</option></select></label>
+      </div>
+      <details open>
+        <summary>视频列表</summary>
+        <div class="grid">
+          <label class="field full"><span>HTTPS 列表地址</span><input type="text" data-hls="catalogUrl"></label>
+          <label class="field"><span>列表读取方式</span><select data-hls="catalogMode"><option value="direct">读取网页 HTML</option><option value="browser">Chrome／Edge</option></select></label>
+          <label class="field"><span>视频链接 CSS 选择器</span><input type="text" data-hls="linkSelector" placeholder=".video-card a[href]"></label>
+          <label class="field"><span>下一页 CSS 选择器</span><input type="text" data-hls="nextSelector" placeholder="默认使用 rel=next"></label>
+        </div>
+        <div class="row"><button type="button" data-hls="preview">预览列表</button></div>
+        <div data-hls="previewStatus" role="status"></div>
+        <ol data-hls="previewResults"></ol>
+      </details>
+      <details>
+        <summary>补充请求头和手动映射</summary>
+        <div class="grid">
+          <label class="field"><span>Origin</span><input type="text" data-hls="origin"></label>
+          <label class="field"><span>User-Agent</span><input type="text" data-hls="userAgent"></label>
+          <label class="field full"><span>手动映射 JSON</span><textarea data-hls="entries"></textarea></label>
+        </div>
+      </details>
+      <div class="row"><button type="button" data-hls="remove">移除此站点</button></div>
+    </fieldset>
+  </template>
 
   <!-- 1. 站点管理 -->
   <section class="wide" id="sitesView" data-view="sites" aria-labelledby="siteSettingsTitle">
@@ -380,6 +431,7 @@ ${SETTINGS_ADVANCED_HTML}
     });
     window.scrollTo(0, 0);
     if (current.hash === '#service') loadLogs();
+    if (current.hash === '#hls' && streamingRevision === null) loadStreaming();
   }
   window.addEventListener('hashchange', selectView);
 
@@ -418,6 +470,124 @@ ${SETTINGS_ADVANCED_HTML}
   var displayAuth = null;
   var localConfig = { proxy: { sites: {} } };
   var starterQueueView = '';
+  var streamingRevision = null;
+  var streamingConfig = {};
+  var profileRecords = new WeakMap();
+
+  function streamingField(card, name) {
+    return card.querySelector('[data-hls="' + name + '"]');
+  }
+  function addStreamingProfile(value) {
+    var card = $('hlsProfileTemplate').content.firstElementChild.cloneNode(true);
+    profileRecords.set(card, value);
+    var input = {
+      name: value.name,
+      pageHosts: (value.pageHosts || []).join(', '),
+      mediaHosts: (value.mediaHosts || []).join(', '),
+      referer: (value.headers || {}).referer,
+      origin: (value.headers || {}).origin,
+      userAgent: (value.headers || {}).userAgent,
+      network: value.network || 'inherit',
+      catalogUrl: (value.catalog || {}).url,
+      catalogMode: (value.catalog || {}).mode || 'direct',
+      linkSelector: (value.catalog || {}).linkSelector,
+      nextSelector: (value.catalog || {}).nextSelector,
+      entries: JSON.stringify(value.entries || [], null, 2)
+    };
+    Object.keys(input).forEach(function (key) { streamingField(card, key).value = input[key] || ''; });
+    streamingField(card, 'remove').onclick = function () { card.remove(); };
+    streamingField(card, 'preview').onclick = function () { previewStreamingProfile(card); };
+    $('hlsProfiles').appendChild(card);
+  }
+  function streamingCards() { return Array.from($('hlsProfiles').children); }
+  function collectStreaming() {
+    var hosts = function (value) { return value.split(/[,，\\s]+/).filter(Boolean); };
+    var profiles = streamingCards().map(function (card, index) {
+      var original = profileRecords.get(card);
+      var value = function (name) { return streamingField(card, name).value.trim(); };
+      var entries;
+      try { entries = JSON.parse(value('entries') || '[]'); }
+      catch { throw new Error('第 ' + (index + 1) + ' 个站点的手动映射不是合法 JSON。'); }
+      var catalogUrl = value('catalogUrl');
+      return Object.assign({}, original, {
+        name: value('name'),
+        network: value('network'),
+        pageHosts: hosts(value('pageHosts')),
+        mediaHosts: hosts(value('mediaHosts')),
+        headers: Object.assign({}, original.headers, {
+          referer: value('referer'), origin: value('origin'), userAgent: value('userAgent')
+        }),
+        entries: entries,
+        catalog: catalogUrl ? Object.assign({}, original.catalog, {
+          url: catalogUrl, mode: value('catalogMode'), linkSelector: value('linkSelector'), nextSelector: value('nextSelector')
+        }) : undefined
+      });
+    });
+    return Object.assign({}, streamingConfig, { enabled: $('hlsEnabled').checked, profiles: profiles });
+  }
+  async function loadStreaming() {
+    $('hlsReload').disabled = true;
+    $('hlsSave').disabled = true;
+    $('hlsAdd').disabled = true;
+    say('hlsMessage', '正在读取…');
+    try {
+      var data = await api('/api/streaming');
+      streamingRevision = data.revision;
+      streamingConfig = data.config;
+      $('hlsProfiles').replaceChildren();
+      $('hlsEnabled').checked = data.config.enabled === true;
+      (data.config.profiles || []).forEach(addStreamingProfile);
+      $('hlsSave').disabled = false;
+      $('hlsAdd').disabled = false;
+      say('hlsMessage', '');
+    } catch (error) { say('hlsMessage', error.message, 'err'); }
+    finally { $('hlsReload').disabled = false; }
+  }
+  async function previewStreamingProfile(card) {
+    var button = streamingField(card, 'preview');
+    var status = streamingField(card, 'previewStatus');
+    var results = streamingField(card, 'previewResults');
+    button.disabled = true;
+    status.textContent = streamingField(card, 'catalogMode').value === 'browser'
+      ? '正在通过 daemon 电脑上的浏览器读取列表…'
+      : '正在读取网页列表…';
+    results.replaceChildren();
+    try {
+      var data = await api('/api/streaming/preview', {
+        method: 'POST',
+        body: JSON.stringify({ config: collectStreaming(), index: streamingCards().indexOf(card) })
+      });
+      status.textContent = data.count
+        ? '本页读取 ' + data.count + ' 条' + (data.hasNext ? '，找到下一页。' : '。')
+        : '没有匹配的播放页，请检查列表地址和视频链接选择器。';
+      data.items.forEach(function (item) {
+        var row = document.createElement('li');
+        row.textContent = item.text + ' · ' + item.pageUrl;
+        results.appendChild(row);
+      });
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  }
+  $('hlsReload').onclick = loadStreaming;
+  $('hlsAdd').onclick = function () {
+    if (streamingCards().length >= 12) return say('hlsMessage', '最多添加 12 个站点。', 'err');
+    addStreamingProfile({});
+  };
+  $('hlsSave').onclick = async function () {
+    var button = this;
+    button.disabled = true;
+    say('hlsMessage', '正在保存…');
+    try {
+      var data = await api('/api/streaming', {
+        method: 'PUT',
+        body: JSON.stringify({ config: collectStreaming(), revision: streamingRevision })
+      });
+      streamingRevision = data.revision;
+      streamingConfig = data.config;
+      say('hlsMessage', '已保存，下一次请求生效。', 'ok');
+    } catch (error) { say('hlsMessage', error.message, 'err'); }
+    finally { button.disabled = false; }
+  };
 
   function renderStarterQueue(queue, computer) {
     var items = (queue && queue.items) || [];

@@ -11,6 +11,7 @@ import { COMPUTER_SETTINGS_MAX_BYTES } from '@wt/shared';
 
 import { adminPage } from './admin-page.js';
 import { readRecentLogs } from './logs.js';
+import { STREAMING_CONFIG_LIMIT } from './direct-hls.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -232,6 +233,22 @@ export async function startAdminServer({
     if (req.method === 'GET' && pathName === '/api/config') {
       if (!actions.getConfig) return sendJson(res, 501, { error: '本机配置接口不可用' });
       return sendJson(res, 200, await actions.getConfig());
+    }
+
+    if (req.method === 'GET' && pathName === '/api/streaming') {
+      if (!actions.getStreaming) return sendJson(res, 501, { error: 'HLS 站点配置不可用' });
+      return sendJson(res, 200, await actions.getStreaming());
+    }
+    if (req.method === 'PUT' && pathName === '/api/streaming') {
+      if (!actions.saveStreaming) return sendJson(res, 501, { error: 'HLS 站点配置不可用' });
+      const body = await readJsonBody(req, STREAMING_CONFIG_LIMIT);
+      return sendJson(res, 200, await actions.saveStreaming(body));
+    }
+    if (req.method === 'POST' && pathName === '/api/streaming/preview') {
+      if (!actions.previewStreaming) return sendJson(res, 501, { error: 'HLS 列表预览不可用' });
+      const body = await readJsonBody(req, STREAMING_CONFIG_LIMIT);
+      try { return sendJson(res, 200, await actions.previewStreaming(body)); }
+      catch (error) { return sendJson(res, error.status || 422, { error: error.message }); }
     }
 
     if (req.method === 'PUT' && pathName === '/api/config') {

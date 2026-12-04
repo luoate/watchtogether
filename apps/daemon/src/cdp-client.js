@@ -350,6 +350,28 @@ export class CdpConnection {
   }
 }
 
+export function connectPipe(child) {
+  const [, , , writer, reader] = child.stdio;
+  const connection = new CdpConnection({
+    send: message => writer.write(message + '\0'),
+    close() { writer.end(); reader.destroy(); },
+  });
+  let pending = '';
+  reader.setEncoding('utf8');
+  reader.on('data', chunk => {
+    const messages = (pending + chunk).split('\0');
+    pending = messages.pop();
+    for (const message of messages) connection.handleMessage(message);
+  });
+  const closed = () => connection.handleClose();
+  writer.on('error', closed);
+  reader.on('error', closed);
+  reader.once('close', closed);
+  child.once('error', closed);
+  child.once('exit', closed);
+  return connection;
+}
+
 // Chromium's headless build reports "HeadlessChrome/x.y.z.w" in the UA string,
 // which x.com rejects with 403. Build a desktop UA from the browser's real
 // version so the UA string and the client hints agree.

@@ -10,7 +10,7 @@ import { createMemoryStorage } from '../packages/agent-core/src/storage.js';
 import { localD1 } from './local-d1.js';
 import { serveWorker } from './dev-sites.js';
 import worker from '../worker/index.js';
-import { createDirectHLSResolver } from '../apps/daemon/src/direct-hls.js';
+import { createDirectHLSService } from '../apps/daemon/src/direct-hls.js';
 
 const fixture = await mkdtemp(join(tmpdir(), 'wt-solo-hls-'));
 const settingsPath = join(fixture, 'streaming.json');
@@ -20,12 +20,20 @@ const profile = {
   mediaHosts: ['media.example.test'],
   headers: { referer: 'page' },
   entries: [{ pageUrl: 'https://player.example.test/known', playlistUrl: 'https://media.example.test/known.m3u8' }],
+  catalog: { url: 'https://player.example.test/list', linkSelector: '.clip a[href]' },
 };
 await writeFile(settingsPath, JSON.stringify({ enabled: true, profiles: [profile] }));
 let pageRequests = 0;
-const resolveDirectHLS = createDirectHLSResolver(settingsPath, {
+const directHLS = createDirectHLSService(settingsPath, {
   loadPage: async page => {
     pageRequests++;
+    if (page.pathname === '/list') {
+      const html = page.search
+        ? '<div class="clip"><a href="/known">Duplicate</a><a href="/another">Second</a></div>'
+        : '<div class="clip"><a href="/known#details">First</a><a href="https://other.example.test/foreign">Foreign</a></div>'
+          + '<a href="?page=2" rel="next">Next</a>';
+      return { page, html };
+    }
     return { page, html: '<title>Fixture</title>https://other.example.test/disallowed.m3u8 https://media.example.test/stream.m3u8?key=fixture' };
   },
 });
@@ -33,7 +41,7 @@ const db = localD1();
 const server = serveWorker(worker, db, 0);
 await new Promise(resolve => server.once('listening', resolve));
 const base = 'http://127.0.0.1:' + server.address().port;
-const controller = createComputerController({ storage: createMemoryStorage(), pollMs: 2000, resolveDirectHLS });
+const controller = createComputerController({ storage: createMemoryStorage(), pollMs: 2000, directHLS });
 const countRooms = () => db.sqlite.prepare('SELECT COUNT(*) AS n FROM rooms').get().n;
 async function api(path, token, method = 'GET', body) {
   const response = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json',
@@ -60,35 +68,53 @@ try {
   await controller.startComputer({ serverUrl: base, computerToken: admin.token });
   const pc = await waitFor(async () => { const v = await api('/api/computer/key', host); return v.soloAvailable && v; });
   const secret = generateRoomKey();
-  const known = await resolveDirectHLS('https://player.example.test/known');
+  const known = await directHLS.resolve('https://player.example.test/known');
   assert.equal(known.direct.url, 'https://media.example.test/known.m3u8');
-  await assert.rejects(resolveDirectHLS('https://player.example.test.invalid.test/known'), /未匹配/);
-  await assert.rejects(resolveDirectHLS('https://127.0.0.1/private'), /有效的 HTTPS/);
+  await assert.rejects(directHLS.resolve('https://player.example.test.invalid.test/known'), /未匹配/);
+  await assert.rejects(directHLS.resolve('https://127.0.0.1/private'), /有效的 HTTPS/);
   assert.equal(pageRequests, 0);
-  for (const [event, expected] of [
-    [{ type: 'solo:settings' }, 'agent:settings'],
-    [{ type: 'agent:fetch', requestId: 'sample', itemId: 'bilibili:BV1xx411c7mD' }, 'item'],
-    [{ type: 'solo:hls', requestId: 'stream', query: 'https://player.example.test/video' }, 'solo:hls:item'],
-  ]) {
+  async function solo(event, expected, account = host) {
     const id = crypto.randomUUID();
     const scope = 'solo-job-' + id;
     const endpoint = '/api/solo/requests/' + id;
     const cipher = await createCipher(secret, scope);
     const body = { wrappedKey: await wrapRoomKey(pc.publicKey, secret, scope), request: await cipher.seal('viewer', 1, event) };
-    assert.equal((await api(endpoint, host, 'POST', body)).status, 202);
-    assert.equal((await api(endpoint, guest)).status, 404);
-    assert.equal((await api(endpoint, guest, 'PUT', { failed: true })).status, 403);
-    const reply = await waitFor(async () => (await api(endpoint, host)).reply);
+    assert.equal((await api(endpoint, account, 'POST', body)).status, 202);
+    const unrelated = account === host ? guest : host;
+    assert.equal((await api(endpoint, unrelated)).status, 404);
+    assert.equal((await api(endpoint, unrelated, 'PUT', { failed: true })).status, 403);
+    const reply = await waitFor(async () => (await api(endpoint, account)).reply);
     const { replies } = await cipher.open(reply);
     assert.equal(replies[0].type, expected);
+    return replies[0];
+  }
+  for (const [event, expected] of [
+    [{ type: 'solo:settings' }, 'agent:settings'],
+    [{ type: 'agent:fetch', requestId: 'sample', itemId: 'bilibili:BV1xx411c7mD' }, 'item'],
+    [{ type: 'solo:hls', requestId: 'stream', query: 'https://player.example.test/video' }, 'solo:hls:item'],
+  ]) {
+    const reply = await solo(event, expected);
     if (expected === 'solo:hls:item') {
-      const { item, direct } = replies[0];
+      const { item, direct } = reply;
       assert.match(item.id, /^hls:[a-f0-9]{64}$/);
       assert.equal(item.pageUrl, event.query);
       assert.deepEqual(direct, { url: 'https://media.example.test/stream.m3u8?key=fixture', referer: event.query });
       assert.equal(pageRequests, 1);
     }
   }
+  const catalogResult = await solo({ type: 'solo:hls:catalogs', requestId: 'sites' }, 'solo:hls:catalogs');
+  assert.deepEqual(catalogResult.catalogs.map(site => site.name), [profile.name]);
+  const catalogId = catalogResult.catalogs[0].id;
+  const batch = await solo({ type: 'solo:hls:list', requestId: 'first', catalogId }, 'solo:hls:list');
+  assert.deepEqual(batch.items, [Object.assign({}, known.item, { text: 'First' })]);
+  assert(batch.cursor);
+  assert.equal(batch.direct, undefined);
+  const foreign = await solo({ type: 'solo:hls:list', requestId: 'foreign', catalogId, cursor: batch.cursor }, 'agent:error', guest);
+  assert.match(foreign.message, /失效/);
+  const next = await solo({ type: 'solo:hls:list', requestId: 'next', catalogId, cursor: batch.cursor }, 'solo:hls:list');
+  assert.deepEqual(next.items.map(item => item.text), ['Second']);
+  assert.equal(next.cursor, undefined);
+  assert.equal(pageRequests, 3);
   assert.equal(countRooms(), 0);
   const invite = '/api/invitations/' + crypto.randomUUID();
   const roomId = 'ABCD23';

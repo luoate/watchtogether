@@ -20,6 +20,7 @@ import {
   originAllowed,
   startAdminServer,
 } from '../apps/daemon/src/admin-http.js';
+import { createDirectHLSService } from '../apps/daemon/src/direct-hls.js';
 import { createClockWatch } from '../apps/daemon/src/clock-watch.js';
 import {
   CONFIG_LIMITS,
@@ -244,6 +245,33 @@ const stateValue = {
   x: { cookies: 3, login: true, names: ['auth_token'], screenName: 'tester' },
   admin: { host: '127.0.0.1', port: 0 },
 };
+const streamingPath = path.join(dataDir, 'streaming.json');
+let hlsProxy = { url: '', scope: 'x-only' };
+const streaming = createDirectHLSService(streamingPath, {
+  proxyConfig: () => hlsProxy,
+  async loadProxyPage(page, hosts, signal, proxyUrl) {
+    assert(proxyUrl === 'http://127.0.0.1:7890', 'HLS uses the local daemon proxy address');
+    assert(hosts.has(page.hostname));
+    return { page, html: '<div class="video"><a href="/via-proxy">代理获取</a></div>' };
+  },
+  async loadPage(page) {
+    if (page.pathname === '/timeout') throw new DOMException('The operation was aborted', 'AbortError');
+    return {
+      page,
+      html: '<div class="video"><a href="/play-one">示例片</a></div><a rel="next" href="/list?p=2">下一页</a>',
+    };
+  },
+  browserCatalog: {
+    async loadList(page, profile) {
+      assert(profile.catalog.linkSelector === '.video a[href]');
+      return {
+        page: page.href,
+        links: [{ href: '/rendered', title: '浏览器加载' }, { href: 'https://foreign.example.test/play' }],
+        nextHref: '/list?p=2',
+      };
+    },
+  },
+});
 
 const admin = await startAdminServer({
   config: { adminHttp: { enabled: true, host: '127.0.0.1', port: 0 } },
@@ -251,6 +279,9 @@ const admin = await startAdminServer({
   port: 0,
   state: () => stateValue,
   actions: {
+    getStreaming: () => streaming.getConfig(),
+    saveStreaming: ({ config, revision }) => streaming.saveConfig(config, revision),
+    previewStreaming: ({ config, index }) => streaming.preview(config, index),
     async reconnect() {
       calls.push(['reconnect']);
       return {};
@@ -344,12 +375,61 @@ const port = admin.port;
   assert(page.body.includes('btnReconnect') && page.body.includes('btnTest'), 'the page has the control buttons');
   assert(page.body.includes('本机配置（config.json）') && page.body.includes('btnSaveConfig'), 'the page has the local config section');
   assert(page.body.includes('href="#sites">站点管理</a>'), 'the console header links to site settings');
+  assert(page.body.includes('href="#hls">HLS 站点</a>') && page.body.includes('id="hlsSave"'), 'the console exposes HLS settings');
   assert(page.body.indexOf('id="site-settings"') < page.body.indexOf('运行总览')
     && page.body.includes('<div class="site-disclosure"><div id="site-settings">'), 'site settings open on the first screen');
   assert(page.body.includes('<h2>全局默认策略</h2>') && page.body.includes('btnResetSettings'), 'the page has the account settings section');
   assert(page.body.includes('data-setting="maxQueueItems"') && page.body.includes('data-setting="prefetchTargetSeconds"'), 'the settings form is built from the shared schema');
   assert(page.body.includes('<summary>高级参数</summary>'), 'the advanced tunables live behind a disclosure');
   assert(!page.body.includes('auth_token='), 'the page embeds no cookie data');
+  const initialStreaming = await jsonRequest({ port, path: '/api/streaming' });
+  const newStreaming = {
+    enabled: true,
+    profiles: [{
+      name: '示例站',
+      pageHosts: ['player.example.test'], mediaHosts: ['cdn.example.test'],
+      headers: { referer: 'page' },
+      catalog: { url: 'https://player.example.test/list', linkSelector: '.video a[href]' },
+    }],
+  };
+  assert(initialStreaming.status === 200 && initialStreaming.json.revision === 'missing', 'the initial empty profile is readable');
+  const preview = await jsonRequest({ port, path: '/api/streaming/preview', method: 'POST', body: { config: newStreaming, index: 0 } });
+  assert(preview.status === 200 && preview.json.items[0].text === '示例片' && preview.json.hasNext, 'list preview returns a video and next page state');
+  async function previewCatalog(overrides, fields = {}) {
+    const [profile] = newStreaming.profiles;
+    return jsonRequest({
+      port, path: '/api/streaming/preview', method: 'POST',
+      body: { config: { ...newStreaming, profiles: [{ ...profile, ...fields, catalog: { ...profile.catalog, ...overrides } }] }, index: 0 },
+    });
+  }
+  const timeoutPreview = await previewCatalog({ url: 'https://player.example.test/timeout' });
+  assert(timeoutPreview.status === 422 && JSON.stringify(timeoutPreview.json).includes('直连列表页超时'), 'preview explains a direct request timeout');
+  const browserPreview = await previewCatalog({ mode: 'browser' });
+  assert(browserPreview.status === 200 && browserPreview.json.items.length === 1 &&
+    browserPreview.json.items[0].text === '浏览器加载' && browserPreview.json.hasNext, 'browser preview filters links and resolves pagination');
+  const missingProxy = await previewCatalog({}, { network: 'proxy' });
+  assert(missingProxy.status === 422 && JSON.stringify(missingProxy.json).includes('填写并保存代理地址'), 'mandatory HLS proxy fails without a configured address');
+  hlsProxy = { url: 'http://127.0.0.1:7890', scope: 'x-only' };
+  const proxiedPreview = await previewCatalog({}, { network: 'proxy' });
+  assert(proxiedPreview.status === 200 && proxiedPreview.json.items[0].text === '代理获取', 'explicit HLS proxy works with the X-only global scope');
+  hlsProxy.scope = 'all';
+  const inheritedProxy = await previewCatalog({});
+  assert(inheritedProxy.status === 200 && inheritedProxy.json.items[0].text === '代理获取', 'HLS inherits the global all-sites policy');
+  const overriddenProxy = await previewCatalog({}, { network: 'direct' });
+  assert(overriddenProxy.status === 200 && overriddenProxy.json.items[0].text === '示例片', 'explicit HLS direct mode overrides global proxy scope');
+  assert(!fs.existsSync(streamingPath), 'preview never saves an unsaved draft');
+  const saveBody = { config: newStreaming, revision: initialStreaming.json.revision };
+  const blockStreaming = await jsonRequest({ port, path: '/api/streaming', method: 'PUT', headers: { Origin: 'https://remote.example.test' }, body: saveBody });
+  assert(blockStreaming.status === 403, 'streaming settings reject cross-site writes');
+  const savedStreaming = await jsonRequest({ port, path: '/api/streaming', method: 'PUT', body: saveBody });
+  assert(savedStreaming.status === 200 && fs.existsSync(streamingPath), 'valid HLS settings are written locally');
+  const staleWrite = await jsonRequest({ port, path: '/api/streaming', method: 'PUT', body: saveBody });
+  assert(staleWrite.status === 409, 'a stale draft cannot replace newer HLS settings');
+  const invalidStreaming = await jsonRequest({
+    port, path: '/api/streaming', method: 'PUT',
+    body: { revision: savedStreaming.json.revision, config: { enabled: true, profiles: [{ ...newStreaming.profiles[0], catalog: { url: 'https://foreign.example.test/list' } }] } },
+  });
+  assert(invalidStreaming.status === 400, 'catalogs outside the playback host allowlist are rejected');
 
   // Unified site auth endpoints
   const authList = await jsonRequest({ port, path: '/api/sites/auth' });
